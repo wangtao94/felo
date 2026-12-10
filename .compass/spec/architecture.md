@@ -1,0 +1,105 @@
+# `felo` 技术架构（Architecture Spec）
+
+本文档是 `felo` 的技术架构唯一真值，严格对齐 [product.md](product.md) 的 V1 最小闭环与 V2 渐进演进边界。关键选型理由见 `.compass/adr/`。
+
+## 1. Workspace 与 Crate 分层
+
+采用单向依赖的 Cargo Workspace，用独立协议 crate 在编译期物理锁死纯数据契约，确保核心引擎完全不依赖任何 UI 框架，未来可无缝接入任意前端（原生桌面、Web、TUI 或跨进程客户端）：
+
+```text
+felo/
+├── Cargo.toml
+└── crates/
+    ├── felo-protocol/ # 零重依赖（仅 serde/serde_json，不引 tokio）：Command / Event / SessionSnapshot / OpaqueBlock
+    ├── felo-core/     # 纯 Rust + Tokio：Harness / HarnessHandle / TurnRunner、5 个薄 Trait、工具、SQLite、Provider
+    ├── felo-cli/      # 极薄终端壳：阶段 1 验收入口，直接通过 HarnessHandle 驱动内核
+    └── felo-ui/       # 后续前端壳（UI 选型待定，M2 引入）：通过 HarnessHandle 或薄协议壳消费快照与 Event 流
+```
+
+- **依赖方向**：
+  - `felo-protocol`：零业务/运行时依赖（物理上杜绝在协议类型中夹带 `oneshot::Sender`、`Arc` 或内部状态）。
+  - `felo-core → felo-protocol`（禁止引入任何 UI crate；内部通过 `mod` 与 `pub(crate)` 组织 `harness`、`turn`、`approval`、`context`、`provider`、`tools`、`store` 模块）。
+  - `felo-cli → felo-core, felo-protocol`；未来 `felo-ui`（或 `felo-server`）仅通过 `felo-protocol` 与 `HarnessHandle` 接入内核。
+- **开发与验收环境**：在物理 Linux 桌面环境下统一完成 `felo-protocol` / `felo-core` / `felo-cli` 及后续前端的开发、单测与端到端验收。
+
+## 2. 面向渐进演进的 5 个薄抽象边界
+
+核心 Loop 仅面向以下 5 个 Trait 编程，不引入动态插件容器或依赖注入框架（见 [ADR-0001](../adr/0001-static-core-loop.md)）：
+
+| 抽象边界 | 最小职责 | V1 实现 | V2 渐进演进方式 |
+| :--- | :--- | :--- | :--- |
+| `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；内部封装协议续传块 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | 新增 `OpenAiResponsesProvider`，Loop 零改动 |
+| `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、只读/需审批标记、有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | 6 个内置工具（含写入 sha256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点 |
+| `ApprovalGate` | 接收待执行工具的确定参数快照与预览，异步等待审批决定 | `InteractiveGate`（最简 `Allow / Deny`）+ `AutoApproveGate`（开发期开关） | 替换为带会话级窄范围记忆与 `DenyReason` 的策略实现 |
+| `SessionStore` | 会话元数据管理、事件顺序追加、事务原子落盘与崩溃恢复 | `SqliteSessionStore`（基于共享底层 `SqliteDb` WAL 连接） | 未来新增其他持久域可共用 `SqliteDb` 但各自暴露独立小 Trait；配置类数据归 `Config` 文件不入库 |
+| `ContextBuilder` | 组装发给模型的输入（系统提示、项目根 `AGENTS.md`/`CLAUDE.md`、历史与本轮工具结果） | `FullHistoryContextBuilder`（+ 基础 token 统计） | 内部加入 `Compaction` 摘要与截断边界 |
+
+## 3. 核心 Loop 状态机与事件契约
+
+### 3.1 运行时分工、所有权移交与 Turn 状态机
+
+- **`Harness`（内部字段私有，启动即移交）**：多会话总运行时，持有 `SessionStore`、`ModelProvider`、`Tool` 注册表等资源。通过 **`Harness::builder()...spawn(rt) -> HarnessHandle`** 将自身所有权 `move` 进后台 Tokio 任务，外界永久无法直接访问或绕过它修改状态。
+- **组合根与渐进式 DI**：仅在宿主入口（M0–M1 为 `main.rs` 显式 Builder 构造注入，M2–M3 演进为读取 `config.toml` 的独立 `bootstrap` 模块）装配 5 个 Trait 实现并调用 `spawn()`；不引入运行时反射 DI 容器。
+- **`HarnessHandle`**：对外暴露的轻量 `Clone + Send + Sync` 控制句柄，是 CLI、未来 UI 前端（进程内直连或通过 `felo-server` 跨进程桥接）访问内核的唯一入口（`send(Command)` / `subscribe(session_id)`）。
+- **`TurnRunner`**：负责单次 Turn 的状态机推进。每个 Session 同时仅允许 **1 个活动 Turn**，V1 串行执行工具调用：
+
+```text
+Idle → Preparing → Streaming ──(无工具调用且正常结束)──→ Completed
+                      │
+                 (组装出完整工具调用)
+                      ↓
+             参数校验 & ApprovalGate
+              ├─(只读/Allow)──→ RunningTool ──(落盘结果)──→ Preparing
+              └─(Deny)────────→ 落盘拒绝结果 ─────────────→ Preparing
+
+任意活动态 ──(收到 Cancel)──→ Cancelling ──(清理流/审批/子进程)──→ Cancelled
+任意活动态 ──(不可恢复错误)─→ 清理并落盘 ───────────────────────→ Failed
+```
+
+- 模型流解码器必须组装出**完整的工具调用与合法 JSON 参数**后才触发校验与审批，半截分片不得触发执行。
+- 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。
+
+### 3.2 纯数据强类型 `protocol::Command` / `Event`（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
+
+- **UI → Core（`protocol::Command`）**：`Submit { command_id, session_id, text }`、`Cancel { command_id, session_id, turn_id }`、`ResolveApproval { command_id, approval_id, decision }`、`OpenSession { command_id, session_id }`。
+- **Core → UI（`protocol::Event`）**：携带 `session_id`、`turn_id`、必要的 `item_id`、`stream_epoch` 和单调递增 `event_seq`，区分 `TurnStateChanged`、`TextDelta`、`ToolCallUpdated`、`ApprovalRequested`、`UsageUpdated`、`ErrorRaised`、`TurnFinished`。
+- **带水位快照订阅**：UI 订阅会话时先获取当前权威状态快照 `SessionSnapshot`（附 `last_event_seq`），随后只消费 `event_seq > last_event_seq` 的增量事件；迟到审批或旧 `turn_id` / `stream_epoch` 事件直接丢弃。
+- **纯可序列化契约纪律（面向未来跨进程 / TS 前端扩展）**：`Command`、`Event` 与 `SessionSnapshot` 必须仅包含 JSON 友好的纯数据并派生 `Serialize + Deserialize`，禁止夹带回调闭包、`Arc`、文件句柄或 `oneshot::Sender`（审批回复一律通过 `approval_id` 关联 `Command::ResolveApproval`）。任何宿主仅通过 `HarnessHandle` 的 `send(cmd)` 与 `subscribe(session_id)` 交互。
+
+## 4. 前后端事件桥接（`EventBridge`）与背压（UI 技术栈无关）
+
+无论未来前端选择 Rust 原生 UI（进程内直连 `HarnessHandle`）、Tauri/Web（通过薄 HTTP/WS/IPC 壳转发 `felo-protocol` JSON）还是 TUI，均遵循同一套桥接约束：
+
+- **所有权隔离**：`Harness`（`felo-core`）独占全部业务状态，全部网络流、文件 I/O、子进程与落盘均在 Tokio runtime 执行；任何前端仅通过 `EventBridge` 订阅事件并维护只读视图投影 `SessionView`。
+- **双优先级与合批刷新**：
+  - 密集 `TextDelta` 在 `EventBridge` 内按 `item_id` 合并后批量提交给前端主线程/视图层刷新，避免逐 token 触发重绘。
+  - `ApprovalRequested`、`TurnFinished`、`Cancel` 走高优先级控制路径，不因正文渲染队列积压而阻塞。
+  - 订阅端严重落后时直接断开重同步，从权威 `SessionSnapshot` 重建视图。
+- **生命周期解耦**：关闭窗口或切换会话仅结束 `EventBridge` 订阅；显式停止或应用退出由 `Harness` 统一取消 `CancellationToken` 并等待子进程回收完毕。
+
+## 5. 最小工具、乐观锁与跨平台进程清理
+
+| 机制 | 架构约束 |
+| :--- | :--- |
+| **路径边界** | 所有文件工具在后端规范化路径并校验位于选定 Workspace 根内（防止 `..` 或越界逃逸）。 |
+| **写入乐观锁（TOCTOU）** | `replace_text` / `write_file` 在生成审批 diff 预览时记录目标文件 sha256（新建文件记录“不存在”）；收到 `Allow` 后写入前重新核对，若期间被外部改动则拒绝覆盖并返回工具错误给模型重读。 |
+| **有界输出截断** | `read_file` 按行分页；`list_paths` / `search_text` 限制命中数与超时；`run_shell` 并发 drain stdout/stderr，按字节预算保留头尾并附带显式截断元信息供 UI 卡片展示。 |
+| **跨平台 Shell 与清理** | 统一通过 `ShellExecutor` 隔离：Unix 使用 `sh -c` 并设独立进程组，取消/超时向进程组发信号（SIGTERM → 宽限 → SIGKILL）；Windows 使用 `pwsh`/`cmd` 并绑定 Job Object（配合 `kill_on_drop` 兜底），确保子孙进程不泄漏。 |
+
+## 6. SQLite 持久化与配置边界（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
+
+- **配置与事务数据分离**：用户设置、端点与偏好属于 **`Config`**（本地配置文件 / 环境变量，不入库）；会话与事件流由底层共享的 **`SqliteDb`**（`rusqlite` bundled + WAL 模式）承载，对外暴露细粒度的领域接口 **`SessionStore`**（未来若有新持久域可共用同一 `SqliteDb` 文件，各自实现独立小 Trait）。
+- **极简表结构**：
+  - `sessions(id, workspace_path, provider, model, created_at, updated_at)`：会话元数据与列表索引。
+  - `session_journal(session_id, record_seq, schema_version, entry_type, payload_json, created_at)`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、审批决定、执行意图、有界结果、回合终态）。连续流式 delta 留在内存，不落盘。
+- **意图先落盘（Intent-First）**：执行写文件或启动 Shell 前，必须先在独立事务中提交 `ToolExecutionStarted` 意图记录，再触发实际副作用，完成后提交 `ToolExecutionFinished`。
+- **恢复不变量**：
+  1. 依托 SQLite WAL 事务原子性，天然避免半行撕裂尾；启动加载校验 `schema_version` 与 `record_seq` 连续性。
+  2. 扫描到存在 `ToolExecutionStarted` 但缺少 `ToolExecutionFinished` 的调用，自动补写 `Interrupted(Unknown)` 配对结果并关闭未终结 Turn，**严禁自动重放副作用**。
+  3. 仅处于待审批且无执行意图的调用，恢复时结算为 `CancelledBeforeExecution`。
+
+## 7. Provider 协议适配器隔离
+
+- **V1 首批实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider`（`/v1/messages`），先打通其一跑通完整闭环，再补第二个验证 `ModelProvider` 抽象无泄漏。
+- **不透明续传块（`OpaqueBlock`）**：适配器可随 assistant 消息附带带版本号的私有续传数据（如 Anthropic 的 `thinking` 块与 `signature` / `redacted_thinking`，以及未来 Responses API 的 `reasoning` item），由 `SessionStore` 原样存取、`ContextBuilder` 原样回传，`TurnRunner` 与 UI 不解析其内部结构。
+- **严格配对与错误分类**：区分可回传模型的 `ToolError`、终止当前回合的 `ProviderError`（网络/鉴权/断流）与 `Cancelled`，避免跨层混用异常语义。

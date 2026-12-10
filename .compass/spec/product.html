@@ -1,0 +1,1222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>felo 产品设计</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --surface-subtle: #edf1f5;
+      --surface-code: #f0f3f7;
+      --border: #d8e0e8;
+      --border-strong: #b9c5d2;
+      --ink: #121820;
+      --ink-secondary: #3e4c59;
+      --ink-muted: #616e7c;
+      --accent: #1d5fa7;
+      --accent-soft: #e6f0fa;
+      --success: #18794e;
+      --success-soft: #e7f6ee;
+      --warning: #a85608;
+      --warning-soft: #fef3e6;
+      --critical: #c62828;
+      --critical-soft: #fdecec;
+      --diff-add-bg: #e6f6ec;
+      --diff-add-ink: #135d3b;
+      --diff-del-bg: #fcebeb;
+      --diff-del-ink: #9c1f1f;
+      --shadow-sm: 0 1px 2px rgba(18, 24, 32, 0.05);
+      --shadow-md: 0 8px 24px rgba(18, 24, 32, 0.08);
+      --font-sans: 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+      --radius: 6px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0f141a;
+        --surface: #161d26;
+        --surface-subtle: #1c2530;
+        --surface-code: #121820;
+        --border: #2a3644;
+        --border-strong: #3c4d60;
+        --ink: #e6edf3;
+        --ink-secondary: #b6c4d4;
+        --ink-muted: #8494a6;
+        --accent: #5ca4f6;
+        --accent-soft: rgba(92, 164, 246, 0.14);
+        --success: #3fb97a;
+        --success-soft: rgba(63, 185, 122, 0.14);
+        --warning: #e69d45;
+        --warning-soft: rgba(230, 157, 69, 0.14);
+        --critical: #f06a6a;
+        --critical-soft: rgba(240, 106, 106, 0.14);
+        --diff-add-bg: rgba(63, 185, 122, 0.16);
+        --diff-add-ink: #7be0a8;
+        --diff-del-bg: rgba(240, 106, 106, 0.16);
+        --diff-del-ink: #f79d9d;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+        --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0f141a;
+      --surface: #161d26;
+      --surface-subtle: #1c2530;
+      --surface-code: #121820;
+      --border: #2a3644;
+      --border-strong: #3c4d60;
+      --ink: #e6edf3;
+      --ink-secondary: #b6c4d4;
+      --ink-muted: #8494a6;
+      --accent: #5ca4f6;
+      --accent-soft: rgba(92, 164, 246, 0.14);
+      --success: #3fb97a;
+      --success-soft: rgba(63, 185, 122, 0.14);
+      --warning: #e69d45;
+      --warning-soft: rgba(230, 157, 69, 0.14);
+      --critical: #f06a6a;
+      --critical-soft: rgba(240, 106, 106, 0.14);
+      --diff-add-bg: rgba(63, 185, 122, 0.16);
+      --diff-add-ink: #7be0a8;
+      --diff-del-bg: rgba(240, 106, 106, 0.16);
+      --diff-del-ink: #f79d9d;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+
+    button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      background: var(--surface-code);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.1em 0.36em;
+    }
+
+    /* Shell layout */
+    .shell {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      padding: 28px 20px;
+      border-right: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .nav-list a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: var(--radius);
+      color: var(--ink-secondary);
+      font-size: 13.5px;
+      font-weight: 500;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .nav-list a:hover {
+      background: var(--surface-subtle);
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .nav-list a.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .sidebar-foot {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .meta-line {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .theme-btn {
+      appearance: none;
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      text-align: left;
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .theme-btn:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    /* Main content */
+    main {
+      padding: 40px 48px 80px;
+      max-width: 1040px;
+      width: 100%;
+    }
+
+    .doc-header {
+      padding-bottom: 28px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 36px;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+
+    h1 {
+      margin: 0 0 12px;
+      font-size: 32px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      font-weight: 700;
+    }
+
+    .lead {
+      margin: 0 0 22px;
+      font-size: 16px;
+      color: var(--ink-secondary);
+      max-width: 68ch;
+    }
+
+    .principles-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+
+    .principle-item dt {
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--ink-muted);
+      margin-bottom: 4px;
+    }
+
+    .principle-item dd {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    section {
+      margin-bottom: 52px;
+      scroll-margin-top: 28px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .section-tag {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .section-intro {
+      margin: 0 0 18px;
+      color: var(--ink-secondary);
+      max-width: 72ch;
+    }
+
+    /* Mental model grid */
+    .object-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .object-cell {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .object-name {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .object-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      line-height: 1.55;
+    }
+
+    /* Scope tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+      min-width: 680px;
+    }
+
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    th {
+      background: var(--surface-subtle);
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--ink-muted);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    td:first-child {
+      font-weight: 600;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+
+    .badge-v1 { background: var(--accent-soft); color: var(--accent); }
+    .badge-v2 { background: var(--surface-subtle); color: var(--ink-secondary); border: 1px solid var(--border); }
+    .badge-no { background: var(--critical-soft); color: var(--critical); }
+    .badge-ok { background: var(--success-soft); color: var(--success); }
+    .badge-warn { background: var(--warning-soft); color: var(--warning); }
+
+    /* Interactive UI Simulator (Signature Element) */
+    .sim-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .sim-tab {
+      appearance: none;
+      background: var(--surface);
+      color: var(--ink-secondary);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+    }
+
+    .sim-tab:hover {
+      border-color: var(--border-strong);
+      color: var(--ink);
+    }
+
+    .sim-tab[aria-selected="true"] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .sim-note {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      margin: 0 0 14px;
+      padding: 10px 12px;
+      background: var(--surface-subtle);
+      border-left: 3px solid var(--accent);
+      border-radius: 0 var(--radius) var(--radius) 0;
+    }
+
+    .app-window {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .app-titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+
+    .app-title-left, .app-title-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .app-stream {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-height: 310px;
+      background: var(--surface);
+    }
+
+    .msg-user {
+      align-self: flex-end;
+      background: var(--accent-soft);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 14px;
+      max-width: 82%;
+      font-size: 14px;
+    }
+
+    .msg-assistant {
+      font-size: 14px;
+      color: var(--ink);
+      max-width: 92%;
+    }
+
+    .msg-assistant p {
+      margin: 0;
+    }
+
+    .tool-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface-code);
+      overflow: hidden;
+      font-size: 13px;
+    }
+
+    .tool-card.pending {
+      border-color: var(--warning);
+    }
+
+    .tool-card.critical {
+      border-color: var(--critical);
+    }
+
+    .tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+
+    .tool-body {
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: auto;
+    }
+
+    .diff-line {
+      display: block;
+      padding: 1px 6px;
+      margin: 0 -6px;
+      white-space: pre;
+    }
+
+    .diff-del { background: var(--diff-del-bg); color: var(--diff-del-ink); }
+    .diff-add { background: var(--diff-add-bg); color: var(--diff-add-ink); }
+
+    .approval-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      background: var(--warning-soft);
+      border-top: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .approval-meta {
+      font-size: 12.5px;
+      color: var(--warning);
+      font-weight: 500;
+    }
+
+    .approval-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn-sm {
+      appearance: none;
+      border-radius: 4px;
+      padding: 5px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+
+    .btn-allow {
+      background: var(--success);
+      color: #ffffff;
+    }
+
+    .btn-deny {
+      background: var(--surface);
+      color: var(--critical);
+      border-color: var(--border-strong);
+    }
+
+    .app-composer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--surface-subtle);
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .composer-input {
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      flex: 1;
+    }
+
+    .composer-btn {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+    }
+
+    .composer-btn.stopping {
+      background: var(--warning-soft);
+      border-color: var(--warning);
+      color: var(--warning);
+    }
+
+    /* Exception matrix */
+    .state-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .state-row {
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    .state-row h3 {
+      margin: 0 0 6px;
+      font-size: 14.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .state-row p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+
+    /* Acceptance checklist */
+    .phase-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .phase-block {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+    }
+
+    .phase-block h3 {
+      margin: 0 0 10px;
+      font-size: 15px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .check-list {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--ink-secondary);
+      font-size: 13.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .check-list strong {
+      color: var(--ink);
+    }
+
+    @media (max-width: 960px) {
+      .shell {
+        grid-template-columns: 1fr;
+      }
+      .sidebar {
+        position: static;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 16px 20px;
+      }
+      .nav-list {
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .sidebar-foot {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+      }
+      main {
+        padding: 28px 20px 56px;
+      }
+      .principles-strip, .object-grid, .state-list, .phase-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="文档导航">
+      <div>
+        <div class="brand">
+          <div class="brand-mark"><span class="brand-dot" aria-hidden="true"></span>felo</div>
+          <div class="brand-sub">Rust Agent Harness · 产品设计书</div>
+        </div>
+        <nav style="margin-top: 22px;">
+          <ul class="nav-list">
+            <li><a href="#overview" class="active">定位与原则</a></li>
+            <li><a href="#mental-model">用户心智模型</a></li>
+            <li><a href="#simulator">核心闭环原型</a></li>
+            <li><a href="#scope">V1 / V2 范围边界</a></li>
+            <li><a href="#exceptions">异常与安全语义</a></li>
+            <li><a href="#acceptance">两阶段验收标准</a></li>
+          </ul>
+        </nav>
+      </div>
+      <div class="sidebar-foot">
+        <div class="meta-line">SPEC: .compass/spec/product.md<br>REV: 2026-11-26 · V1</div>
+        <button id="themeToggle" class="theme-btn" type="button" aria-label="切换明暗主题">
+          <span>外观主题</span>
+          <span id="themeLabel">跟随系统</span>
+        </button>
+      </div>
+    </aside>
+
+    <main>
+      <header id="overview" class="doc-header">
+        <div class="eyebrow">Product Specification · V1 Minimal Loop</div>
+        <h1>felo 产品设计</h1>
+        <p class="lead">
+          一个基于 Rust 核心引擎、前后端协议边界清晰的 Agent Harness（UI 技术栈待选型，未来可灵活接入任意前端）。只做核心闭环，通过薄抽象支持 V2 渐进演进，拒绝边角料。
+        </p>
+        <dl class="principles-strip">
+          <div class="principle-item">
+            <dt>交付单位</dt>
+            <dd>一条完整编码回合（定位 → 审批 → 修改 → 验证）</dd>
+          </div>
+          <div class="principle-item">
+            <dt>首发模型兼容</dt>
+            <dd>OpenAI Chat Completions + Anthropic Messages</dd>
+          </div>
+          <div class="principle-item">
+            <dt>研发与测试形态</dt>
+            <dd>物理 Linux 桌面环境 · 核心单测与前端无关协议边界</dd>
+          </div>
+        </dl>
+      </header>
+
+      <section id="mental-model">
+        <div class="section-head">
+          <h2>用户心智模型</h2>
+          <span class="section-tag">5 Core Entities</span>
+        </div>
+        <p class="section-intro">
+          借鉴 Codex App Server、Zed Agent Panel 与 dsh 的分层实践，用户在界面中只需理解 5 个边界清晰的对象。
+        </p>
+        <div class="object-grid">
+          <div class="object-cell">
+            <div class="object-name">Workspace</div>
+            <p class="object-desc">用户选定的本地目录，约束文件工具路径边界，并加载根目录 <code>AGENTS.md</code>（回退 <code>CLAUDE.md</code>）。</p>
+          </div>
+          <div class="object-cell">
+            <div class="object-name">Session</div>
+            <p class="object-desc">绑定工作区与单一 Provider/模型的持久对话，以本地 SQLite 落盘，支持重开与继续。</p>
+          </div>
+          <div class="object-cell">
+            <div class="object-name">Turn</div>
+            <p class="object-desc">一次用户提交发起的一轮工作（可含多次模型请求与工具调用），状态清晰可见。</p>
+          </div>
+          <div class="object-cell">
+            <div class="object-name">Item</div>
+            <p class="object-desc">消息流中独立刷新的条目：用户消息、流式回复、可折叠工具卡片或错误提示。</p>
+          </div>
+          <div class="object-cell">
+            <div class="object-name">Approval</div>
+            <p class="object-desc">针对写入或命令执行的人工确认，展示精确 diff 或命令与 <code>cwd</code>，通过乐观锁防静默覆盖。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="simulator">
+        <div class="section-head">
+          <h2>核心闭环与单窗口交互原型</h2>
+          <span class="section-tag">Interactive State Preview</span>
+        </div>
+        <p class="section-intro">
+          点击下方状态，直接验证 <code>felo</code> 单窗口在主链路、审批乐观锁、拒绝、停止与崩溃恢复五种关键场景下的界面表现与产品语义。
+        </p>
+
+        <div class="sim-controls" role="tablist" aria-label="交互状态切换">
+          <button class="sim-tab" role="tab" aria-selected="true" data-scene="approval" type="button">1. 审批挂起与执行</button>
+          <button class="sim-tab" role="tab" aria-selected="false" data-scene="toctou" type="button">2. 审批乐观锁冲突</button>
+          <button class="sim-tab" role="tab" aria-selected="false" data-scene="deny" type="button">3. 用户拒绝（Deny）</button>
+          <button class="sim-tab" role="tab" aria-selected="false" data-scene="cancel" type="button">4. 中途停止（Cancel）</button>
+          <button class="sim-tab" role="tab" aria-selected="false" data-scene="crash" type="button">5. 崩溃恢复（未知结果）</button>
+        </div>
+
+        <p id="simNote" class="sim-note"></p>
+
+        <div class="app-window" aria-live="polite">
+          <div class="app-titlebar">
+            <div class="app-title-left">
+              <strong>felo</strong>
+              <span>workspace: ~/project/demo-rs</span>
+              <span>session: #04</span>
+            </div>
+            <div class="app-title-right">
+              <span>anthropic / claude-sonnet</span>
+              <span id="simTokens">tokens: 3,420</span>
+              <span id="simStatus" class="status-pill"></span>
+            </div>
+          </div>
+          <div id="simStream" class="app-stream"></div>
+          <div class="app-composer">
+            <div id="simDraft" class="composer-input"></div>
+            <div id="simAction" class="composer-btn"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="scope">
+        <div class="section-head">
+          <h2>V1 最小闭环与 V2 渐进边界</h2>
+          <span class="section-tag">Scope &amp; Non-Goals</span>
+        </div>
+        <p class="section-intro">
+          V1 严格锁定学习与实践现代 Harness 所需的最小闭环；V2 能力与前端接入仅在技术架构中预留薄抽象与纯数据协议边界，不在 V1 提前绑定具体 UI 框架。
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>模块</th>
+                <th><span class="badge badge-v1">V1 必做</span></th>
+                <th><span class="badge badge-v2">V2 渐进演进</span></th>
+                <th><span class="badge badge-no">明确不做</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Agent Loop</td>
+                <td>单 Agent、单活动 Turn、多轮串行工具调用、随时中断并清理资源</td>
+                <td>工具并行执行、运行中 steering / 排队消息</td>
+                <td>多 Agent 编排、后台守护任务</td>
+              </tr>
+              <tr>
+                <td>核心工具集</td>
+                <td><code>read_file</code>（分页行号）、<code>list_paths</code>、<code>search_text</code>、<code>replace_text</code>（唯一精确替换）、<code>write_file</code>（新建）、<code>run_shell</code>（一次性非交互、有界截断）</td>
+                <td>多文件 patch、文件回退检查点</td>
+                <td>交互式 PTY、内置终端模拟器、浏览器控制、MCP 全家桶</td>
+              </tr>
+              <tr>
+                <td>权限与审批</td>
+                <td>读/检索自动放行；写入与 Shell 挂起等待 <code>Allow / Deny</code>（附开发期自动批准开关）；写入前文件指纹乐观锁校验；明示宿主权限执行</td>
+                <td>窄范围会话级授权（同文件 / 同 <code>cwd</code> 完整命令）、拒绝附理由、规则持久化</td>
+                <td>OS 级不可信沙盒、AI 风险自动判官</td>
+              </tr>
+              <tr>
+                <td>会话与上下文</td>
+                <td>本地 SQLite 持久化、重启恢复与继续对话、基础 token 用量展示、加载项目根 <code>AGENTS.md</code>（回退 <code>CLAUDE.md</code>）</td>
+                <td>自动/手动上下文压缩（Compaction）、摘要条目、全文检索</td>
+                <td>历史分叉树、云同步、跨设备漫游</td>
+              </tr>
+              <tr>
+                <td>模型 Provider</td>
+                <td><code>OpenAI Chat Completions</code> + <code>Anthropic Messages</code>（先打通其一跑通闭环，再补第二个验证解耦）；会话绑定单一 Provider/模型</td>
+                <td><code>OpenAI Responses</code> 适配器、流式思考摘要折叠优化</td>
+                <td>自动路由/Fallback、跨 Provider 续传、内置网关</td>
+              </tr>
+              <tr>
+                <td>交互前端（UI 待选型）</td>
+                <td>单窗口极简布局：工作区与会话切换、流式消息列表（底部跟随/上滚锁定）、可折叠工具卡片、内联审批条、多行输入 + 停止按钮</td>
+                <td>快捷键体系、富 Markdown 与代码高亮、窗口状态记忆</td>
+                <td>多窗口、IDE 级编辑器、主题市场、插件系统</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="exceptions">
+        <div class="section-head">
+          <h2>关键异常与安全语义</h2>
+          <span class="section-tag">Failure Modes</span>
+        </div>
+        <div class="state-list">
+          <div class="state-row">
+            <h3><span>工具失败 vs 回合失败</span><span class="badge badge-warn">可自愈区分</span></h3>
+            <p>工具执行报错（如匹配失败、命令非零退出）回传模型继续修正；模型断流或网络异常使当前 Turn 进入 <code>Failed</code>，提示原因并允许重新提交。</p>
+          </div>
+          <div class="state-row">
+            <h3><span>写入乐观锁（TOCTOU）</span><span class="badge badge-ok">防数据损坏</span></h3>
+            <p>生成 diff 预览时记录文件指纹；用户点击 <code>Allow</code> 写入前复核指纹未变。若期间被外部修改，拒绝覆盖并回传错误让模型重读。</p>
+          </div>
+          <div class="state-row">
+            <h3><span>截断与边界可见</span><span class="badge badge-v1">有界输出</span></h3>
+            <p>大文件读取或长 Shell 输出按预算截断时，工具卡片显式标注“已截断”及保留范围，避免用户与模型误判完整输出。</p>
+          </div>
+          <div class="state-row">
+            <h3><span>崩溃恢复禁重放</span><span class="badge badge-no">UNKNOWN</span></h3>
+            <p>重启恢复历史时，对已获准执行但未落盘结果的动作显式标为“中断（结果未知）”，禁止自动重跑副作用，由用户核对后继续。</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="acceptance">
+        <div class="section-head">
+          <h2>两阶段验收标准</h2>
+          <span class="section-tag">Definition of Done</span>
+        </div>
+        <div class="phase-grid">
+          <div class="phase-block">
+            <h3><span class="badge badge-v1">阶段 1</span>无 UI 核心闭环（CLI）</h3>
+            <ol class="check-list">
+              <li>通过极薄 CLI 驱动 <code>felo-core</code>，在真实 Rust 项目中完成“定位 → 预览批准修改 → <code>cargo test</code> 验证 → 报告”。</li>
+              <li>点击 <strong>Deny</strong> 后工具不执行，模型收到拒绝结果并可调整方案。</li>
+              <li>在流式生成、等待审批、Shell 执行中分别触发 <strong>Cancel</strong>，均进入 <code>Cancelled</code> 且子进程清理完毕。</li>
+              <li>退出重开同一持久化会话可继续对话，且不重放历史副作用。</li>
+              <li><strong>OpenAI Chat Completions</strong> 与 <strong>Anthropic Messages</strong> 均通过多轮工具调用测试。</li>
+            </ol>
+          </div>
+          <div class="phase-block">
+            <h3><span class="badge badge-ok">阶段 2</span>交互前端闭环（UI 选型确定后）</h3>
+            <ol class="check-list">
+              <li>基于选定的 UI 方案接入 <code>felo-protocol</code> / <code>HarnessHandle</code>，完成与阶段 1 相同的端到端编码任务。</li>
+              <li>流式输出时停在底部自动跟随，上滚阅读历史时保持滚动位置不跳动。</li>
+              <li>只读工具卡片默认折叠摘要，待审批卡片内联展开 diff / 命令与 <code>Allow / Deny</code> 按钮。</li>
+              <li>点击停止后立即反馈“正在停止”，清理结束后恢复发送且保留输入框草稿。</li>
+            </ol>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const SCENES = {
+      approval: {
+        note: '主链路：只读工具自动执行并折叠；写入工具内联展开精确 diff 并挂起 Turn，等待 Allow / Deny。',
+        statusText: 'AwaitingApproval',
+        statusBg: 'var(--warning-soft)',
+        statusColor: 'var(--warning)',
+        draft: '等待当前审批完成…（草稿保留）',
+        action: '停止 (Cancel)',
+        actionStopping: false,
+        html: `
+          <div class="msg-user">把 timeout 默认值从 15 秒改成 30 秒，并跑一次 cargo test 确认。</div>
+          <div class="tool-card">
+            <div class="tool-head">
+              <span>▸ search_text · "DEFAULT_TIMEOUT"</span>
+              <span class="badge badge-ok">Completed · 2 hits</span>
+            </div>
+          </div>
+          <div class="tool-card">
+            <div class="tool-head">
+              <span>▸ read_file · src/config.rs (L1–L40)</span>
+              <span class="badge badge-ok">Completed · 40 lines</span>
+            </div>
+          </div>
+          <div class="tool-card pending">
+            <div class="tool-head">
+              <span>▾ replace_text · src/config.rs</span>
+              <span class="badge badge-warn">Waiting Approval</span>
+            </div>
+            <div class="tool-body">
+              <span class="diff-line">@@ -12,1 +12,1 @@</span>
+              <span class="diff-line diff-del">- pub const DEFAULT_TIMEOUT_SECS: u64 = 15;</span>
+              <span class="diff-line diff-add">+ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;</span>
+            </div>
+            <div class="approval-bar">
+              <span class="approval-meta">将修改工作区文件 · 写入前自动校验文件指纹（乐观锁）</span>
+              <div class="approval-actions">
+                <button class="btn-sm btn-deny" type="button" onclick="setScene('deny')">Deny</button>
+                <button class="btn-sm btn-allow" type="button" onclick="approveDemo()">Allow</button>
+              </div>
+            </div>
+          </div>
+        `
+      },
+      toctou: {
+        note: '乐观锁防覆盖：用户点击 Allow 时检测到文件指纹已变化，后端拒绝静默覆盖并将错误回传模型重读。',
+        statusText: 'Streaming',
+        statusBg: 'var(--accent-soft)',
+        statusColor: 'var(--accent)',
+        draft: '输入下一条指令…',
+        action: '停止 (Cancel)',
+        actionStopping: false,
+        html: `
+          <div class="tool-card critical">
+            <div class="tool-head">
+              <span>▾ replace_text · src/config.rs</span>
+              <span class="badge badge-no">Tool Error · File Changed</span>
+            </div>
+            <div class="tool-body">error: src/config.rs 在审批期间被外部修改（sha256 不匹配），已取消写入以防覆盖。请重新 read_file 后再提交变更。</div>
+          </div>
+          <div class="msg-assistant"><p>检测到 <code>src/config.rs</code> 刚被修改，我先重新读取最新内容再生成新的 diff。</p></div>
+        `
+      },
+      deny: {
+        note: '用户拒绝：工具不执行，后端将“用户拒绝”配对为合法工具结果回传模型，由模型调整方案或结束本轮。',
+        statusText: 'Completed',
+        statusBg: 'var(--success-soft)',
+        statusColor: 'var(--success)',
+        draft: '输入指令…',
+        action: '发送',
+        actionStopping: false,
+        html: `
+          <div class="tool-card">
+            <div class="tool-head">
+              <span>▸ replace_text · src/config.rs</span>
+              <span class="badge badge-no">Denied by User</span>
+            </div>
+          </div>
+          <div class="msg-assistant"><p>已取消对 <code>src/config.rs</code> 的修改，未改动工作区文件。如需改成其他超时值，请告诉我。</p></div>
+        `
+      },
+      cancel: {
+        note: '中途停止：点击停止后立即进入 Cancelling，终止模型流与运行中的子进程；清理完毕后进入 Cancelled，草稿不丢失。',
+        statusText: 'Cancelling → Cancelled',
+        statusBg: 'var(--warning-soft)',
+        statusColor: 'var(--warning)',
+        draft: '顺便帮我检查一下 README（草稿已保留）',
+        action: '正在停止…',
+        actionStopping: true,
+        html: `
+          <div class="tool-card">
+            <div class="tool-head">
+              <span>▾ run_shell · cargo test</span>
+              <span class="badge badge-warn">Cancelled · 已终止子进程</span>
+            </div>
+            <div class="tool-body">running 12 tests...<br>[output truncated · 已保留末尾 4 KiB · 因用户停止中断]</div>
+          </div>
+          <div class="msg-assistant"><p>本轮已停止。此前批准的 <code>src/config.rs</code> 修改继续保留在工作区。</p></div>
+        `
+      },
+      crash: {
+        note: '崩溃恢复：重启打开会话后，已进入执行但未落盘结果的副作用标为“中断（结果未知）”，禁止自动重放。',
+        statusText: 'Idle (Recovered)',
+        statusBg: 'var(--surface-subtle)',
+        statusColor: 'var(--ink-secondary)',
+        draft: '核对工作区后可继续提问…',
+        action: '发送',
+        actionStopping: false,
+        html: `
+          <div class="tool-card critical">
+            <div class="tool-head">
+              <span>▾ run_shell · cargo test --workspace</span>
+              <span class="badge badge-no">Interrupted · 结果未知</span>
+            </div>
+            <div class="tool-body">该命令在上次进程异常退出前已启动但未记录结束结果。为避免重复副作用，felo 不会自动重跑，请核对工作区状态后继续对话。</div>
+          </div>
+        `
+      }
+    };
+
+    function setScene(key) {
+      const s = SCENES[key];
+      if (!s) return;
+      document.querySelectorAll('.sim-tab').forEach(btn => {
+        btn.setAttribute('aria-selected', String(btn.dataset.scene === key));
+      });
+      document.getElementById('simNote').textContent = s.note;
+      const pill = document.getElementById('simStatus');
+      pill.style.background = s.statusBg;
+      pill.style.color = s.statusColor;
+      pill.innerHTML = `<span class="status-dot" aria-hidden="true"></span>${s.statusText}`;
+      document.getElementById('simStream').innerHTML = s.html;
+      document.getElementById('simDraft').textContent = s.draft;
+      const act = document.getElementById('simAction');
+      act.textContent = s.action;
+      act.className = s.actionStopping ? 'composer-btn stopping' : 'composer-btn';
+    }
+
+    function approveDemo() {
+      const pill = document.getElementById('simStatus');
+      pill.style.background = 'var(--success-soft)';
+      pill.style.color = 'var(--success)';
+      pill.innerHTML = '<span class="status-dot" aria-hidden="true"></span>Completed';
+      document.getElementById('simNote').textContent = '已批准执行：乐观锁校验通过并落盘，随后运行 cargo test 验证并汇报结果。';
+      document.getElementById('simStream').innerHTML = `
+        <div class="msg-user">把 timeout 默认值从 15 秒改成 30 秒，并跑一次 cargo test 确认。</div>
+        <div class="tool-card">
+          <div class="tool-head">
+            <span>▸ replace_text · src/config.rs</span>
+            <span class="badge badge-ok">Applied · sha256 verified</span>
+          </div>
+        </div>
+        <div class="tool-card">
+          <div class="tool-head">
+            <span>▸ run_shell · cargo test</span>
+            <span class="badge badge-ok">Exit 0 · 12 passed</span>
+          </div>
+        </div>
+        <div class="msg-assistant"><p>已将 <code>src/config.rs</code> 中的 <code>DEFAULT_TIMEOUT_SECS</code> 更新为 <code>30</code>，并运行 <code>cargo test</code>（12 passed, 0 failed）。</p></div>
+      `;
+      document.getElementById('simDraft').textContent = '输入下一条指令…';
+      document.getElementById('simAction').textContent = '发送';
+    }
+
+    document.querySelectorAll('.sim-tab').forEach(btn => {
+      btn.addEventListener('click', () => setScene(btn.dataset.scene));
+    });
+    setScene('approval');
+
+    // Theme toggle
+    const root = document.documentElement;
+    const themeLabel = document.getElementById('themeLabel');
+    const modes = ['auto', 'light', 'dark'];
+    const labels = { auto: '跟随系统', light: '浅色', dark: '深色' };
+    let current = localStorage.getItem('felo-doc-theme') || 'auto';
+
+    function applyTheme(mode) {
+      current = mode;
+      if (mode === 'auto') {
+        root.removeAttribute('data-theme');
+      } else {
+        root.setAttribute('data-theme', mode);
+      }
+      themeLabel.textContent = labels[mode];
+      localStorage.setItem('felo-doc-theme', mode);
+    }
+    applyTheme(current);
+
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const next = modes[(modes.indexOf(current) + 1) % modes.length];
+      applyTheme(next);
+    });
+
+    // Active nav highlight
+    const links = Array.from(document.querySelectorAll('.nav-list a'));
+    const sections = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + entry.target.id));
+        }
+      });
+    }, { rootMargin: '-20% 0px -65% 0px' });
+    sections.forEach(sec => observer.observe(sec));
+  </script>
+</body>
+</html>

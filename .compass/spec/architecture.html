@@ -1,0 +1,1251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>felo 技术架构图谱</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --surface: #ffffff;
+      --surface-subtle: #edf1f5;
+      --surface-code: #f0f3f7;
+      --border: #d4dde6;
+      --border-strong: #9eb0c2;
+      --ink: #121820;
+      --ink-secondary: #3e4c59;
+      --ink-muted: #5d6b79;
+      --accent: #1d5fa7;
+      --accent-soft: #e6f0fa;
+      --success: #18794e;
+      --success-soft: #e7f6ee;
+      --warning: #a85608;
+      --warning-soft: #fef3e6;
+      --critical: #c62828;
+      --critical-soft: #fdecec;
+      --ext-bg: #f8f9fb;
+      --pill-bg: #ffffff;
+      --font-sans: 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+      --radius: 6px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0f141a;
+        --surface: #161d26;
+        --surface-subtle: #1c2530;
+        --surface-code: #121820;
+        --border: #2a3644;
+        --border-strong: #4a5f75;
+        --ink: #e6edf3;
+        --ink-secondary: #b6c4d4;
+        --ink-muted: #8899ab;
+        --accent: #5ca4f6;
+        --accent-soft: rgba(92, 164, 246, 0.14);
+        --success: #3fb97a;
+        --success-soft: rgba(63, 185, 122, 0.15);
+        --warning: #e69d45;
+        --warning-soft: rgba(230, 157, 69, 0.15);
+        --critical: #f06a6a;
+        --critical-soft: rgba(240, 106, 106, 0.15);
+        --ext-bg: #11171f;
+        --pill-bg: #161d26;
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0f141a;
+      --surface: #161d26;
+      --surface-subtle: #1c2530;
+      --surface-code: #121820;
+      --border: #2a3644;
+      --border-strong: #4a5f75;
+      --ink: #e6edf3;
+      --ink-secondary: #b6c4d4;
+      --ink-muted: #8899ab;
+      --accent: #5ca4f6;
+      --accent-soft: rgba(92, 164, 246, 0.14);
+      --success: #3fb97a;
+      --success-soft: rgba(63, 185, 122, 0.15);
+      --warning: #e69d45;
+      --warning-soft: rgba(230, 157, 69, 0.15);
+      --critical: #f06a6a;
+      --critical-soft: rgba(240, 106, 106, 0.15);
+      --ext-bg: #11171f;
+      --pill-bg: #161d26;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      background: var(--surface-code);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.08em 0.34em;
+    }
+
+    pre {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      background: var(--surface-code);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      overflow-x: auto;
+      font-variant-numeric: tabular-nums;
+    }
+
+    pre code { background: none; border: none; padding: 0; font-size: inherit; }
+
+    .shell {
+      display: grid;
+      grid-template-columns: 208px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      padding: 24px 16px;
+      border-right: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .brand-dot { width: 9px; height: 9px; border-radius: 2px; background: var(--accent); }
+    .brand-sub { font-size: 12px; color: var(--ink-muted); margin-top: 4px; }
+
+    .nav-list {
+      list-style: none;
+      margin: 20px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .nav-list a {
+      display: block;
+      padding: 7px 10px;
+      border-radius: var(--radius);
+      color: var(--ink-secondary);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .nav-list a:hover { background: var(--surface-subtle); color: var(--ink); text-decoration: none; }
+    .nav-list a.active { background: var(--accent-soft); color: var(--accent); }
+
+    .sidebar-foot {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .meta-line { font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); }
+
+    .theme-btn {
+      appearance: none;
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 6px 10px;
+      font-size: 12px;
+      font-family: var(--font-sans);
+      cursor: pointer;
+      display: inline-flex;
+      justify-content: space-between;
+    }
+
+    .theme-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+
+    main {
+      padding: 32px 36px 68px;
+      max-width: 1340px;
+      width: 100%;
+    }
+
+    .doc-header {
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 28px;
+    }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+
+    h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.2; letter-spacing: -0.02em; }
+    .lead { margin: 0 0 14px; color: var(--ink-secondary); max-width: 78ch; }
+
+    .grammar-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .grammar-item { display: inline-flex; align-items: center; gap: 7px; }
+    .g-sample { width: 24px; height: 15px; border-radius: 3px; flex-shrink: 0; }
+    .g-crate { border: 2.2px solid var(--accent); background: var(--accent-soft); }
+    .g-mod { border: 1.2px solid var(--border-strong); background: var(--surface); }
+    .g-ext { border: 1.5px dashed var(--ink-muted); background: var(--ext-bg); }
+    .g-line-dep { width: 24px; height: 0; border-top: 2px solid var(--accent); }
+    .g-line-io { width: 24px; height: 0; border-top: 1.6px dashed var(--ink-muted); }
+
+    section { margin-bottom: 46px; scroll-margin-top: 24px; }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h2 { margin: 0; font-size: 18.5px; letter-spacing: -0.01em; }
+    .section-tag { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-muted); }
+
+    .diagram-frame {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 20px;
+      overflow-x: auto;
+    }
+
+    .diagram-frame svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 960px;
+    }
+
+    /* Strict SVG Visual Grammar */
+    .layer-rail { fill: var(--surface-subtle); stroke: var(--border); stroke-width: 1; }
+    .layer-rail-text { fill: var(--ink-muted); font-family: var(--font-sans); font-size: 12px; font-weight: 700; letter-spacing: 0.08em; }
+
+    .crate-blue { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.2; }
+    .crate-green { fill: var(--success-soft); stroke: var(--success); stroke-width: 2.2; }
+    .crate-amber { fill: var(--warning-soft); stroke: var(--warning); stroke-width: 2.2; }
+    .crate-future { fill: var(--surface-subtle); stroke: var(--border-strong); stroke-width: 1.7; stroke-dasharray: 6 4; }
+
+    .badge-blue { fill: var(--accent); }
+    .badge-green { fill: var(--success); }
+    .badge-amber { fill: var(--warning); }
+    .badge-muted { fill: var(--ink-muted); }
+    .badge-txt { fill: #ffffff; font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; letter-spacing: 0.03em; }
+
+    .mod-box { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.35; }
+    .mod-box-accent { fill: var(--surface); stroke: var(--accent); stroke-width: 1.7; }
+    .mod-box-ok { fill: var(--success-soft); stroke: var(--success); stroke-width: 1.5; }
+    .mod-box-warn { fill: var(--warning-soft); stroke: var(--warning); stroke-width: 1.5; }
+    .mod-box-crit { fill: var(--critical-soft); stroke: var(--critical); stroke-width: 1.5; }
+    .ext-box { fill: var(--ext-bg); stroke: var(--ink-muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .group-subtle { fill: var(--surface-subtle); stroke: var(--border); stroke-width: 1.2; }
+
+    .label-pill { fill: var(--pill-bg); stroke: var(--border); stroke-width: 1; }
+    .label-pill-accent { fill: var(--pill-bg); stroke: var(--accent); stroke-width: 1; }
+    .label-pill-ok { fill: var(--pill-bg); stroke: var(--success); stroke-width: 1; }
+    .label-pill-warn { fill: var(--pill-bg); stroke: var(--warning); stroke-width: 1; }
+    .label-pill-crit { fill: var(--pill-bg); stroke: var(--critical); stroke-width: 1; }
+
+    .t-title { fill: var(--ink); font-family: var(--font-mono); font-size: 13.5px; font-weight: 700; }
+    .t-label { fill: var(--ink); font-family: var(--font-sans); font-size: 13px; font-weight: 600; }
+    .t-sub { fill: var(--ink-muted); font-family: var(--font-mono); font-size: 11.2px; }
+    .t-sans { fill: var(--ink-secondary); font-family: var(--font-sans); font-size: 12px; }
+    .t-accent { fill: var(--accent); font-family: var(--font-mono); font-size: 11.2px; font-weight: 700; }
+    .t-ok { fill: var(--success); font-family: var(--font-mono); font-size: 11.2px; font-weight: 700; }
+    .t-warn { fill: var(--warning); font-family: var(--font-mono); font-size: 11.2px; font-weight: 700; }
+    .t-crit { fill: var(--critical); font-family: var(--font-mono); font-size: 11.2px; font-weight: 700; }
+
+    .l-dep { stroke: var(--accent); stroke-width: 2; fill: none; }
+    .l-proto { stroke: var(--success); stroke-width: 1.9; fill: none; }
+    .l-future { stroke: var(--ink-muted); stroke-width: 1.6; stroke-dasharray: 5 4; fill: none; }
+    .l-io { stroke: var(--ink-muted); stroke-width: 1.6; stroke-dasharray: 4 3; fill: none; }
+    .l-solid { stroke: var(--border-strong); stroke-width: 1.7; fill: none; }
+    .l-warn { stroke: var(--warning); stroke-width: 2; fill: none; }
+    .l-crit { stroke: var(--critical); stroke-width: 2; fill: none; }
+
+    /* Trait Explorer */
+    .trait-layout {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+
+    .trait-list { display: flex; flex-direction: column; gap: 6px; }
+    .trait-btn {
+      appearance: none;
+      text-align: left;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px 12px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      color: var(--ink);
+      font-family: var(--font-sans);
+    }
+
+    .trait-btn:hover { border-color: var(--border-strong); }
+    .trait-btn[aria-selected="true"] { background: var(--accent-soft); border-color: var(--accent); }
+    .trait-btn-name { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--accent); }
+    .trait-btn-sub { font-size: 11.5px; color: var(--ink-muted); }
+
+    .trait-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .trait-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .meta-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px 11px;
+      font-size: 12.5px;
+    }
+    .meta-box strong { display: block; font-family: var(--font-mono); font-size: 11px; color: var(--ink-muted); margin-bottom: 3px; }
+
+    .trait-summary {
+      background: var(--accent-soft);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 9px 12px;
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+    .trait-summary strong {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      margin-right: 8px;
+      letter-spacing: 0.02em;
+    }
+
+    .fn-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 4px;
+      border-top: 1px dashed var(--border);
+    }
+    .fn-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .fn-section-title {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--ink-muted);
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+    .fn-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .fn-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .fn-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .fn-name {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 1px 7px;
+      border-radius: 4px;
+    }
+    .fn-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .fn-tag {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--ink-muted);
+      border: 1px solid var(--border);
+    }
+    .fn-tag-accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .fn-tag-ok { background: var(--success-soft); color: var(--success); border-color: transparent; }
+    .fn-tag-warn { background: var(--warning-soft); color: var(--warning); border-color: transparent; }
+    .fn-cols {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+      gap: 10px;
+    }
+    .fn-col {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+      line-height: 1.55;
+    }
+    .fn-col-label {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--ink-muted);
+      margin-bottom: 3px;
+    }
+
+    /* ADR grid */
+    .adr-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .adr-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .adr-card.superseded { opacity: 0.62; }
+    .adr-id { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--accent); }
+    .badge { display: inline-flex; padding: 2px 7px; border-radius: 4px; font-family: var(--font-mono); font-size: 11px; font-weight: 600; }
+    .badge-ok { background: var(--success-soft); color: var(--success); }
+    .badge-muted { background: var(--surface-subtle); color: var(--ink-muted); border: 1px solid var(--border); }
+    .adr-card h3 { margin: 0; font-size: 14px; }
+    .adr-card p { margin: 0; font-size: 12.5px; color: var(--ink-secondary); }
+
+    @media (max-width: 960px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); padding: 16px 20px; }
+      .nav-list { flex-direction: row; flex-wrap: wrap; }
+      .sidebar-foot { flex-direction: row; align-items: center; justify-content: space-between; }
+      main { padding: 24px 18px 56px; }
+      .trait-layout, .trait-meta, .adr-grid, .fn-cols { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="架构目录">
+      <div>
+        <div class="brand-mark"><span class="brand-dot" aria-hidden="true"></span>felo</div>
+        <div class="brand-sub">Rust Agent Harness · 前端无关架构图谱</div>
+        <nav>
+          <ul class="nav-list">
+            <li><a href="#master" class="active">1. 核心全景架构图</a></li>
+            <li><a href="#statemachine">2. Turn 状态机图</a></li>
+            <li><a href="#invariants">3. 核心安全不变量图</a></li>
+            <li><a href="#traits">4. 5 个薄 Trait 契约</a></li>
+            <li><a href="#adrs">5. 核心 ADR 决策</a></li>
+          </ul>
+        </nav>
+      </div>
+      <div class="sidebar-foot">
+        <div class="meta-line">SPEC: .compass/spec/architecture.md<br>ADRs: 0001 – 0003</div>
+        <button id="themeToggle" class="theme-btn" type="button" aria-label="切换明暗主题">
+          <span>外观主题</span>
+          <span id="themeLabel">跟随系统</span>
+        </button>
+      </div>
+    </aside>
+
+    <main>
+      <header class="doc-header">
+        <div class="eyebrow">felo Architecture · 1 Master Diagram + 2 Mechanism Diagrams</div>
+        <h1>felo 技术架构图谱</h1>
+        <p class="lead">
+          一图统揽 4 个物理 Cargo Crate、3 层逻辑结构、线程执行器边界、核心组件划分与单向依赖关系；下方辅以状态机与安全不变量两张精炼机制图。
+        </p>
+        <div class="grammar-bar" aria-label="图例说明">
+          <span class="grammar-item"><span class="g-sample g-crate"></span><strong>粗实线 + CRATE 角标</strong>：物理 Cargo Crate</span>
+          <span class="grammar-item"><span class="g-sample g-mod"></span><strong>细实线白框</strong>：Crate 内 <code>mod</code> / 组件</span>
+          <span class="grammar-item"><span class="g-sample g-ext"></span><strong>虚线框</strong>：外部系统 / OS / 磁盘</span>
+          <span class="grammar-item"><span class="g-line-dep"></span>编译依赖 &amp; 进程内调用</span>
+          <span class="grammar-item"><span class="g-line-io"></span>外部网络 / OS / 磁盘 I/O</span>
+        </div>
+      </header>
+
+      <!-- 1. MASTER ARCHITECTURE DIAGRAM (1240 x 760, 3-layer Z-order, min arrow >= 44px) -->
+      <section id="master">
+        <div class="section-head">
+          <h2>1. 核心全景架构图（物理 Crate · 逻辑分层 · 组件划分 · 依赖方向）</h2>
+          <span class="section-tag">4 Crates · 2 Async Executors · 5 Trait Seams</span>
+        </div>
+        <div class="diagram-frame">
+          <svg viewBox="0 0 1240 760" role="img" aria-label="felo 核心全景架构图">
+            <defs>
+              <marker id="arr-dep" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+              </marker>
+              <marker id="arr-proto" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--success)" />
+              </marker>
+              <marker id="arr-muted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-muted)" />
+              </marker>
+              <marker id="arr-warn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warning)" />
+              </marker>
+              <marker id="arr-crit" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7.5" markerHeight="7.5" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--critical)" />
+              </marker>
+            </defs>
+
+            <!-- ============ LAYER 1: CONTAINERS (BOTTOM Z-ORDER) ============ -->
+            <g class="layer-containers">
+              <!-- Left Vertical Logical Layer Rails -->
+              <rect x="12" y="20" width="36" height="172" rx="5" class="layer-rail" />
+              <text x="30" y="106" text-anchor="middle" class="layer-rail-text" transform="rotate(-90 30 106)">宿主交互层</text>
+
+              <rect x="12" y="256" width="36" height="336" rx="5" class="layer-rail" />
+              <text x="30" y="424" text-anchor="middle" class="layer-rail-text" transform="rotate(-90 30 424)">内核引擎层</text>
+
+              <rect x="12" y="656" width="36" height="88" rx="5" class="layer-rail" />
+              <text x="30" y="700" text-anchor="middle" class="layer-rail-text" transform="rotate(-90 30 700)">外部与磁盘</text>
+
+              <!-- CRATE: felo-ui -->
+              <rect x="64" y="20" width="448" height="172" rx="8" class="crate-amber" />
+              <rect x="64" y="20" width="246" height="22" rx="4" class="badge-amber" />
+              <text x="74" y="35" class="badge-txt">CRATE: felo-ui · UI 选型待定</text>
+              <text x="410" y="35" class="t-warn">deps: 待选前端</text>
+
+              <!-- CRATE: felo-cli -->
+              <rect x="532" y="20" width="192" height="172" rx="8" class="crate-green" />
+              <rect x="532" y="20" width="148" height="22" rx="4" class="badge-green" />
+              <text x="542" y="35" class="badge-txt">CRATE: felo-cli · M0</text>
+
+              <!-- FUTURE: felo-server -->
+              <rect x="744" y="20" width="204" height="172" rx="8" class="crate-future" />
+              <rect x="744" y="20" width="152" height="22" rx="4" class="badge-muted" />
+              <text x="754" y="35" class="badge-txt">FUTURE: felo-server</text>
+
+              <!-- CRATE: felo-core -->
+              <rect x="64" y="256" width="884" height="336" rx="8" class="crate-blue" />
+              <rect x="64" y="256" width="332" height="22" rx="4" class="badge-blue" />
+              <text x="74" y="271" class="badge-txt">CRATE: felo-core · THREADS: TOKIO POOL</text>
+              <text x="412" y="271" class="t-accent">零 UI 依赖 · 静态装配 · 组合根 spawn() 移交所有权</text>
+
+              <!-- CRATE: felo-protocol (Right Dedicated Physical Crate) -->
+              <rect x="1016" y="20" width="212" height="572" rx="8" class="crate-green" />
+              <rect x="1016" y="20" width="212" height="22" rx="4" class="badge-green" />
+              <text x="1026" y="35" class="badge-txt">CRATE: felo-protocol (纯数据)</text>
+
+              <!-- EXTERNAL / OS / DISK BOXES -->
+              <rect x="64" y="656" width="210" height="88" rx="8" class="ext-box" />
+              <rect x="292" y="656" width="240" height="88" rx="8" class="ext-box" />
+              <rect x="550" y="656" width="220" height="88" rx="8" class="ext-box" />
+              <rect x="788" y="656" width="228" height="88" rx="8" class="ext-box" />
+            </g>
+
+            <!-- ============ LAYER 2: INTERNAL MODULES & TEXT (MID Z-ORDER) ============ -->
+            <g class="layer-nodes">
+              <!-- Inside felo-ui -->
+              <rect x="82" y="58" width="182" height="114" rx="6" class="mod-box" />
+              <text x="96" y="82" class="t-title">SessionView</text>
+              <text x="96" y="102" class="t-sans">只读视图投影（UI 无关）</text>
+              <text x="96" y="122" class="t-sub">消息流 · 折叠工具卡</text>
+              <text x="96" y="140" class="t-sub">内联 Allow / Deny</text>
+              <text x="96" y="158" class="t-sub">输入与停止控制</text>
+
+              <rect x="312" y="58" width="182" height="114" rx="6" class="mod-box" />
+              <text x="326" y="82" class="t-title">EventBridge</text>
+              <text x="326" y="102" class="t-sans">Tokio ↔ UI 事件桥接</text>
+              <text x="326" y="122" class="t-sub">先取水位 Snapshot</text>
+              <text x="326" y="140" class="t-sub">TextDelta 按项合批</text>
+              <text x="326" y="158" class="t-sub">审批/终态高优直达</text>
+
+              <!-- Inside felo-cli -->
+              <text x="550" y="76" class="t-title">终端验收壳</text>
+              <text x="550" y="100" class="t-sans">阶段 1 无 UI 闭环</text>
+              <text x="550" y="124" class="t-sub">零 UI 依赖</text>
+              <text x="550" y="146" class="t-sub">直连 HarnessHandle</text>
+              <text x="550" y="168" class="t-sub">验证内核完全解耦</text>
+
+              <!-- Inside felo-server -->
+              <text x="762" y="76" class="t-title">可选跨进程扩展</text>
+              <text x="762" y="100" class="t-sans">HTTP/WS · JSON-RPC</text>
+              <text x="762" y="124" class="t-sub">复用 felo-protocol</text>
+              <text x="762" y="146" class="t-sub">未来支持外部 TS 前端</text>
+              <text x="762" y="168" class="t-sub">V1 不实现</text>
+
+              <!-- Inside felo-core: Harness + HarnessHandle -->
+              <rect x="84" y="294" width="844" height="58" rx="6" class="mod-box-accent" />
+              <text x="100" y="316" class="t-accent">pub 唯一门面：mod harness</text>
+              <text x="100" y="338" class="t-title">Harness（后台总运行时，字段私有）  +  HarnessHandle（Clone + Send + Sync · send / subscribe）</text>
+
+              <!-- Inside felo-core: TurnRunner -->
+              <rect x="84" y="396" width="844" height="52" rx="6" class="mod-box" />
+              <text x="100" y="417" class="t-sub">pub(crate) 核心状态机：mod turn</text>
+              <text x="100" y="436" class="t-label">TurnRunner（单会话单活动 Turn · 串行工具调用 · CancellationToken · 仅面向下方 5 个薄 Trait 编程）</text>
+
+              <!-- Inside felo-core: 5 Thin Trait Modules -->
+              <rect x="84" y="492" width="156" height="82" rx="6" class="mod-box" />
+              <text x="98" y="512" class="t-sub">mod provider/</text>
+              <text x="98" y="532" class="t-title">ModelProvider</text>
+              <text x="98" y="551" class="t-sans">OpenAI Chat / Anthropic</text>
+              <text x="98" y="566" class="t-sub">V2: Responses</text>
+
+              <rect x="256" y="492" width="156" height="82" rx="6" class="mod-box" />
+              <text x="270" y="512" class="t-sub">mod tools/</text>
+              <text x="270" y="532" class="t-title">Tool · Shell</text>
+              <text x="270" y="551" class="t-sans">6 工具 + sha256 乐观锁</text>
+              <text x="270" y="566" class="t-sub">ShellExecutor</text>
+
+              <rect x="428" y="492" width="156" height="82" rx="6" class="mod-box" />
+              <text x="442" y="512" class="t-sub">mod approval</text>
+              <text x="442" y="532" class="t-title">ApprovalGate</text>
+              <text x="442" y="551" class="t-sans">Allow / Deny / Auto</text>
+              <text x="442" y="566" class="t-sub">V2: 会话记忆</text>
+
+              <rect x="600" y="492" width="156" height="82" rx="6" class="mod-box-ok" />
+              <text x="614" y="512" class="t-sub">mod store/</text>
+              <text x="614" y="532" class="t-title">SessionStore</text>
+              <text x="614" y="551" class="t-sans">SqliteSessionStore</text>
+              <text x="614" y="566" class="t-sub">共享底层 SqliteDb</text>
+
+              <rect x="772" y="492" width="156" height="82" rx="6" class="mod-box" />
+              <text x="786" y="512" class="t-sub">mod context</text>
+              <text x="786" y="532" class="t-title">ContextBuilder</text>
+              <text x="786" y="551" class="t-sans">FullHistory + AGENTS</text>
+              <text x="786" y="566" class="t-sub">V2: Compaction</text>
+
+              <!-- Inside felo-protocol -->
+              <text x="1032" y="66" class="t-ok">零重依赖（物理隔离）</text>
+              <text x="1032" y="86" class="t-sub">仅依赖: serde, serde_json</text>
+              <text x="1032" y="104" class="t-crit">禁止: tokio / ui / db</text>
+
+              <rect x="1032" y="128" width="180" height="86" rx="6" class="mod-box" />
+              <text x="1046" y="152" class="t-title">Command</text>
+              <text x="1046" y="174" class="t-sub">Submit / Cancel</text>
+              <text x="1046" y="194" class="t-sub">ResolveApproval(id)</text>
+
+              <rect x="1032" y="232" width="180" height="96" rx="6" class="mod-box" />
+              <text x="1046" y="256" class="t-title">Event</text>
+              <text x="1046" y="276" class="t-sub">epoch + event_seq</text>
+              <text x="1046" y="294" class="t-sub">TextDelta / ToolCall</text>
+              <text x="1046" y="312" class="t-sub">Approval / Finished</text>
+
+              <rect x="1032" y="346" width="180" height="86" rx="6" class="mod-box" />
+              <text x="1046" y="370" class="t-title">SessionSnapshot</text>
+              <text x="1046" y="392" class="t-sub">带 last_event_seq 水位</text>
+              <text x="1046" y="412" class="t-sub">断连/订阅重同步基准</text>
+
+              <rect x="1032" y="450" width="180" height="86" rx="6" class="mod-box" />
+              <text x="1046" y="474" class="t-title">OpaqueBlock</text>
+              <text x="1046" y="496" class="t-sub">Provider 私有续传块</text>
+              <text x="1046" y="516" class="t-sub">thinking / reasoning</text>
+
+              <!-- Inside External Boxes -->
+              <text x="80" y="678" class="t-sub">EXTERNAL · NETWORK</text>
+              <text x="80" y="702" class="t-title">LLM HTTP / SSE</text>
+              <text x="80" y="724" class="t-sub">OpenAI / Anthropic API</text>
+
+              <text x="308" y="678" class="t-sub">EXTERNAL · OS &amp; FS</text>
+              <text x="308" y="702" class="t-title">Workspace &amp; 子进程</text>
+              <text x="308" y="724" class="t-sub">Unix sh(pgid) / Win pwsh(Job)</text>
+
+              <text x="566" y="678" class="t-ok">EXTERNAL · DISK DB</text>
+              <text x="566" y="702" class="t-title">felo.db (SQLite WAL)</text>
+              <text x="566" y="724" class="t-sub">sessions + session_journal</text>
+
+              <text x="804" y="678" class="t-sub">EXTERNAL · CONFIG FILES</text>
+              <text x="804" y="702" class="t-title">config.toml &amp; AGENTS.md</text>
+              <text x="804" y="724" class="t-sub">用户配置不入 SQLite</text>
+            </g>
+
+            <!-- ============ LAYER 3: CONNECTORS & LABELS (TOP Z-ORDER, NEVER OCCLUDED) ============ -->
+            <g class="layer-connectors">
+              <!-- Inside felo-ui: EventBridge -> SessionView (48px arrow!) -->
+              <line x1="312" y1="115" x2="266" y2="115" class="l-warn" marker-end="url(#arr-warn)" />
+
+              <!-- Hosts -> felo-core top edge (64px clean corridor, zero overlap) -->
+              <line x1="360" y1="192" x2="360" y2="254" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="228" y="211" width="264" height="24" rx="12" class="label-pill-accent" />
+              <text x="360" y="227" text-anchor="middle" class="t-accent">mpsc Command / Event (同进程零序列化)</text>
+
+              <line x1="628" y1="192" x2="628" y2="254" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="572" y="211" width="112" height="24" rx="12" class="label-pill-accent" />
+              <text x="628" y="227" text-anchor="middle" class="t-accent">HarnessHandle</text>
+
+              <line x1="846" y1="192" x2="846" y2="254" class="l-future" marker-end="url(#arr-muted)" />
+
+              <!-- Inside felo-core: Harness -> TurnRunner (44px arrow!) -->
+              <line x1="506" y1="352" x2="506" y2="394" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="448" y="362" width="116" height="22" rx="11" class="label-pill" />
+              <text x="506" y="377" text-anchor="middle" class="t-sub">调度单次 Turn</text>
+
+              <!-- Inside felo-core: TurnRunner -> 5 Traits (44px arrows!) -->
+              <line x1="162" y1="448" x2="162" y2="490" class="l-solid" marker-end="url(#arr-muted)" />
+              <line x1="334" y1="448" x2="334" y2="490" class="l-solid" marker-end="url(#arr-muted)" />
+              <line x1="506" y1="448" x2="506" y2="490" class="l-solid" marker-end="url(#arr-muted)" />
+              <line x1="678" y1="448" x2="678" y2="490" class="l-proto" marker-end="url(#arr-proto)" />
+              <line x1="850" y1="448" x2="850" y2="490" class="l-solid" marker-end="url(#arr-muted)" />
+
+              <!-- Right 68px Dependency Corridor -> felo-protocol -->
+              <line x1="948" y1="106" x2="1014" y2="106" class="l-future" marker-end="url(#arr-muted)" />
+              <line x1="948" y1="418" x2="1014" y2="418" class="l-proto" marker-end="url(#arr-proto)" />
+              <rect x="954" y="384" width="56" height="22" rx="11" class="label-pill-ok" />
+              <text x="982" y="399" text-anchor="middle" class="t-ok">deps</text>
+
+              <!-- felo-core -> External / OS / Disk (64px clean corridor) -->
+              <line x1="162" y1="592" x2="162" y2="654" class="l-io" marker-end="url(#arr-muted)" />
+              <line x1="334" y1="592" x2="394" y2="654" class="l-io" marker-end="url(#arr-muted)" />
+              <line x1="678" y1="592" x2="678" y2="654" class="l-proto" marker-end="url(#arr-proto)" />
+              <line x1="850" y1="592" x2="880" y2="654" class="l-io" marker-end="url(#arr-muted)" />
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- 2. TURN STATE MACHINE (1120 x 390, all arrows >= 52px) -->
+      <section id="statemachine">
+        <div class="section-head">
+          <h2>2. Turn 核心状态机图（<code>TurnRunner</code>）</h2>
+          <span class="section-tag">Single Active Turn · Deterministic Terminal States</span>
+        </div>
+        <div class="diagram-frame">
+          <svg viewBox="0 0 1120 390" role="img" aria-label="Turn 状态机图">
+            <g class="layer-nodes">
+              <rect x="28" y="42" width="120" height="52" rx="26" class="mod-box" />
+              <text x="88" y="73" text-anchor="middle" class="t-title">Idle</text>
+
+              <rect x="208" y="42" width="152" height="52" rx="6" class="mod-box-accent" />
+              <text x="284" y="64" text-anchor="middle" class="t-title">Preparing</text>
+              <text x="284" y="82" text-anchor="middle" class="t-sub">ContextBuilder</text>
+
+              <rect x="424" y="42" width="160" height="52" rx="6" class="mod-box-accent" />
+              <text x="504" y="64" text-anchor="middle" class="t-title">Streaming</text>
+              <text x="504" y="82" text-anchor="middle" class="t-sub">接收 SSE 增量</text>
+
+              <rect x="860" y="42" width="224" height="52" rx="26" class="mod-box-ok" />
+              <text x="972" y="73" text-anchor="middle" class="t-ok" style="font-size:13.5px">Completed</text>
+
+              <rect x="414" y="160" width="180" height="58" rx="6" class="mod-box-warn" />
+              <text x="504" y="185" text-anchor="middle" class="t-title">AwaitingApproval</text>
+              <text x="504" y="204" text-anchor="middle" class="t-sub">diff + sha256 挂起</text>
+
+              <rect x="676" y="160" width="176" height="58" rx="6" class="mod-box-accent" />
+              <text x="764" y="185" text-anchor="middle" class="t-title">RunningTool</text>
+              <text x="764" y="204" text-anchor="middle" class="t-sub">TX 意图落盘 → 执行</text>
+
+              <rect x="28" y="314" width="510" height="54" rx="6" class="mod-box-warn" />
+              <text x="46" y="337" class="t-warn">任意活动态收到 Cancel → Cancelling</text>
+              <text x="46" y="356" class="t-sub">关流 · 撤销待决审批 · ShellExecutor 终止进程树 · 补齐配对</text>
+
+              <rect x="610" y="314" width="190" height="54" rx="27" class="mod-box-warn" />
+              <text x="705" y="346" text-anchor="middle" class="t-warn" style="font-size:13.5px">Cancelled</text>
+
+              <rect x="860" y="314" width="224" height="54" rx="27" class="mod-box-crit" />
+              <text x="972" y="337" text-anchor="middle" class="t-crit" style="font-size:13.5px">Failed</text>
+              <text x="972" y="356" text-anchor="middle" class="t-sub">网络 / 鉴权 / 不可恢复</text>
+            </g>
+
+            <g class="layer-connectors">
+              <!-- Idle -> Preparing (60px) -->
+              <line x1="148" y1="68" x2="206" y2="68" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="150" y="34" width="56" height="22" rx="11" class="label-pill" />
+              <text x="178" y="49" text-anchor="middle" class="t-sub">Submit</text>
+
+              <!-- Preparing -> Streaming (64px) -->
+              <line x1="360" y1="68" x2="422" y2="68" class="l-dep" marker-end="url(#arr-dep)" />
+
+              <!-- Streaming -> Completed (276px) -->
+              <line x1="584" y1="68" x2="858" y2="68" class="l-proto" marker-end="url(#arr-proto)" />
+              <rect x="646" y="55" width="152" height="24" rx="12" class="label-pill-ok" />
+              <text x="722" y="71" text-anchor="middle" class="t-ok">无工具调用且正常结束</text>
+
+              <!-- Streaming -> AwaitingApproval (66px) -->
+              <line x1="504" y1="94" x2="504" y2="158" class="l-warn" marker-end="url(#arr-warn)" />
+              <rect x="434" y="114" width="140" height="24" rx="12" class="label-pill-warn" />
+              <text x="504" y="130" text-anchor="middle" class="t-warn">需审批写入 / Shell</text>
+
+              <!-- Streaming -> RunningTool (read-only bypass) -->
+              <path d="M 584 82 L 764 82 L 764 158" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="692" y="114" width="144" height="24" rx="12" class="label-pill-accent" />
+              <text x="764" y="130" text-anchor="middle" class="t-accent">只读工具自动放行</text>
+
+              <!-- AwaitingApproval -> RunningTool (82px) -->
+              <line x1="594" y1="189" x2="674" y2="189" class="l-proto" marker-end="url(#arr-proto)" />
+              <rect x="608" y="177" width="54" height="24" rx="12" class="label-pill-ok" />
+              <text x="635" y="193" text-anchor="middle" class="t-ok">Allow</text>
+
+              <!-- AwaitingApproval -> Preparing (Deny) -->
+              <path d="M 414 189 L 310 189 L 310 96" class="l-crit" marker-end="url(#arr-crit)" />
+              <rect x="242" y="132" width="136" height="24" rx="12" class="label-pill-crit" />
+              <text x="310" y="148" text-anchor="middle" class="t-crit">Deny 写拒绝结果</text>
+
+              <!-- RunningTool -> Preparing (loop back) -->
+              <path d="M 764 218 L 764 268 L 244 268 L 244 96" class="l-dep" marker-end="url(#arr-dep)" />
+              <rect x="336" y="255" width="356" height="24" rx="12" class="label-pill-accent" />
+              <text x="514" y="271" text-anchor="middle" class="t-accent">落盘 ToolResult（含工具失败 / 乐观锁冲突）→ 下一轮请求</text>
+
+              <!-- Cancelling -> Cancelled (72px) -->
+              <line x1="538" y1="341" x2="608" y2="341" class="l-warn" marker-end="url(#arr-warn)" />
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- 3. TWO SAFETY INVARIANTS (1120 x 360, all arrows >= 52px) -->
+      <section id="invariants">
+        <div class="section-head">
+          <h2>3. 两条核心安全不变量（意图先落盘恢复 · 写入乐观锁）</h2>
+          <span class="section-tag">Crash Recovery (No Replay) · TOCTOU Guard</span>
+        </div>
+        <div class="diagram-frame">
+          <svg viewBox="0 0 1120 364" role="img" aria-label="两条核心安全不变量图">
+            <g class="layer-containers">
+              <rect x="16" y="14" width="1088" height="156" rx="8" class="group-subtle" />
+              <text x="34" y="38" class="t-ok">不变量 A · SQLite WAL 意图先落盘（sessions + session_journal 双表，崩溃严禁重放副作用）</text>
+
+              <rect x="16" y="194" width="1088" height="156" rx="8" class="group-subtle" />
+              <text x="34" y="218" class="t-accent">不变量 B · 文件修改乐观锁（TOCTOU 防静默覆盖）</text>
+            </g>
+
+            <g class="layer-nodes">
+              <!-- Top Row Nodes -->
+              <rect x="34" y="56" width="174" height="56" rx="6" class="mod-box-accent" />
+              <text x="121" y="79" text-anchor="middle" class="t-title">TX 1: 意图落盘</text>
+              <text x="121" y="98" text-anchor="middle" class="t-sub">ToolExecutionStarted</text>
+
+              <rect x="264" y="56" width="160" height="56" rx="6" class="mod-box-warn" />
+              <text x="344" y="79" text-anchor="middle" class="t-title">执行副作用</text>
+              <text x="344" y="98" text-anchor="middle" class="t-sub">写文件 / 跑 Shell</text>
+
+              <rect x="480" y="56" width="184" height="56" rx="6" class="mod-box-ok" />
+              <text x="572" y="79" text-anchor="middle" class="t-title">TX 2: 结果落盘</text>
+              <text x="572" y="98" text-anchor="middle" class="t-sub">ToolExecutionFinished</text>
+
+              <rect x="724" y="50" width="362" height="102" rx="6" class="mod-box-crit" />
+              <text x="742" y="74" class="t-crit">若在“执行副作用”期间崩溃 / 断电：</text>
+              <text x="742" y="97" class="t-sans">· WAL 自动回滚未提交事务（无半行撕裂尾）</text>
+              <text x="742" y="118" class="t-sans">· 扫描未闭合 Started → 补写 Interrupted(Unknown)</text>
+              <text x="742" y="139" class="t-sub">严禁重放，由用户核对工作区后继续</text>
+
+              <!-- Bottom Row Nodes -->
+              <rect x="34" y="238" width="204" height="84" rx="6" class="mod-box" />
+              <text x="50" y="264" class="t-title">1. prepare_preview</text>
+              <text x="50" y="286" class="t-sub">校验路径 ∈ Workspace</text>
+              <text x="50" y="306" class="t-sub">生成 diff + 记录 sha256</text>
+
+              <rect x="294" y="238" width="164" height="84" rx="6" class="mod-box-warn" />
+              <text x="310" y="264" class="t-title">2. ApprovalGate</text>
+              <text x="310" y="286" class="t-sub">UI 展示 diff 预览</text>
+              <text x="310" y="306" class="t-sub">等待用户 Allow</text>
+
+              <rect x="514" y="238" width="206" height="84" rx="6" class="mod-box-accent" />
+              <text x="530" y="264" class="t-title">3. 落盘前复核 sha256</text>
+              <text x="530" y="286" class="t-sub">比对磁盘当前指纹</text>
+              <text x="530" y="306" class="t-sub">防审批期被外部修改</text>
+
+              <rect x="786" y="234" width="300" height="40" rx="6" class="mod-box-ok" />
+              <text x="804" y="259" class="t-ok">指纹一致 → 原子替换落盘成功</text>
+
+              <rect x="786" y="288" width="300" height="40" rx="6" class="mod-box-crit" />
+              <text x="804" y="313" class="t-crit">指纹变化 → 拒写并报错让模型重读</text>
+            </g>
+
+            <g class="layer-connectors">
+              <!-- Top connectors (56px each!) -->
+              <line x1="208" y1="84" x2="262" y2="84" class="l-dep" marker-end="url(#arr-dep)" />
+              <line x1="424" y1="84" x2="478" y2="84" class="l-proto" marker-end="url(#arr-proto)" />
+              <path d="M 344 112 L 344 142 L 722 142" class="l-crit" marker-end="url(#arr-crit)" />
+              <rect x="448" y="130" width="128" height="22" rx="11" class="label-pill-crit" />
+              <text x="512" y="145" text-anchor="middle" class="t-crit">进程崩溃 / 断电路径</text>
+
+              <!-- Bottom connectors (56px & 66px!) -->
+              <line x1="238" y1="280" x2="292" y2="280" class="l-dep" marker-end="url(#arr-dep)" />
+              <line x1="458" y1="280" x2="512" y2="280" class="l-warn" marker-end="url(#arr-warn)" />
+              <line x1="720" y1="266" x2="784" y2="254" class="l-proto" marker-end="url(#arr-proto)" />
+              <line x1="720" y1="294" x2="784" y2="308" class="l-crit" marker-end="url(#arr-crit)" />
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <!-- 4. INTERACTIVE 5 THIN TRAITS -->
+      <section id="traits">
+        <div class="section-head">
+          <h2>4. 5 个薄 Trait 契约（点选查看最小签名）</h2>
+          <span class="section-tag">V1 Core + V2 Evolution Seams</span>
+        </div>
+        <div class="trait-layout">
+          <div class="trait-list" role="tablist" aria-label="5 个抽象边界">
+            <button class="trait-btn" role="tab" aria-selected="true" data-trait="provider" type="button">
+              <span class="trait-btn-name">ModelProvider</span>
+              <span class="trait-btn-sub">流式协议与 OpaqueBlock</span>
+            </button>
+            <button class="trait-btn" role="tab" aria-selected="false" data-trait="tool" type="button">
+              <span class="trait-btn-name">Tool / ShellExecutor</span>
+              <span class="trait-btn-sub">乐观锁与跨平台进程清理</span>
+            </button>
+            <button class="trait-btn" role="tab" aria-selected="false" data-trait="approval" type="button">
+              <span class="trait-btn-name">ApprovalGate</span>
+              <span class="trait-btn-sub">审批挂起与 V2 记忆策略</span>
+            </button>
+            <button class="trait-btn" role="tab" aria-selected="false" data-trait="store" type="button">
+              <span class="trait-btn-name">SessionStore</span>
+              <span class="trait-btn-sub">SqliteDb WAL 与恢复不变量</span>
+            </button>
+            <button class="trait-btn" role="tab" aria-selected="false" data-trait="context" type="button">
+              <span class="trait-btn-name">ContextBuilder</span>
+              <span class="trait-btn-sub">指令注入与 V2 自动压缩</span>
+            </button>
+          </div>
+          <div class="trait-panel" aria-live="polite">
+            <div class="trait-summary">
+              <strong>核心边界</strong><span id="traitSummary"></span>
+            </div>
+            <div class="trait-meta">
+              <div class="meta-box"><strong>V1 默认实现</strong><span id="traitV1"></span></div>
+              <div class="meta-box"><strong>V2 渐进扩展（TurnRunner 零改动）</strong><span id="traitV2"></span></div>
+            </div>
+            <pre><code id="traitCode"></code></pre>
+            <div class="fn-section">
+              <div class="fn-section-head">
+                <span class="fn-section-title">方法职责与设计依据</span>
+                <span class="badge badge-muted" id="traitFnCount"></span>
+              </div>
+              <div class="fn-list" id="traitMethods"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. ADRs -->
+      <section id="adrs">
+        <div class="section-head">
+          <h2>5. 核心架构决策记录（ADR）</h2>
+          <span class="section-tag">.compass/adr/0001–0003</span>
+        </div>
+        <div class="adr-grid">
+          <div class="adr-card">
+            <div class="adr-id"><span>ADR-0001</span><span class="badge badge-ok">Accepted</span></div>
+            <h3>静态装配内置核心循环</h3>
+            <p>放弃动态插件树与 DI 容器，采用静态装配 + 5 个薄 Trait + 组合根 <code>spawn()</code> 移交所有权。</p>
+          </div>
+          <div class="adr-card">
+            <div class="adr-id"><span>ADR-0002</span><span class="badge badge-ok">Accepted</span></div>
+            <h3>独立 <code>felo-protocol</code> + <code>EventBridge</code></h3>
+            <p>用零重依赖 <code>felo-protocol</code> 在编译期锁死纯数据契约，通过 <code>HarnessHandle</code> 与 <code>EventBridge</code> 解耦内核与任意前端。</p>
+          </div>
+          <div class="adr-card">
+            <div class="adr-id"><span>ADR-0003</span><span class="badge badge-ok">Accepted</span></div>
+            <h3>内嵌 SQLite WAL + 意图先落盘</h3>
+            <p>物理共享 <code>SqliteDb</code>（WAL 双表）、逻辑暴露 <code>SessionStore</code>；用户配置归本地 <code>Config</code> 文件不入库，崩溃恢复严禁重放。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const TRAITS = {
+      provider: {
+        summary: '屏蔽各家大模型 HTTP/SSE 协议差异，对外只输出统一的流式 ModelEvent 与不透明续传块 OpaqueBlock。',
+        v1: 'M0 先通 OpenAiChatProvider（支持自定义 base_url）；M1 补 AnthropicProvider 验证无协议泄漏。',
+        v2: '新增 OpenAiResponsesProvider，同样以 OpaqueBlock 透传 reasoning item。',
+        code: `#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn stream_turn(
+        &self,
+        req: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelEventStream, ProviderError>;
+}`,
+        methods: [
+          {
+            name: 'stream_turn',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '唯一入口', tone: 'ok' }],
+            role: '向大模型发起一轮流式请求，返回统一事件流 ModelEventStream（文本增量、完整工具调用、用量、OpaqueBlock、终止原因）。',
+            why: '只保留流式方法而不拆 complete()/stream() 两套分支；用统一 ModelEvent 隔离 OpenAI / Anthropic 协议差异；显式传入 cancel 确保用户停止时立刻断开底层 SSE 连接，不空耗 token。'
+          }
+        ]
+      },
+      tool: {
+        summary: '用 prepare_preview → execute 两阶段切分，从类型层面消除“审批预览与实际执行不一致（TOCTOU）”并支撑意图先落盘。',
+        v1: '6 个内置工具 + 写入 sha256 乐观锁 + Unix/Windows ShellExecutor 进程树清理。',
+        v2: '新增 apply_patch 或文件检查点工具，直接注册进 ToolRegistry。',
+        code: `#[async_trait]
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> ToolSpec;
+    fn requires_approval(&self) -> bool;
+    async fn prepare_preview(&self, ctx: &ToolContext, args: &Value) -> Result<ToolPreview, ToolError>;
+    async fn execute(&self, ctx: &ToolContext, prepared: ToolPreview, cancel: CancellationToken) -> Result<ToolOutput, ToolError>;
+}`,
+        methods: [
+          {
+            name: 'spec',
+            tags: [{ label: 'sync', tone: 'muted' }, { label: '元信息', tone: 'muted' }],
+            role: '声明工具名称、说明与 JSON Schema，供 ContextBuilder 组装发给模型的工具定义列表。',
+            why: '纯静态元信息、无 I/O 与副作用，同步返回最简洁，启动注册或每轮组装请求时均可零成本读取。'
+          },
+          {
+            name: 'requires_approval',
+            tags: [{ label: 'sync', tone: 'muted' }, { label: '权限边界', tone: 'accent' }],
+            role: '声明该工具是否需要人工审批（只读工具为 false，写文件与 run_shell 为 true）。',
+            why: '让 TurnRunner 在编排层统一决定是否走 ApprovalGate，工具实现本身不耦合 UI 或审批策略。'
+          },
+          {
+            name: 'prepare_preview',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '两阶段 · 预检', tone: 'warn' }],
+            role: '校验参数与工作区路径边界，生成 diff / 命令预览，并计算目标文件 sha256 指纹打包为 ToolPreview。',
+            why: '把非法参数和越界路径拦在审批弹窗之前；同时锁定“待审批动作 + 文件指纹”，避免审批前后的参数漂移。'
+          },
+          {
+            name: 'execute',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '两阶段 · 执行', tone: 'ok' }],
+            role: '消费上一步产出的 ToolPreview 真正执行副作用（写文件前复核 sha256），返回有界截断的 ToolOutput。',
+            why: '入参是 ToolPreview 而非原始 JSON args，防呆锁死“所审即所执”；同时允许 TurnRunner 在调用 execute 前先落盘 ToolExecutionStarted 意图，并传入 cancel 及时终止子进程。'
+          }
+        ]
+      },
+      approval: {
+        summary: '将“审批策略”与核心循环解耦，使开发期自动放行、V1 人工确认与 V2 会话记忆策略可无痛替换。',
+        v1: 'InteractiveGate（挂起等待 Allow / Deny）+ 开发期 AutoApproveGate。',
+        v2: '替换为带会话级窄范围记忆与 DenyReason 的策略实现，TurnRunner 零改动。',
+        code: `#[async_trait]
+pub trait ApprovalGate: Send + Sync {
+    async fn request_approval(&self, req: ApprovalRequest, cancel: CancellationToken) -> ApprovalDecision;
+}
+
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny { reason: Option<String> }, // V1 传 None，V2 启用
+}`,
+        methods: [
+          {
+            name: 'request_approval',
+            tags: [{ label: 'async', tone: 'accent' }, { label: 'V2 预留', tone: 'ok' }],
+            role: '提交待审批快照（含 approval_id 与预览），异步挂起直到用户或策略返回 AllowOnce / Deny 决定。',
+            why: '返回确定的 ApprovalDecision 而非 Result，因为拒绝审批是正常业务分支（回传模型调整方案），不是系统错误；Deny 预留 reason: Option<String> 让 V2 启用拒绝理由时不破坏签名。'
+          }
+        ]
+      },
+      store: {
+        summary: '只管会话事务数据，以“加载即恢复 + 仅追加事件流”锁死崩溃不重放副作用的核心不变量。',
+        v1: 'SqliteSessionStore（共享底层 SqliteDb WAL 连接，sessions + session_journal 双表）；用户配置归 Config 文件。',
+        v2: '新增持久域（如 RuleStore）共用 SqliteDb 但各自暴露独立小 Trait。',
+        code: `#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn list_sessions(&self) -> Result<Vec<SessionMeta>, StoreError>;
+    async fn load_and_recover(&self, id: &SessionId) -> Result<RecoveredSession, StoreError>;
+    async fn append_event(&self, id: &SessionId, event: SessionRecord) -> Result<u64, StoreError>;
+}`,
+        methods: [
+          {
+            name: 'list_sessions',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '轻量索引', tone: 'muted' }],
+            role: '读取会话元数据列表（标题、工作区、更新时间），供侧边栏或 CLI 选择切换。',
+            why: '只扫轻量 sessions 索引表，避免启动或切换界面时把全部历史事件拉进内存。'
+          },
+          {
+            name: 'load_and_recover',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '核心防呆', tone: 'warn' }],
+            role: '加载指定会话历史，并自动扫描未闭合的 ToolExecutionStarted 意图，补写 Interrupted(Unknown) 闭合 Turn。',
+            why: '刻意将 load 与 recover 合并为单个方法，从接口层杜绝“调用方忘了恢复就直接续跑脏会话”导致重放副作用的隐患。'
+          },
+          {
+            name: 'append_event',
+            tags: [{ label: 'async', tone: 'accent' }, { label: '追加写', tone: 'ok' }],
+            role: '以追加事务原子写入一条确定事实记录，并返回单调递增的 record_seq。',
+            why: '不提供整块覆写 save_session()，确保“意图先落盘（Intent-First）”的原子提交语义，且避免长会话写放大。（实际编码时配套提供建会话入口）'
+          }
+        ]
+      },
+      context: {
+        summary: '将系统提示、工作区指令与历史裁剪/压缩策略封装在单一边界内，TurnRunner 永远只面对原始事实流。',
+        v1: 'FullHistoryContextBuilder（系统提示 + AGENTS.md/CLAUDE.md + 完整历史 + token 统计）。',
+        v2: '内部插入 Compaction 摘要与保留尾部边界，TurnRunner 无需感知。',
+        code: `#[async_trait]
+pub trait ContextBuilder: Send + Sync {
+    async fn build(&self, workspace: &WorkspaceConfig, history: &[SessionRecord]) -> Result<BuiltContext, ContextError>;
+}`,
+        methods: [
+          {
+            name: 'build',
+            tags: [{ label: 'async', tone: 'accent' }, { label: 'V2 预留', tone: 'ok' }],
+            role: '加载项目根 AGENTS.md（回退 CLAUDE.md）并将历史 SessionRecord 组装成可发给模型的 BuiltContext。',
+            why: '提前定义为 async fn：V1 需读盘加载项目指令，更重要的是 V2 做自动压缩（Compaction）时内部可能需异步调模型生成摘要；输入原始 &[SessionRecord] 让裁剪与 OpaqueBlock 透传对循环完全透明。'
+          }
+        ]
+      }
+    };
+
+    function setTrait(key) {
+      const t = TRAITS[key];
+      if (!t) return;
+      document.querySelectorAll('.trait-btn').forEach(b => b.setAttribute('aria-selected', String(b.dataset.trait === key)));
+      document.getElementById('traitSummary').textContent = t.summary;
+      document.getElementById('traitV1').textContent = t.v1;
+      document.getElementById('traitV2').textContent = t.v2;
+      document.getElementById('traitCode').textContent = t.code;
+      document.getElementById('traitFnCount').textContent = t.methods.length + ' 个方法';
+
+      const listEl = document.getElementById('traitMethods');
+      listEl.textContent = '';
+      t.methods.forEach(m => {
+        const card = document.createElement('div');
+        card.className = 'fn-card';
+
+        const head = document.createElement('div');
+        head.className = 'fn-card-head';
+
+        const name = document.createElement('span');
+        name.className = 'fn-name';
+        name.textContent = m.name + '()';
+        head.appendChild(name);
+
+        const tags = document.createElement('div');
+        tags.className = 'fn-tags';
+        m.tags.forEach(tag => {
+          const span = document.createElement('span');
+          span.className = 'fn-tag' + (tag.tone && tag.tone !== 'muted' ? ' fn-tag-' + tag.tone : '');
+          span.textContent = tag.label;
+          tags.appendChild(span);
+        });
+        head.appendChild(tags);
+        card.appendChild(head);
+
+        const cols = document.createElement('div');
+        cols.className = 'fn-cols';
+
+        const roleCol = document.createElement('div');
+        roleCol.className = 'fn-col';
+        const roleLabel = document.createElement('span');
+        roleLabel.className = 'fn-col-label';
+        roleLabel.textContent = '作用（做什么）';
+        roleCol.appendChild(roleLabel);
+        roleCol.appendChild(document.createTextNode(m.role));
+
+        const whyCol = document.createElement('div');
+        whyCol.className = 'fn-col';
+        const whyLabel = document.createElement('span');
+        whyLabel.className = 'fn-col-label';
+        whyLabel.textContent = '为什么这么定义（设计取舍）';
+        whyCol.appendChild(whyLabel);
+        whyCol.appendChild(document.createTextNode(m.why));
+
+        cols.appendChild(roleCol);
+        cols.appendChild(whyCol);
+        card.appendChild(cols);
+        listEl.appendChild(card);
+      });
+    }
+    document.querySelectorAll('.trait-btn').forEach(b => b.addEventListener('click', () => setTrait(b.dataset.trait)));
+    setTrait('provider');
+
+    const root = document.documentElement;
+    const themeLabel = document.getElementById('themeLabel');
+    const modes = ['auto', 'light', 'dark'];
+    const labels = { auto: '跟随系统', light: '浅色', dark: '深色' };
+    let current = localStorage.getItem('felo-doc-theme') || 'auto';
+    function applyTheme(mode) {
+      current = mode;
+      if (mode === 'auto') root.removeAttribute('data-theme');
+      else root.setAttribute('data-theme', mode);
+      themeLabel.textContent = labels[mode];
+      localStorage.setItem('felo-doc-theme', mode);
+    }
+    applyTheme(current);
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      applyTheme(modes[(modes.indexOf(current) + 1) % modes.length]);
+    });
+
+    const links = Array.from(document.querySelectorAll('.nav-list a'));
+    const sections = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + entry.target.id));
+        }
+      });
+    }, { rootMargin: '-18% 0px -65% 0px' });
+    sections.forEach(sec => observer.observe(sec));
+  </script>
+</body>
+</html>

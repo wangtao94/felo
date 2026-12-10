@@ -1,0 +1,45 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{ApprovalId, CommandId, SessionId, TurnId};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    Deny { reason: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    OpenSession {
+        command_id: CommandId,
+        session_id: SessionId,
+    },
+    Submit {
+        command_id: CommandId,
+        session_id: SessionId,
+        text: String,
+    },
+    Cancel {
+        command_id: CommandId,
+        session_id: SessionId,
+        turn_id: TurnId,
+    },
+    ResolveApproval {
+        command_id: CommandId,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+}
+
+impl Command {
+    pub fn command_id(&self) -> &CommandId {
+        match self {
+            Self::OpenSession { command_id, .. }
+            | Self::Submit { command_id, .. }
+            | Self::Cancel { command_id, .. }
+            | Self::ResolveApproval { command_id, .. } => command_id,
+        }
+    }
+}

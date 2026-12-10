@@ -1,0 +1,18 @@
+//! `felo` 进程内与未来跨进程共享的纯数据协议契约。
+//!
+//! 本 crate 仅允许依赖 `serde` 与 `serde_json`，物理禁止引入 `tokio`、回调闭包或 Channel。
+
+mod command;
+mod event;
+mod ids;
+mod snapshot;
+mod types;
+
+pub use command::{ApprovalDecision, Command};
+pub use event::{Event, EventEnvelope};
+pub use ids::{ApprovalId, CommandId, ItemId, SessionId, ToolCallId, TurnId};
+pub use snapshot::{Item, SessionSnapshot};
+pub use types::{
+    ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolCallStatus,
+    ToolOutput, ToolPreview, TurnState,
+};

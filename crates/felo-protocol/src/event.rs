@@ -1,0 +1,47 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    ApprovalRequest, ErrorInfo, ItemId, SessionId, TokenUsage, ToolCallId, ToolCallStatus,
+    ToolPreview, TurnId, TurnState,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub session_id: SessionId,
+    pub turn_id: Option<TurnId>,
+    pub stream_epoch: u64,
+    pub event_seq: u64,
+    pub payload: Event,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    TurnStateChanged {
+        state: TurnState,
+    },
+    TextDelta {
+        item_id: ItemId,
+        delta: String,
+    },
+    ToolCallUpdated {
+        item_id: ItemId,
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        preview: Option<ToolPreview>,
+        status: ToolCallStatus,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    UsageUpdated {
+        usage: TokenUsage,
+    },
+    ErrorRaised {
+        item_id: Option<ItemId>,
+        error: ErrorInfo,
+    },
+    TurnFinished {
+        final_state: TurnState,
+    },
+}

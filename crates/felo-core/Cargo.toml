@@ -1,0 +1,8 @@
+[package]
+name = "felo-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+felo-protocol.workspace = true

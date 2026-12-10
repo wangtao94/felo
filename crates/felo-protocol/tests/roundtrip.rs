@@ -1,0 +1,239 @@
+use std::fmt::Debug;
+
+use felo_protocol::{
+    ApprovalDecision, ApprovalId, Command, CommandId, Event, EventEnvelope, Item, ItemId,
+    OpaqueBlock, SessionId, SessionSnapshot, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId,
+    TurnState,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+fn assert_roundtrip<T>(value: &T, expected_json: Value)
+where
+    T: Debug + PartialEq + Serialize + DeserializeOwned,
+{
+    let encoded = serde_json::to_string(value).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encoded).unwrap(),
+        expected_json
+    );
+    assert_eq!(&serde_json::from_str::<T>(&encoded).unwrap(), value);
+}
+
+fn assert_json_roundtrip<T>(expected_json: Value)
+where
+    T: Debug + PartialEq + Serialize + DeserializeOwned,
+{
+    let value = serde_json::from_value::<T>(expected_json.clone()).unwrap();
+    assert_roundtrip(&value, expected_json);
+}
+
+#[test]
+fn ids_are_bare_json_strings() {
+    assert_roundtrip(&CommandId::new("command-1"), json!("command-1"));
+    assert_roundtrip(&SessionId::new("session-1"), json!("session-1"));
+    assert_roundtrip(&TurnId::new("turn-1"), json!("turn-1"));
+    assert_roundtrip(&ItemId::new("item-1"), json!("item-1"));
+    assert_roundtrip(&ApprovalId::new("approval-1"), json!("approval-1"));
+    assert_roundtrip(&ToolCallId::new("tool-call-1"), json!("tool-call-1"));
+}
+
+#[test]
+fn approval_decisions_use_snake_case_type_tags() {
+    assert_roundtrip(&ApprovalDecision::AllowOnce, json!({"type": "allow_once"}));
+    assert_roundtrip(
+        &ApprovalDecision::Deny {
+            reason: Some("outside workspace".into()),
+        },
+        json!({"type": "deny", "reason": "outside workspace"}),
+    );
+    assert_roundtrip(
+        &ApprovalDecision::Deny { reason: None },
+        json!({"type": "deny", "reason": null}),
+    );
+}
+
+#[test]
+fn commands_use_snake_case_type_tags() {
+    let open = Command::OpenSession {
+        command_id: "c1".into(),
+        session_id: "s1".into(),
+    };
+    assert_eq!(open.command_id().as_str(), "c1");
+    assert_roundtrip(
+        &open,
+        json!({"type": "open_session", "command_id": "c1", "session_id": "s1"}),
+    );
+
+    let submit = Command::Submit {
+        command_id: "c2".into(),
+        session_id: "s1".into(),
+        text: "你好".into(),
+    };
+    assert_eq!(submit.command_id().as_str(), "c2");
+    assert_roundtrip(
+        &submit,
+        json!({"type": "submit", "command_id": "c2", "session_id": "s1", "text": "你好"}),
+    );
+
+    let cancel = Command::Cancel {
+        command_id: "c3".into(),
+        session_id: "s1".into(),
+        turn_id: "t1".into(),
+    };
+    assert_eq!(cancel.command_id().as_str(), "c3");
+    assert_roundtrip(
+        &cancel,
+        json!({"type": "cancel", "command_id": "c3", "session_id": "s1", "turn_id": "t1"}),
+    );
+
+    let resolve = Command::ResolveApproval {
+        command_id: "c4".into(),
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::AllowOnce,
+    };
+    assert_eq!(resolve.command_id().as_str(), "c4");
+    assert_roundtrip(
+        &resolve,
+        json!({
+            "type": "resolve_approval", "command_id": "c4", "approval_id": "a1",
+            "decision": {"type": "allow_once"}
+        }),
+    );
+}
+
+#[test]
+fn turn_states_are_snake_case_strings() {
+    for (state, name) in [
+        (TurnState::Idle, "idle"),
+        (TurnState::Preparing, "preparing"),
+        (TurnState::Streaming, "streaming"),
+        (TurnState::AwaitingApproval, "awaiting_approval"),
+        (TurnState::RunningTool, "running_tool"),
+        (TurnState::Cancelling, "cancelling"),
+        (TurnState::Completed, "completed"),
+        (TurnState::Cancelled, "cancelled"),
+        (TurnState::Failed, "failed"),
+    ] {
+        assert_roundtrip(&state, json!(name));
+    }
+}
+
+#[test]
+fn tool_call_outcomes_use_snake_case_type_tags() {
+    for outcome in [
+        json!({
+            "type": "succeeded",
+            "output": {"content": "partial output", "truncated": true, "original_bytes": 2048}
+        }),
+        json!({"type": "failed", "code": "write_failed", "message": "Permission denied"}),
+        json!({"type": "denied", "reason": "Keep the file unchanged"}),
+        json!({"type": "cancelled_before_execution"}),
+        json!({"type": "interrupted_unknown"}),
+    ] {
+        assert_json_roundtrip::<ToolCallOutcome>(outcome);
+    }
+}
+
+#[test]
+fn tool_call_statuses_use_snake_case_type_tags() {
+    for status in [
+        json!({"type": "awaiting_approval"}),
+        json!({"type": "running"}),
+        json!({"type": "finished", "outcome": {"type": "interrupted_unknown"}}),
+    ] {
+        assert_json_roundtrip::<ToolCallStatus>(status);
+    }
+}
+
+fn approval_request_json() -> Value {
+    json!({
+        "approval_id": "a1",
+        "turn_id": "t1",
+        "tool_call_id": "tc1",
+        "tool_name": "replace_text",
+        "preview": {
+            "summary": "Change greeting",
+            "detail": "- hello\n+ 你好",
+            "cwd": "/workspace",
+            "file_path": "/workspace/greeting.txt"
+        }
+    })
+}
+
+fn error_info_json() -> Value {
+    json!({"code": "stream_closed", "message": "The stream ended early", "recoverable": true})
+}
+
+#[test]
+fn every_event_roundtrips_in_an_envelope() {
+    for payload in [
+        json!({"type": "turn_state_changed", "state": "streaming"}),
+        json!({"type": "text_delta", "item_id": "i1", "delta": "你好"}),
+        json!({
+            "type": "tool_call_updated", "item_id": "i2", "tool_call_id": "tc1",
+            "tool_name": "replace_text", "preview": null, "status": {"type": "running"}
+        }),
+        json!({"type": "approval_requested", "request": approval_request_json()}),
+        json!({"type": "usage_updated", "usage": {"input_tokens": 20, "output_tokens": 7}}),
+        json!({"type": "error_raised", "item_id": "i1", "error": error_info_json()}),
+        json!({"type": "error_raised", "item_id": null, "error": error_info_json()}),
+        json!({"type": "turn_finished", "final_state": "cancelled"}),
+    ] {
+        assert_json_roundtrip::<Event>(payload.clone());
+        assert_json_roundtrip::<EventEnvelope>(json!({
+            "session_id": "s1", "turn_id": "t1", "stream_epoch": 2, "event_seq": 42,
+            "payload": payload
+        }));
+    }
+    assert_json_roundtrip::<EventEnvelope>(json!({
+        "session_id": "s1", "turn_id": null, "stream_epoch": 2, "event_seq": 43,
+        "payload": {"type": "error_raised", "item_id": null, "error": error_info_json()}
+    }));
+}
+
+fn opaque_block_json() -> Value {
+    json!({
+        "provider": "anthropic",
+        "schema_version": 1,
+        "data": {"type": "thinking", "signature": "opaque", "extra": [null, true, 7, {"key": "值"}]}
+    })
+}
+
+#[test]
+fn opaque_blocks_preserve_provider_json() {
+    assert_json_roundtrip::<OpaqueBlock>(opaque_block_json());
+}
+
+#[test]
+fn session_items_and_full_snapshot_roundtrip() {
+    let request = approval_request_json();
+    let items = [
+        json!({"type": "user_message", "id": "i1", "text": "Update the greeting"}),
+        json!({
+            "type": "assistant_message", "id": "i2", "text": "I can update it",
+            "opaque_blocks": [opaque_block_json()]
+        }),
+        json!({
+            "type": "tool_call", "id": "i3", "tool_call_id": "tc1",
+            "tool_name": "replace_text", "preview": request["preview"],
+            "status": {"type": "awaiting_approval"}
+        }),
+        json!({"type": "error_notice", "id": "i4", "error": error_info_json()}),
+    ];
+    for item in &items {
+        assert_json_roundtrip::<Item>(item.clone());
+    }
+    assert_json_roundtrip::<SessionSnapshot>(json!({
+        "session_id": "s1",
+        "workspace_path": "/workspace",
+        "provider": "anthropic",
+        "model": "example-model",
+        "last_event_seq": 42,
+        "stream_epoch": 2,
+        "turn_state": "awaiting_approval",
+        "active_turn_id": "t1",
+        "items": items,
+        "pending_approval": request
+    }));
+}

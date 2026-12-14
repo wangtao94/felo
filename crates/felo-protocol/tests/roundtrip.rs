@@ -1,9 +1,9 @@
 use std::fmt::Debug;
 
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, Command, CommandId, Event, EventEnvelope, Item, ItemId,
-    OpaqueBlock, SessionId, SessionSnapshot, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId,
-    TurnState,
+    ActiveTurn, ApprovalDecision, ApprovalId, Command, CommandId, ErrorInfo, Event, EventEnvelope,
+    FinishedTurn, Item, ItemId, OpaqueBlock, SessionId, SessionSnapshot, ToolCallId,
+    ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome, TurnPhase,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -103,20 +103,45 @@ fn commands_use_snake_case_type_tags() {
 }
 
 #[test]
-fn turn_states_are_snake_case_strings() {
-    for (state, name) in [
-        (TurnState::Idle, "idle"),
-        (TurnState::Preparing, "preparing"),
-        (TurnState::Streaming, "streaming"),
-        (TurnState::AwaitingApproval, "awaiting_approval"),
-        (TurnState::RunningTool, "running_tool"),
-        (TurnState::Cancelling, "cancelling"),
-        (TurnState::Completed, "completed"),
-        (TurnState::Cancelled, "cancelled"),
-        (TurnState::Failed, "failed"),
+fn turn_phases_are_snake_case_strings() {
+    for (phase, name) in [
+        (TurnPhase::Preparing, "preparing"),
+        (TurnPhase::Streaming, "streaming"),
+        (TurnPhase::AwaitingApproval, "awaiting_approval"),
+        (TurnPhase::RunningTool, "running_tool"),
+        (TurnPhase::Cancelling, "cancelling"),
     ] {
-        assert_roundtrip(&state, json!(name));
+        assert_roundtrip(&phase, json!(name));
     }
+}
+
+#[test]
+fn turn_outcomes_are_snake_case_strings() {
+    for (outcome, name) in [
+        (TurnOutcome::Completed, "completed"),
+        (TurnOutcome::Cancelled, "cancelled"),
+        (TurnOutcome::Failed, "failed"),
+    ] {
+        assert_roundtrip(&outcome, json!(name));
+    }
+}
+
+#[test]
+fn active_and_finished_turns_roundtrip() {
+    assert_roundtrip(
+        &ActiveTurn {
+            id: "t2".into(),
+            phase: TurnPhase::Preparing,
+        },
+        json!({"id": "t2", "phase": "preparing"}),
+    );
+    assert_roundtrip(
+        &FinishedTurn {
+            id: "t1".into(),
+            outcome: TurnOutcome::Completed,
+        },
+        json!({"id": "t1", "outcome": "completed"}),
+    );
 }
 
 #[test]
@@ -138,6 +163,7 @@ fn tool_call_outcomes_use_snake_case_type_tags() {
 #[test]
 fn tool_call_statuses_use_snake_case_type_tags() {
     for status in [
+        json!({"type": "pending"}),
         json!({"type": "awaiting_approval"}),
         json!({"type": "running"}),
         json!({"type": "finished", "outcome": {"type": "interrupted_unknown"}}),
@@ -166,9 +192,21 @@ fn error_info_json() -> Value {
 }
 
 #[test]
+fn error_info_omits_empty_params_and_preserves_structured_params() {
+    assert_json_roundtrip::<ErrorInfo>(error_info_json());
+    assert_json_roundtrip::<ErrorInfo>(json!({
+        "code": "rate_limited",
+        "message": "Too many requests",
+        "recoverable": true,
+        "params": {"retry_after_secs": 30, "provider": "openai_chat"}
+    }));
+}
+
+#[test]
 fn every_event_roundtrips_in_an_envelope() {
     for payload in [
-        json!({"type": "turn_state_changed", "state": "streaming"}),
+        json!({"type": "turn_started", "user_item_id": "i1", "text": "你好"}),
+        json!({"type": "turn_phase_changed", "phase": "streaming"}),
         json!({"type": "text_delta", "item_id": "i1", "delta": "你好"}),
         json!({
             "type": "tool_call_updated", "item_id": "i2", "tool_call_id": "tc1",
@@ -178,7 +216,7 @@ fn every_event_roundtrips_in_an_envelope() {
         json!({"type": "usage_updated", "usage": {"input_tokens": 20, "output_tokens": 7}}),
         json!({"type": "error_raised", "item_id": "i1", "error": error_info_json()}),
         json!({"type": "error_raised", "item_id": null, "error": error_info_json()}),
-        json!({"type": "turn_finished", "final_state": "cancelled"}),
+        json!({"type": "turn_finished", "outcome": "cancelled"}),
     ] {
         assert_json_roundtrip::<Event>(payload.clone());
         assert_json_roundtrip::<EventEnvelope>(json!({
@@ -231,8 +269,8 @@ fn session_items_and_full_snapshot_roundtrip() {
         "model": "example-model",
         "last_event_seq": 42,
         "stream_epoch": 2,
-        "turn_state": "awaiting_approval",
-        "active_turn_id": "t1",
+        "active_turn": {"id": "t1", "phase": "awaiting_approval"},
+        "last_turn": {"id": "t0", "outcome": "completed"},
         "items": items,
         "pending_approval": request
     }));

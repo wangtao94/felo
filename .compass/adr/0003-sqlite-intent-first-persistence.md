@@ -11,7 +11,7 @@
 ## 决策
 
 1. V1 `SessionStore` 默认实现选用**内嵌 SQLite**（`SqliteSessionStore`，`rusqlite` bundled + WAL 模式），零外部服务依赖。
-2. 保持极简双表结构：`sessions`（元数据索引）与 `session_journal`（追加式不可变事实账本 `JournalEntry`，按 `(session_id, record_seq)` 严格递增）。
+2. 保持极简双表结构：`sessions`（`Session` 元数据与模型偏好索引）与 `journal_records`（追加式不可变事实账本 `JournalRecord` / `JournalEntry`，按 `(session_id, record_seq)` 严格递增）。
 3. 遵循**意图先落盘（Intent-First）**与崩溃恢复不变量：执行写文件或 Shell 前先在事务中提交 `ToolExecutionStarted`；重启发现未闭合意图时补写 `Interrupted(Unknown)` 并关闭未终结 Turn，**禁止自动重放副作用**。
 
 ## 备选方案与取舍

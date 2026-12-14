@@ -1,0 +1,185 @@
+//! 定义会话事实账本与内存存储。
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use felo_protocol::{
+    ApprovalDecision, ApprovalId, ApprovalRequest, ErrorInfo, ItemId, OpaqueBlock, SessionId,
+    TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+use crate::error::CoreError;
+
+pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub id: SessionId,
+    pub workspace_path: String,
+    pub provider: String,
+    pub model: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRecord {
+    pub record_seq: u64,
+    pub schema_version: u32,
+    pub created_at_ms: i64,
+    pub entry: JournalEntry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum JournalEntry {
+    TurnStarted {
+        turn_id: TurnId,
+        user_item_id: ItemId,
+        text: String,
+    },
+    AssistantMessageCommitted {
+        turn_id: TurnId,
+        item_id: ItemId,
+        text: String,
+        opaque_blocks: Vec<OpaqueBlock>,
+    },
+    ToolCallProposed {
+        turn_id: TurnId,
+        item_id: ItemId,
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        arguments: Value,
+        preview: Option<ToolPreview>,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        turn_id: TurnId,
+        approval_id: ApprovalId,
+        tool_call_id: ToolCallId,
+        decision: ApprovalDecision,
+    },
+    /// 副作用前须先提交执行意图，恢复时才能识别结果未知的调用并避免重放。
+    ToolExecutionStarted {
+        turn_id: TurnId,
+        tool_call_id: ToolCallId,
+    },
+    ToolExecutionFinished {
+        turn_id: TurnId,
+        tool_call_id: ToolCallId,
+        outcome: ToolCallOutcome,
+    },
+    UsageRecorded {
+        turn_id: TurnId,
+        usage: TokenUsage,
+    },
+    ErrorRecorded {
+        turn_id: TurnId,
+        item_id: Option<ItemId>,
+        error: ErrorInfo,
+    },
+    TurnFinished {
+        turn_id: TurnId,
+        outcome: TurnOutcome,
+    },
+}
+
+/// 管理会话元数据，并按会话顺序追加与读取事实记录。
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn create_session(&self, session: Session) -> Result<(), CoreError>;
+    async fn get_session(&self, session_id: &SessionId) -> Result<Session, CoreError>;
+    async fn list_sessions(&self) -> Result<Vec<Session>, CoreError>;
+    async fn append_entry(
+        &self,
+        session_id: &SessionId,
+        entry: JournalEntry,
+    ) -> Result<JournalRecord, CoreError>;
+    async fn load_journal(&self, session_id: &SessionId) -> Result<Vec<JournalRecord>, CoreError>;
+}
+
+#[derive(Default)]
+pub struct InMemorySessionStore {
+    sessions: RwLock<HashMap<SessionId, (Session, Vec<JournalRecord>)>>,
+}
+
+impl InMemorySessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl SessionStore for InMemorySessionStore {
+    async fn create_session(&self, session: Session) -> Result<(), CoreError> {
+        match self.sessions.write().await.entry(session.id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert((session, Vec::new()));
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(CoreError::SessionAlreadyExists(entry.key().clone())),
+        }
+    }
+
+    async fn get_session(&self, session_id: &SessionId) -> Result<Session, CoreError> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|(session, _)| session.clone())
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<Session>, CoreError> {
+        Ok(self
+            .sessions
+            .read()
+            .await
+            .values()
+            .map(|(session, _)| session.clone())
+            .collect())
+    }
+
+    async fn append_entry(
+        &self,
+        session_id: &SessionId,
+        entry: JournalEntry,
+    ) -> Result<JournalRecord, CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let (session, records) = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| CoreError::Store(error.to_string()))?;
+        let created_at_ms = i64::try_from(elapsed.as_millis())
+            .map_err(|error| CoreError::Store(error.to_string()))?;
+        // 序号分配、追加和元数据更新时间共用写锁，避免并发追加时交错。
+        let record = JournalRecord {
+            record_seq: records.len() as u64 + 1,
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            created_at_ms,
+            entry,
+        };
+        records.push(record.clone());
+        session.updated_at_ms = created_at_ms;
+        Ok(record)
+    }
+
+    async fn load_journal(&self, session_id: &SessionId) -> Result<Vec<JournalRecord>, CoreError> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|(_, records)| records.clone())
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))
+    }
+}

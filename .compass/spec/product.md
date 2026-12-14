@@ -29,7 +29,7 @@
 | **核心工具集** | `read_file`（分页行号）、`list_paths`、`search_text`、`replace_text`（精确替换）、`write_file`（新建）、`run_shell`（一次性非交互、有界输出截断） | 多文件 patch、文件回退检查点 | 交互式 PTY、内置终端模拟器、浏览器控制、MCP 全家桶 |
 | **权限与审批** | 工作区读/检索自动放行；写文件与 Shell 前挂起等待最简 **`Allow / Deny`**（支持开发期全局自动批准开关）；审批卡展示 diff 或命令 + `cwd` 与宿主执行提示 | 窄范围会话级授权（同文件 / 同 `cwd` 完整命令）、拒绝并附理由（Deny with reason）、规则持久化 | OS 级不可信沙盒、AI 风险自动判官 |
 | **会话与上下文** | 本地 SQLite 持久化、重启恢复历史与继续对话、基础 token 用量展示、加载项目根 `AGENTS.md`（缺失时回退 `CLAUDE.md`） | 上下文自动/手动压缩（Compaction）、摘要条目展示、全文检索 | 历史分叉树、云同步、跨设备漫游 |
-| **模型 Provider** | **`OpenAI Chat Completions`** + **`Anthropic Messages`**（实现上先打通 1 个跑通全链路，再补第 2 个验证抽象解耦）；会话绑定单一 Provider/模型 | `OpenAI Responses` API 适配器、流式思考摘要折叠优化 | 自动路由/Fallback、跨 Provider 续传、内置模型网关 |
+| **模型 Provider** | **`OpenAI Chat Completions`** + **`Anthropic Messages`**（实现上先打通 1 个跑通全链路，再补第 2 个验证抽象解耦）；会话记录当前 Provider/模型偏好（架构支持切换并过滤不兼容续传块） | `OpenAI Responses` API 适配器、流式思考摘要折叠优化 | 自动路由/Fallback、跨 Provider 续传、内置模型网关 |
 | **交互前端（UI 待选型）** | 单窗口/单屏极简布局：工作区与会话切换、流式消息列表、可折叠工具调用卡片、内联审批条、多行输入框 + 停止按钮 | 快捷键体系、丰富 Markdown 渲染与代码高亮、窗口状态记忆 | 多窗口、IDE 级代码编辑器、主题市场、插件系统 |
 
 ## 4. 核心交互与异常态预期

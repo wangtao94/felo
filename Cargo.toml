@@ -12,3 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 felo-protocol = { path = "crates/felo-protocol" }
 felo-core = { path = "crates/felo-core" }
+async-trait = "0.1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "rt", "macros"] }
+tokio-util = "0.7"

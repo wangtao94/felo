@@ -1,0 +1,71 @@
+//! 以统一的请求与事件流隔离具体模型协议。
+
+use async_trait::async_trait;
+use felo_protocol::{OpaqueBlock, TokenUsage, ToolCallId, ToolCallOutcome};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{error::ProviderError, tool::ToolSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedToolCall {
+    pub id: ToolCallId,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMessage {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+        tool_calls: Vec<ProposedToolCall>,
+        opaque_blocks: Vec<OpaqueBlock>,
+    },
+    ToolResult {
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        outcome: ToolCallOutcome,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRequest {
+    pub model: String,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<ToolSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelEvent {
+    TextDelta(String),
+    ToolCallComplete(ProposedToolCall),
+    OpaqueBlock(OpaqueBlock),
+    Usage(TokenUsage),
+    Done { stop_reason: StopReason },
+}
+
+pub type ModelStream = mpsc::Receiver<Result<ModelEvent, ProviderError>>;
+
+/// 将模型响应解码为内核可消费的统一事件流。
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn provider_name(&self) -> &str;
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError>;
+}

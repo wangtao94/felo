@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalRequest, ErrorInfo, ItemId, OpaqueBlock, SessionId, ToolCallId, ToolCallStatus,
-    ToolPreview, TurnId, TurnState,
+    ActiveTurn, ApprovalRequest, ErrorInfo, FinishedTurn, ItemId, OpaqueBlock, SessionId,
+    ToolCallId, ToolCallStatus, ToolPreview,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,8 +38,8 @@ pub struct SessionSnapshot {
     pub model: String,
     pub last_event_seq: u64,
     pub stream_epoch: u64,
-    pub turn_state: TurnState,
-    pub active_turn_id: Option<TurnId>,
+    pub active_turn: Option<ActiveTurn>,
+    pub last_turn: Option<FinishedTurn>,
     pub items: Vec<Item>,
     pub pending_approval: Option<ApprovalRequest>,
 }

@@ -24,6 +24,7 @@
 | [spec/product.md](spec/product.md) | 产品真值 | 讨论需求、判断功能是否属于 V1 闭环、设计 UI 交互与验收场景前（配套可视化视图：`spec/product.html`，仅人类浏览） | 生效 |
 | [spec/architecture.md](spec/architecture.md) | 架构真值 | 设计 Crate/模块边界、修改 Agent Loop、事件契约、持久化或前端事件桥接前（配套架构图谱：`spec/architecture.html`，仅人类浏览） | 生效 |
 | [spec/roadmap.md](spec/roadmap.md) | 路线真值 | 规划阶段任务、切换里程碑或判断某功能应归属哪个版本前 | 生效 |
+| [spec/m0-plan.md](spec/m0-plan.md) | 当前里程碑拆解 | 查看或滚动更新当前 M0 子步拆解、进度与落盘 Commit（高频更新） | 生效 |
 
 ### 架构决策记录（`adr/`）
 

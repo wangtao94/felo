@@ -30,7 +30,7 @@ felo/
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；内部封装协议续传块 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | 新增 `OpenAiResponsesProvider`，Loop 零改动 |
 | `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、只读/需审批标记、有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | 6 个内置工具（含写入 sha256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点 |
-| `ApprovalGate` | 接收待执行工具的确定参数快照与预览，异步等待审批决定 | `InteractiveGate`（最简 `Allow / Deny`）+ `AutoApproveGate`（开发期开关） | 替换为带会话级窄范围记忆与 `DenyReason` 的策略实现 |
+| `ApprovalGate` | 接收待执行工具的确定参数快照与预览，异步等待审批决定 | `InteractiveGate`（最简 `Allow / Deny`）+ `YoloApproveGate`（开发期开关） | 替换为带会话级窄范围记忆与 `DenyReason` 的策略实现 |
 | `SessionStore` | 会话元数据管理、事件顺序追加、事务原子落盘与崩溃恢复 | `SqliteSessionStore`（基于共享底层 `SqliteDb` WAL 连接） | 未来新增其他持久域可共用 `SqliteDb` 但各自暴露独立小 Trait；配置类数据归 `Config` 文件不入库 |
 | `ContextBuilder` | 组装发给模型的输入（系统提示、项目根 `AGENTS.md`/`CLAUDE.md`、历史与本轮工具结果） | `FullHistoryContextBuilder`（+ 基础 token 统计） | 内部加入 `Compaction` 摘要与截断边界 |
 
@@ -44,17 +44,24 @@ felo/
 - **`TurnRunner`**：负责单次 Turn 的状态机推进。每个 Session 同时仅允许 **1 个活动 Turn**，V1 串行执行工具调用：
 
 ```text
-Idle → Preparing → Streaming ──(无工具调用且正常结束)──→ Completed
-                      │
-                 (组装出完整工具调用)
-                      ↓
-             参数校验 & ApprovalGate
-              ├─(只读/Allow)──→ RunningTool ──(落盘结果)──→ Preparing
-              └─(Deny)────────→ 落盘拒绝结果 ─────────────→ Preparing
+[Session 空闲: active_turn = None]
+  └─(收到 Submit)──→ TurnStarted ──→ ActiveTurn { id, phase: Preparing }
 
-任意活动态 ──(收到 Cancel)──→ Cancelling ──(清理流/审批/子进程)──→ Cancelled
-任意活动态 ──(不可恢复错误)─→ 清理并落盘 ───────────────────────→ Failed
+ActiveTurn 阶段（TurnPhase）:
+Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFinished(Completed) ──→ [Session 空闲]
+                │
+           (组装出完整工具调用)
+                ↓
+       参数校验 & ApprovalGate
+        ├─(只读/Allow)──→ RunningTool ──(落盘结果)──→ Preparing
+        ├─(需审批)──────→ AwaitingApproval ──(Allow)──→ RunningTool
+        └─(Deny)────────→ 落盘拒绝结果 ──────────────→ Preparing
+
+任意活动阶段 ──(收到 Cancel)──→ Cancelling ──(清理流/审批/子进程)──→ TurnFinished(Cancelled) ──→ [Session 空闲]
+任意活动阶段 ──(不可恢复错误)─→ 清理并落盘 ───────────────────────→ TurnFinished(Failed)    ──→ [Session 空闲]
 ```
+
+- **对象归属分离**：会话是否空闲由 `SessionSnapshot.active_turn: Option<ActiveTurn>` 表达（同时保留 `last_turn: Option<FinishedTurn>` 与独立平铺的 `pending_approval: Option<ApprovalRequest>`）；活动中的 `TurnPhase`（5 个运行阶段）与已终结的 `TurnOutcome`（`Completed / Cancelled / Failed`）严格分离，编译期禁止非法组合。
 
 - 模型流解码器必须组装出**完整的工具调用与合法 JSON 参数**后才触发校验与审批，半截分片不得触发执行。
 - 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。
@@ -62,7 +69,7 @@ Idle → Preparing → Streaming ──(无工具调用且正常结束)──→
 ### 3.2 纯数据强类型 `protocol::Command` / `Event`（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 
 - **UI → Core（`protocol::Command`）**：`Submit { command_id, session_id, text }`、`Cancel { command_id, session_id, turn_id }`、`ResolveApproval { command_id, approval_id, decision }`、`OpenSession { command_id, session_id }`。
-- **Core → UI（`protocol::Event`）**：携带 `session_id`、`turn_id`、必要的 `item_id`、`stream_epoch` 和单调递增 `event_seq`，区分 `TurnStateChanged`、`TextDelta`、`ToolCallUpdated`、`ApprovalRequested`、`UsageUpdated`、`ErrorRaised`、`TurnFinished`。
+- **Core → UI（`protocol::Event`）**：携带 `session_id`、`turn_id`、必要的 `item_id`、`stream_epoch` 和单调递增 `event_seq`，区分 `TurnStarted`、`TurnPhaseChanged`、`TextDelta`、`ToolCallUpdated`、`ApprovalRequested`、`UsageUpdated`、`ErrorRaised`、`TurnFinished`。
 - **带水位快照订阅**：UI 订阅会话时先获取当前权威状态快照 `SessionSnapshot`（附 `last_event_seq`），随后只消费 `event_seq > last_event_seq` 的增量事件；迟到审批或旧 `turn_id` / `stream_epoch` 事件直接丢弃。
 - **纯可序列化契约纪律（面向未来跨进程 / TS 前端扩展）**：`Command`、`Event` 与 `SessionSnapshot` 必须仅包含 JSON 友好的纯数据并派生 `Serialize + Deserialize`，禁止夹带回调闭包、`Arc`、文件句柄或 `oneshot::Sender`（审批回复一律通过 `approval_id` 关联 `Command::ResolveApproval`）。任何宿主仅通过 `HarnessHandle` 的 `send(cmd)` 与 `subscribe(session_id)` 交互。
 
@@ -89,9 +96,9 @@ Idle → Preparing → Streaming ──(无工具调用且正常结束)──→
 ## 6. SQLite 持久化与配置边界（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
 - **配置与事务数据分离**：用户设置、端点与偏好属于 **`Config`**（本地配置文件 / 环境变量，不入库）；会话与事件流由底层共享的 **`SqliteDb`**（`rusqlite` bundled + WAL 模式）承载，对外暴露细粒度的领域接口 **`SessionStore`**（未来若有新持久域可共用同一 `SqliteDb` 文件，各自实现独立小 Trait）。
-- **极简表结构**：
-  - `sessions(id, workspace_path, provider, model, created_at, updated_at)`：会话元数据与列表索引。
-  - `session_journal(session_id, record_seq, schema_version, entry_type, payload_json, created_at)`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、审批决定、执行意图、有界结果、回合终态）。连续流式 delta 留在内存，不落盘。
+- **极简表结构（表名与映射结构体严格对齐）**：
+  - `sessions(id, workspace_path, provider, model, created_at, updated_at)` ↔ `Session`：会话元数据与当前 Provider/模型偏好（允许未来切换模型）。
+  - `journal_records(session_id, record_seq, schema_version, entry_type, payload_json, created_at)` ↔ `JournalRecord`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、审批决定、执行意图、有界结果、回合终态），作为持久事实唯一来源（`ModelRequest` 由此投影计算；`SessionSnapshot` 由账本事实投影并叠加运行时实时阶段如 `Streaming` / `Cancelling` 共同构成）。连续流式 delta 留在内存，不落盘。
 - **意图先落盘（Intent-First）**：执行写文件或启动 Shell 前，必须先在独立事务中提交 `ToolExecutionStarted` 意图记录，再触发实际副作用，完成后提交 `ToolExecutionFinished`。
 - **恢复不变量**：
   1. 依托 SQLite WAL 事务原子性，天然避免半行撕裂尾；启动加载校验 `schema_version` 与 `record_seq` 连续性。
@@ -101,5 +108,5 @@ Idle → Preparing → Streaming ──(无工具调用且正常结束)──→
 ## 7. Provider 协议适配器隔离
 
 - **V1 首批实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider`（`/v1/messages`），先打通其一跑通完整闭环，再补第二个验证 `ModelProvider` 抽象无泄漏。
-- **不透明续传块（`OpaqueBlock`）**：适配器可随 assistant 消息附带带版本号的私有续传数据（如 Anthropic 的 `thinking` 块与 `signature` / `redacted_thinking`，以及未来 Responses API 的 `reasoning` item），由 `SessionStore` 原样存取、`ContextBuilder` 原样回传，`TurnRunner` 与 UI 不解析其内部结构。
+- **不透明续传块（`OpaqueBlock`）**：适配器可随 assistant 消息附带带版本号的私有续传数据（如 Anthropic 的 `thinking` 块与 `signature` / `redacted_thinking`，以及未来 Responses API 的 `reasoning` item），由 `SessionStore` 原样存取、`ContextBuilder` 按当前 `provider` 过滤后原样回传（忽略其他 Provider 的续传块），`TurnRunner` 与 UI 不解析其内部结构。
 - **严格配对与错误分类**：区分可回传模型的 `ToolError`、终止当前回合的 `ProviderError`（网络/鉴权/断流）与 `Cancelled`，避免跨层混用异常语义。

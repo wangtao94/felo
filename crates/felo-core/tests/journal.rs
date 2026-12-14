@@ -1,0 +1,542 @@
+use felo_core::{
+    ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
+    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ProposedToolCall,
+    Session, SessionStore, ToolSpec,
+    felo_protocol::{
+        ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, FinishedTurn, Item, OpaqueBlock,
+        ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
+    },
+    project_snapshot,
+};
+use serde_json::json;
+
+fn session(id: &str) -> Session {
+    Session {
+        id: id.into(),
+        workspace_path: "/workspace".into(),
+        provider: "provider-a".into(),
+        model: "test-model".into(),
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    }
+}
+
+fn start(turn: &str, item: &str, text: &str) -> JournalEntry {
+    JournalEntry::TurnStarted {
+        turn_id: turn.into(),
+        user_item_id: item.into(),
+        text: text.into(),
+    }
+}
+
+fn assistant(turn: &str, item: &str, text: &str, opaque_blocks: Vec<OpaqueBlock>) -> JournalEntry {
+    JournalEntry::AssistantMessageCommitted {
+        turn_id: turn.into(),
+        item_id: item.into(),
+        text: text.into(),
+        opaque_blocks,
+    }
+}
+
+fn propose(turn: &str, item: &str, call: &str, name: &str) -> JournalEntry {
+    JournalEntry::ToolCallProposed {
+        turn_id: turn.into(),
+        item_id: item.into(),
+        tool_call_id: call.into(),
+        tool_name: name.into(),
+        arguments: json!({"path": "file.txt"}),
+        preview: None,
+    }
+}
+
+fn finish_tool(turn: &str, call: &str, outcome: ToolCallOutcome) -> JournalEntry {
+    JournalEntry::ToolExecutionFinished {
+        turn_id: turn.into(),
+        tool_call_id: call.into(),
+        outcome,
+    }
+}
+
+fn finish_turn(turn: &str, outcome: TurnOutcome) -> JournalEntry {
+    JournalEntry::TurnFinished {
+        turn_id: turn.into(),
+        outcome,
+    }
+}
+
+fn succeeded() -> ToolCallOutcome {
+    ToolCallOutcome::Succeeded {
+        output: ToolOutput {
+            content: "done".into(),
+            truncated: false,
+            original_bytes: None,
+        },
+    }
+}
+
+fn records(entries: impl IntoIterator<Item = JournalEntry>) -> Vec<JournalRecord> {
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| JournalRecord {
+            record_seq: index as u64 + 1,
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            created_at_ms: 1,
+            entry,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn in_memory_store_keeps_session_metadata_and_independent_sequences() {
+    let store = InMemorySessionStore::new();
+    let first = session("first");
+    let second = session("second");
+
+    for error in [
+        store.get_session(&first.id).await.unwrap_err(),
+        store.load_journal(&first.id).await.unwrap_err(),
+        store
+            .append_entry(&first.id, start("turn", "user", "hello"))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, CoreError::SessionNotFound(id) if id == first.id));
+    }
+    store.create_session(first.clone()).await.unwrap();
+    store.create_session(second.clone()).await.unwrap();
+    assert!(matches!(
+        store.create_session(Session { model: "replacement".into(), ..first.clone() }).await,
+        Err(CoreError::SessionAlreadyExists(id)) if id == first.id
+    ));
+    assert_eq!(store.get_session(&first.id).await.unwrap(), first);
+    assert!(store.load_journal(&first.id).await.unwrap().is_empty());
+
+    let record_one = store
+        .append_entry(&first.id, start("turn", "user", "hello"))
+        .await
+        .unwrap();
+    let record_two = store
+        .append_entry(&first.id, finish_turn("turn", TurnOutcome::Completed))
+        .await
+        .unwrap();
+    let other_record = store
+        .append_entry(&second.id, start("other", "other-user", "hi"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            record_one.record_seq,
+            record_two.record_seq,
+            other_record.record_seq
+        ),
+        (1, 2, 1)
+    );
+    assert_eq!(record_one.schema_version, JOURNAL_SCHEMA_VERSION);
+    assert_eq!(
+        store.load_journal(&first.id).await.unwrap(),
+        [record_one, record_two.clone()]
+    );
+    assert_eq!(
+        store.load_journal(&second.id).await.unwrap(),
+        std::slice::from_ref(&other_record)
+    );
+
+    let mut sessions = store.list_sessions().await.unwrap();
+    sessions.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    assert_eq!(
+        sessions,
+        [
+            Session {
+                updated_at_ms: record_two.created_at_ms,
+                ..first
+            },
+            Session {
+                updated_at_ms: other_record.created_at_ms,
+                ..second
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_appends_allocate_one_contiguous_sequence() {
+    let store = std::sync::Arc::new(InMemorySessionStore::new());
+    let session = session("session");
+    store.create_session(session.clone()).await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..12 {
+        let store = store.clone();
+        let session_id = session.id.clone();
+        tasks.spawn(async move {
+            store
+                .append_entry(
+                    &session_id,
+                    start(&format!("turn-{index}"), &format!("user-{index}"), "hello"),
+                )
+                .await
+                .unwrap()
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    let journal = store.load_journal(&session.id).await.unwrap();
+    assert!(journal.iter().map(|record| record.record_seq).eq(1..=12));
+}
+
+fn approval(turn: &str, id: &str, call: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        approval_id: id.into(),
+        turn_id: turn.into(),
+        tool_call_id: call.into(),
+        tool_name: "write".into(),
+        preview: ToolPreview {
+            summary: "write file".into(),
+            detail: None,
+            cwd: None,
+            file_path: Some("file.txt".into()),
+        },
+    }
+}
+
+#[test]
+fn snapshot_replays_card_transitions_and_multiple_turns() {
+    let session = session("session");
+    let request = approval("first", "approval", "call");
+    let abandoned = approval("second", "abandoned", "call");
+    let error = ErrorInfo {
+        code: "network".into(),
+        message: "connection lost".into(),
+        recoverable: true,
+        params: Default::default(),
+    };
+    let entries = records([
+        start("first", "user-1", "hello"),
+        assistant("first", "assistant-1", "I can help", vec![]),
+        propose("first", "tool-1", "call", "write"),
+        JournalEntry::ApprovalRequested {
+            request: request.clone(),
+        },
+        JournalEntry::ApprovalResolved {
+            turn_id: "first".into(),
+            approval_id: "old".into(),
+            tool_call_id: "call".into(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+        JournalEntry::ApprovalResolved {
+            turn_id: "first".into(),
+            approval_id: request.approval_id.clone(),
+            tool_call_id: "call".into(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+        JournalEntry::ToolExecutionStarted {
+            turn_id: "first".into(),
+            tool_call_id: "call".into(),
+        },
+        JournalEntry::ErrorRecorded {
+            turn_id: "first".into(),
+            item_id: None,
+            error: error.clone(),
+        },
+        finish_tool("first", "call", succeeded()),
+        finish_turn("first", TurnOutcome::Completed),
+        start("second", "user-2", "again"),
+        propose("second", "tool-2", "call", "write"),
+        JournalEntry::ApprovalRequested {
+            request: abandoned.clone(),
+        },
+        JournalEntry::ErrorRecorded {
+            turn_id: "second".into(),
+            item_id: Some("error-2".into()),
+            error: error.clone(),
+        },
+        finish_turn("second", TurnOutcome::Failed),
+    ]);
+    let at = |count| project_snapshot(&session, &entries[..count]);
+    let idle = at(0);
+    assert_eq!(idle.active_turn, None);
+    assert_eq!(idle.last_turn, None);
+    assert_eq!(idle.pending_approval, None);
+    assert_eq!((idle.last_event_seq, idle.stream_epoch), (0, 0));
+
+    assert_eq!(
+        at(3).items,
+        [
+            Item::UserMessage {
+                id: "user-1".into(),
+                text: "hello".into()
+            },
+            Item::AssistantMessage {
+                id: "assistant-1".into(),
+                text: "I can help".into(),
+                opaque_blocks: vec![]
+            },
+            Item::ToolCall {
+                id: "tool-1".into(),
+                tool_call_id: "call".into(),
+                tool_name: "write".into(),
+                preview: None,
+                status: ToolCallStatus::Pending,
+            },
+        ]
+    );
+    let card = |status| Item::ToolCall {
+        id: "tool-1".into(),
+        tool_call_id: "call".into(),
+        tool_name: "write".into(),
+        preview: Some(request.preview.clone()),
+        status,
+    };
+    let first_turn = |phase| {
+        Some(ActiveTurn {
+            id: "first".into(),
+            phase,
+        })
+    };
+    let awaiting = at(4);
+    assert_eq!(
+        awaiting.active_turn,
+        first_turn(TurnPhase::AwaitingApproval)
+    );
+    assert_eq!(awaiting.pending_approval.as_ref(), Some(&request));
+    assert_eq!(awaiting.items[2], card(ToolCallStatus::AwaitingApproval));
+    assert_eq!(at(5).pending_approval.as_ref(), Some(&request));
+    let resolved = at(6);
+    assert_eq!(resolved.active_turn, first_turn(TurnPhase::Preparing));
+    assert_eq!(resolved.pending_approval, None);
+    assert_eq!(resolved.items, awaiting.items);
+
+    let running = at(7);
+    assert_eq!(running.active_turn, first_turn(TurnPhase::RunningTool));
+    assert_eq!(running.pending_approval, None);
+    assert_eq!(running.items[2], card(ToolCallStatus::Running));
+    assert_eq!(at(8).items, running.items);
+    assert_eq!(at(9).active_turn, first_turn(TurnPhase::Preparing));
+    let completed = at(10);
+    assert_eq!(completed.active_turn, None);
+    assert_eq!(
+        completed.last_turn,
+        Some(FinishedTurn {
+            id: "first".into(),
+            outcome: TurnOutcome::Completed,
+        })
+    );
+    assert_eq!(
+        completed.items[2],
+        card(ToolCallStatus::Finished {
+            outcome: succeeded()
+        })
+    );
+    assert_eq!(completed.items.len(), 3);
+    assert_eq!(
+        at(11).active_turn,
+        Some(ActiveTurn {
+            id: "second".into(),
+            phase: TurnPhase::Preparing,
+        })
+    );
+    for count in 11..entries.len() {
+        assert_eq!(at(count).last_turn, completed.last_turn);
+    }
+    assert_eq!(at(13).pending_approval, Some(abandoned));
+
+    let failed = at(entries.len());
+    assert_eq!(failed.active_turn, None);
+    assert_eq!(
+        failed.last_turn,
+        Some(FinishedTurn {
+            id: "second".into(),
+            outcome: TurnOutcome::Failed,
+        })
+    );
+    assert_eq!(failed.pending_approval, None);
+    assert_eq!(failed.items.len(), 6);
+    assert_eq!(failed.items[..3], completed.items);
+    assert_eq!(
+        failed.items[5],
+        Item::ErrorNotice {
+            id: "error-2".into(),
+            error
+        }
+    );
+}
+
+#[test]
+fn snapshot_ignores_stale_turn_finish_and_approval_records() {
+    let session = session("session");
+    let pending = approval("second", "approval", "call");
+    let entries = records([
+        start("first", "user-1", "hello"),
+        finish_turn("first", TurnOutcome::Completed),
+        start("second", "user-2", "again"),
+        propose("second", "tool", "call", "write"),
+        JournalEntry::ApprovalRequested {
+            request: pending.clone(),
+        },
+        finish_turn("first", TurnOutcome::Failed),
+        JournalEntry::ApprovalRequested {
+            request: approval("first", "stale", "call"),
+        },
+        JournalEntry::ApprovalResolved {
+            turn_id: "first".into(),
+            approval_id: pending.approval_id,
+            tool_call_id: "call".into(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+    ]);
+    let awaiting = project_snapshot(&session, &entries[..5]);
+    for count in 6..=entries.len() {
+        assert_eq!(project_snapshot(&session, &entries[..count]), awaiting);
+    }
+}
+
+#[test]
+fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
+    let outcome = ToolCallOutcome::Failed {
+        code: "invalid_arguments".into(),
+        message: "expected path".into(),
+    };
+    let journal = records([
+        start("turn", "user", "hello"),
+        propose("turn", "tool", "call", "read"),
+        finish_tool("turn", "call", outcome.clone()),
+    ]);
+    assert_eq!(
+        project_snapshot(&session("session"), &journal).items[1],
+        Item::ToolCall {
+            id: "tool".into(),
+            tool_call_id: "call".into(),
+            tool_name: "read".into(),
+            preview: None,
+            status: ToolCallStatus::Finished { outcome },
+        }
+    );
+}
+
+#[test]
+fn approval_entry_round_trips_with_the_protocol_request() {
+    let entry = JournalEntry::ApprovalRequested {
+        request: approval("turn", "approval", "call"),
+    };
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(value["type"], "approval_requested");
+    assert_eq!(value["request"]["preview"]["summary"], "write file");
+    assert_eq!(
+        serde_json::from_value::<JournalEntry>(value).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn turn_finished_entry_round_trips_with_the_outcome() {
+    let entry = finish_turn("turn", TurnOutcome::Cancelled);
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(
+        value,
+        json!({"type": "turn_finished", "turn_id": "turn", "outcome": "cancelled"})
+    );
+    assert_eq!(
+        serde_json::from_value::<JournalEntry>(value).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
+    let own = OpaqueBlock {
+        provider: "provider-a".into(),
+        schema_version: 2,
+        data: json!({"signature": "original"}),
+    };
+    let foreign = OpaqueBlock {
+        provider: "provider-b".into(),
+        schema_version: 1,
+        data: json!({"signature": "foreign"}),
+    };
+    let tool_call = |id: &str, name: &str| ProposedToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: json!({"path": "file.txt"}),
+    };
+    let journal = records([
+        start("first", "user-1", "hello"),
+        assistant(
+            "first",
+            "assistant-1",
+            "Checking ",
+            vec![foreign, own.clone()],
+        ),
+        assistant("first", "assistant-2", "the file", vec![]),
+        propose("first", "tool-1", "call", "read"),
+        propose("first", "tool-2", "other-call", "search"),
+        finish_tool("first", "call", succeeded()),
+        finish_tool("first", "other-call", succeeded()),
+        assistant("first", "assistant-3", "Done", vec![]),
+        finish_turn("first", TurnOutcome::Completed),
+        start("second", "user-2", "again"),
+        propose("second", "tool-3", "call", "search"),
+        finish_tool("second", "call", succeeded()),
+        assistant("second", "assistant-4", "Found it", vec![]),
+    ]);
+    let tools = [ToolSpec {
+        name: "read".into(),
+        description: "读取文件".into(),
+        input_schema: json!({"type": "object"}),
+    }];
+    let request = FullHistoryContextBuilder.build(ContextInput {
+        session: &session("session"),
+        records: &journal,
+        tools: &tools,
+        system_prompt: Some("Be brief"),
+    });
+    assert_eq!(request.model, "test-model");
+    assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
+    assert_eq!(request.tools, tools);
+    assert_eq!(
+        request.messages,
+        [
+            ChatMessage::User {
+                text: "hello".into()
+            },
+            ChatMessage::Assistant {
+                text: "Checking the file".into(),
+                tool_calls: vec![tool_call("call", "read"), tool_call("other-call", "search")],
+                opaque_blocks: vec![own],
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: "call".into(),
+                tool_name: "read".into(),
+                outcome: succeeded()
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: "other-call".into(),
+                tool_name: "search".into(),
+                outcome: succeeded()
+            },
+            ChatMessage::Assistant {
+                text: "Done".into(),
+                tool_calls: vec![],
+                opaque_blocks: vec![]
+            },
+            ChatMessage::User {
+                text: "again".into()
+            },
+            ChatMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![tool_call("call", "search")],
+                opaque_blocks: vec![]
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: "call".into(),
+                tool_name: "search".into(),
+                outcome: succeeded()
+            },
+            ChatMessage::Assistant {
+                text: "Found it".into(),
+                tool_calls: vec![],
+                opaque_blocks: vec![]
+            },
+        ]
+    );
+}

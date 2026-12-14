@@ -13,6 +13,6 @@ pub use event::{Event, EventEnvelope};
 pub use ids::{ApprovalId, CommandId, ItemId, SessionId, ToolCallId, TurnId};
 pub use snapshot::{Item, SessionSnapshot};
 pub use types::{
-    ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolCallStatus,
-    ToolOutput, ToolPreview, TurnState,
+    ActiveTurn, ApprovalRequest, ErrorInfo, FinishedTurn, OpaqueBlock, TokenUsage, ToolCallOutcome,
+    ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
 };

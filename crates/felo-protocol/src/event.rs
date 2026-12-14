@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ApprovalRequest, ErrorInfo, ItemId, SessionId, TokenUsage, ToolCallId, ToolCallStatus,
-    ToolPreview, TurnId, TurnState,
+    ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +17,12 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    TurnStateChanged {
-        state: TurnState,
+    TurnStarted {
+        user_item_id: ItemId,
+        text: String,
+    },
+    TurnPhaseChanged {
+        phase: TurnPhase,
     },
     TextDelta {
         item_id: ItemId,
@@ -42,6 +46,6 @@ pub enum Event {
         error: ErrorInfo,
     },
     TurnFinished {
-        final_state: TurnState,
+        outcome: TurnOutcome,
     },
 }

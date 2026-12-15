@@ -3,26 +3,20 @@
 use std::collections::HashMap;
 
 use felo_protocol::{
-    ActiveTurn, FinishedTurn, Item, SessionSnapshot, ToolCallId, ToolCallStatus, ToolPreview,
-    TurnId, TurnPhase,
+    ActiveTurn, FinishedTurn, Item, ItemId, SessionSnapshot, ToolCallStatus, ToolPreview, TurnId,
+    TurnPhase,
 };
 
 use crate::store::{JournalEntry, JournalRecord, Session};
 
-/// 跨多条账本记录折叠到同一 `Item` 时使用的强类型索引键；未来新增其他折叠项时按需扩展变体。
-#[derive(PartialEq, Eq, Hash)]
-enum FoldKey<'a> {
-    ToolCall(&'a ToolCallId),
-}
-
 fn update_tool_item(
     items: &mut [Item],
-    folded_items: &HashMap<FoldKey<'_>, usize>,
-    tool_call_id: &ToolCallId,
+    folded_items: &HashMap<&ItemId, usize>,
+    item_id: &ItemId,
     new_preview: Option<&ToolPreview>,
     new_status: ToolCallStatus,
 ) {
-    if let Some(&index) = folded_items.get(&FoldKey::ToolCall(tool_call_id))
+    if let Some(&index) = folded_items.get(item_id)
         && let Item::ToolCall {
             preview, status, ..
         } = &mut items[index]
@@ -65,7 +59,7 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
         items: Vec::new(),
         pending_approval: None,
     };
-    let mut folded_items: HashMap<FoldKey<'_>, usize> = HashMap::new();
+    let mut folded_items: HashMap<&ItemId, usize> = HashMap::new();
 
     for record in records {
         match &record.entry {
@@ -112,7 +106,7 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
                     preview: preview.clone(),
                     status: ToolCallStatus::Pending,
                 });
-                folded_items.insert(FoldKey::ToolCall(tool_call_id), index);
+                folded_items.insert(item_id, index);
             }
             JournalEntry::ApprovalRequested { request } => {
                 if !set_turn_phase(&mut snapshot, &request.turn_id, TurnPhase::AwaitingApproval) {
@@ -122,7 +116,7 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
                 update_tool_item(
                     &mut snapshot.items,
                     &folded_items,
-                    &request.tool_call_id,
+                    &request.item_id,
                     Some(&request.preview),
                     ToolCallStatus::AwaitingApproval,
                 );
@@ -130,38 +124,38 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
             JournalEntry::ApprovalResolved {
                 turn_id,
                 approval_id,
+                item_id,
                 ..
             } => {
                 if snapshot.pending_approval.as_ref().is_some_and(|request| {
-                    request.turn_id == *turn_id && request.approval_id == *approval_id
+                    request.turn_id == *turn_id
+                        && request.approval_id == *approval_id
+                        && request.item_id == *item_id
                 }) {
                     snapshot.pending_approval = None;
                     set_turn_phase(&mut snapshot, turn_id, TurnPhase::Preparing);
                 }
             }
-            JournalEntry::ToolExecutionStarted {
-                turn_id,
-                tool_call_id,
-            } => {
+            JournalEntry::ToolExecutionStarted { turn_id, item_id } => {
                 set_turn_phase(&mut snapshot, turn_id, TurnPhase::RunningTool);
                 update_tool_item(
                     &mut snapshot.items,
                     &folded_items,
-                    tool_call_id,
+                    item_id,
                     None,
                     ToolCallStatus::Running,
                 );
             }
             JournalEntry::ToolExecutionFinished {
                 turn_id,
-                tool_call_id,
+                item_id,
                 outcome,
             } => {
                 set_turn_phase(&mut snapshot, turn_id, TurnPhase::Preparing);
                 update_tool_item(
                     &mut snapshot.items,
                     &folded_items,
-                    tool_call_id,
+                    item_id,
                     None,
                     ToolCallStatus::Finished {
                         outcome: outcome.clone(),

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use felo_core::{
     ApprovalGate, ContextBuilder, CoreError, ModelProvider, PreparedToolCall, ProviderError,
-    SessionStore, Tool, ToolContext, ToolError, ToolSpec, YoloApproveGate,
+    SessionStore, Tool, ToolContext, ToolError, ToolProvider, ToolSpec, YoloApproveGate,
     felo_protocol::{
         ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
     },
@@ -16,6 +16,7 @@ fn core_traits_support_shared_trait_objects() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Arc<dyn ModelProvider>>();
     assert_send_sync::<Arc<dyn Tool>>();
+    assert_send_sync::<Arc<dyn ToolProvider>>();
     assert_send_sync::<Arc<dyn ApprovalGate>>();
     assert_send_sync::<Arc<dyn SessionStore>>();
     assert_send_sync::<Arc<dyn ContextBuilder>>();
@@ -112,6 +113,7 @@ async fn yolo_gate_allows_once_unless_already_cancelled() {
     let request = ApprovalRequest {
         approval_id: "approval".into(),
         turn_id: "turn".into(),
+        item_id: "item".into(),
         tool_call_id: "call".into(),
         tool_name: "example".into(),
         preview: preview("example"),
@@ -190,8 +192,8 @@ async fn prepared_call_executes_with_owned_validated_input() {
         Err(ToolError::InvalidArguments(_))
     ));
     let prepared = tool.prepare(&ctx, json!("text")).await.unwrap();
-    assert_eq!(prepared.preview, preview("text"));
-    assert!(prepared.needs_approval);
+    assert_eq!(prepared.preview(), &preview("text"));
+    assert!(prepared.needs_approval());
     assert_eq!(
         prepared.execute(CancellationToken::new()).await.unwrap(),
         ToolOutput {

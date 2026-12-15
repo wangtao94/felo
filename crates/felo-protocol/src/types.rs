@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ApprovalId, ToolCallId, TurnId};
+use crate::{ApprovalId, ItemId, ToolCallId, TurnId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +89,7 @@ pub struct OpaqueBlock {
 pub struct ApprovalRequest {
     pub approval_id: ApprovalId,
     pub turn_id: TurnId,
+    pub item_id: ItemId,
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
     pub preview: ToolPreview,

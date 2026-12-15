@@ -77,6 +77,8 @@ pub enum CoreError {
     SessionAlreadyExists(SessionId),
     #[error("session store: {0}")]
     Store(String),
+    #[error("invalid journal history: {0}")]
+    InvalidHistory(String),
     #[error("cancelled")]
     Cancelled,
 }

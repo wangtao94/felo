@@ -1,10 +1,11 @@
 //! 从事实账本生成当前模型所需的历史上下文。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use felo_protocol::OpaqueBlock;
 
 use crate::{
+    error::CoreError,
     provider::{ChatMessage, ModelRequest, ProposedToolCall},
     store::{JournalEntry, JournalRecord, Session},
     tool::ToolSpec,
@@ -19,7 +20,7 @@ pub struct ContextInput<'a> {
 
 /// 将会话账本和当前工具定义投影为模型请求。
 pub trait ContextBuilder: Send + Sync {
-    fn build(&self, input: ContextInput<'_>) -> ModelRequest;
+    fn build(&self, input: ContextInput<'_>) -> Result<ModelRequest, CoreError>;
 }
 
 pub struct FullHistoryContextBuilder;
@@ -42,12 +43,26 @@ impl AssistantMessage {
 }
 
 impl ContextBuilder for FullHistoryContextBuilder {
-    fn build(&self, input: ContextInput<'_>) -> ModelRequest {
+    fn build(&self, input: ContextInput<'_>) -> Result<ModelRequest, CoreError> {
         let mut messages = Vec::new();
         let mut assistant: Option<AssistantMessage> = None;
-        let mut tool_names = HashMap::new();
+        let mut proposals = HashMap::new();
+        let mut pending = HashSet::new();
 
         for record in input.records {
+            if !pending.is_empty()
+                && matches!(
+                    record.entry,
+                    JournalEntry::TurnStarted { .. }
+                        | JournalEntry::TurnFinished { .. }
+                        | JournalEntry::AssistantMessageCommitted { .. }
+                )
+            {
+                return Err(CoreError::InvalidHistory(format!(
+                    "unpaired tool proposals before record {}",
+                    record.record_seq
+                )));
+            }
             match &record.entry {
                 JournalEntry::TurnStarted { .. }
                 | JournalEntry::TurnFinished { .. }
@@ -59,7 +74,6 @@ impl ContextBuilder for FullHistoryContextBuilder {
 
             match &record.entry {
                 JournalEntry::TurnStarted { text, .. } => {
-                    tool_names.clear();
                     messages.push(ChatMessage::User { text: text.clone() });
                 }
                 JournalEntry::AssistantMessageCommitted {
@@ -78,12 +92,19 @@ impl ContextBuilder for FullHistoryContextBuilder {
                     );
                 }
                 JournalEntry::ToolCallProposed {
+                    item_id,
                     tool_call_id,
                     tool_name,
                     arguments,
                     ..
                 } => {
-                    tool_names.insert(tool_call_id, tool_name);
+                    let Entry::Vacant(proposal) = proposals.entry(item_id) else {
+                        return Err(CoreError::InvalidHistory(format!(
+                            "duplicate tool proposal for item {item_id}"
+                        )));
+                    };
+                    proposal.insert((tool_call_id, tool_name));
+                    pending.insert(item_id);
                     let message = assistant.get_or_insert_with(AssistantMessage::default);
                     message.tool_calls.push(ProposedToolCall {
                         id: tool_call_id.clone(),
@@ -92,28 +113,39 @@ impl ContextBuilder for FullHistoryContextBuilder {
                     });
                 }
                 JournalEntry::ToolExecutionFinished {
-                    tool_call_id,
-                    outcome,
-                    ..
+                    item_id, outcome, ..
                 } => {
-                    if let Some(tool_name) = tool_names.get(tool_call_id) {
-                        messages.push(ChatMessage::ToolResult {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: (*tool_name).clone(),
-                            outcome: outcome.clone(),
-                        });
+                    let Some(&(tool_call_id, tool_name)) = proposals.get(item_id) else {
+                        return Err(CoreError::InvalidHistory(format!(
+                            "tool result without a proposal for item {item_id}"
+                        )));
+                    };
+                    if !pending.remove(item_id) {
+                        return Err(CoreError::InvalidHistory(format!(
+                            "duplicate tool result for item {item_id}"
+                        )));
                     }
+                    messages.push(ChatMessage::ToolResult {
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        outcome: outcome.clone(),
+                    });
                 }
                 _ => {}
             }
         }
+        if !pending.is_empty() {
+            return Err(CoreError::InvalidHistory(
+                "unpaired tool proposals at the end of history".into(),
+            ));
+        }
         messages.extend(assistant.map(AssistantMessage::into_message));
 
-        ModelRequest {
+        Ok(ModelRequest {
             model: input.session.model.clone(),
             system_prompt: input.system_prompt.map(str::to_owned),
             messages,
             tools: input.tools.to_vec(),
-        }
+        })
     }
 }

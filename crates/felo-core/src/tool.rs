@@ -1,6 +1,6 @@
 //! 将参数校验、审批预览与工具执行划分为两个阶段。
 
-use std::{future::Future, path::PathBuf, pin::Pin};
+use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use felo_protocol::{ToolOutput, ToolPreview};
@@ -27,8 +27,8 @@ type ToolExecutor = Box<dyn FnOnce(CancellationToken) -> ToolFuture + Send>;
 /// 执行入口仅存在于准备产物上，`FnOnce` 消费产物以防重复执行。
 /// 写入时的 SHA-256 乐观锁等内部凭证由闭包持有，协议只传递展示用预览。
 pub struct PreparedToolCall {
-    pub preview: ToolPreview,
-    pub needs_approval: bool,
+    preview: ToolPreview,
+    needs_approval: bool,
     executor: ToolExecutor,
 }
 
@@ -45,6 +45,14 @@ impl PreparedToolCall {
         }
     }
 
+    pub fn preview(&self) -> &ToolPreview {
+        &self.preview
+    }
+
+    pub fn needs_approval(&self) -> bool {
+        self.needs_approval
+    }
+
     pub async fn execute(self, cancel: CancellationToken) -> Result<ToolOutput, ToolError> {
         (self.executor)(cancel).await
     }
@@ -55,4 +63,44 @@ impl PreparedToolCall {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     async fn prepare(&self, ctx: &ToolContext, args: Value) -> Result<PreparedToolCall, ToolError>;
+}
+
+/// 向回合提供可调用工具和模型所需的工具定义。
+pub trait ToolProvider: Send + Sync {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
+    fn specs(&self) -> Vec<ToolSpec>;
+}
+
+#[derive(Default)]
+pub struct StaticToolProvider {
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+}
+
+impl StaticToolProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_tools(tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
+        let mut provider = Self::new();
+        for tool in tools {
+            provider.register(tool);
+        }
+        provider
+    }
+
+    pub fn register(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
+        self.tools.insert(tool.spec().name, tool);
+        self
+    }
+}
+
+impl ToolProvider for StaticToolProvider {
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        self.tools.values().map(|tool| tool.spec()).collect()
+    }
 }

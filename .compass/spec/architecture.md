@@ -64,6 +64,8 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 - **对象归属分离**：会话是否空闲由 `SessionSnapshot.active_turn: Option<ActiveTurn>` 表达（同时保留 `last_turn: Option<FinishedTurn>` 与独立平铺的 `pending_approval: Option<ApprovalRequest>`）；活动中的 `TurnPhase`（5 个运行阶段）与已终结的 `TurnOutcome`（`Completed / Cancelled / Failed`）严格分离，编译期禁止非法组合。
 
 - 模型流解码器必须组装出**完整的工具调用与合法 JSON 参数**后才触发校验与审批，半截分片不得触发执行。
+- 模型步仅在 `EndTurn` 无工具或 `ToolUse` 有工具时提交。工具批次内 Provider 调用 ID 必须非空且唯一。截断、异常终止原因与调用 ID 校验失败均终结当前回合，舍弃本步暂存的正文与提案。
+- 工具提案、审批与执行记录通过 `ItemId` 关联。Provider 的 `ToolCallId` 用于模型请求与结果的协议配对，可跨模型步复用。上下文投影校验提案与结果一一配对，并将不完整或重复的配对报告为账本错误。
 - 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。
 
 ### 3.2 纯数据强类型 `protocol::Command` / `Event`（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
@@ -99,7 +101,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 - **极简表结构（表名与映射结构体严格对齐）**：
   - `sessions(id, workspace_path, provider, model, created_at, updated_at)` ↔ `Session`：会话元数据与当前 Provider/模型偏好（允许未来切换模型）。
   - `journal_records(session_id, record_seq, schema_version, entry_type, payload_json, created_at)` ↔ `JournalRecord`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、审批决定、执行意图、有界结果、回合终态），作为持久事实唯一来源（`ModelRequest` 由此投影计算；`SessionSnapshot` 由账本事实投影并叠加运行时实时阶段如 `Streaming` / `Cancelling` 共同构成）。连续流式 delta 留在内存，不落盘。
-- **意图先落盘（Intent-First）**：执行写文件或启动 Shell 前，必须先在独立事务中提交 `ToolExecutionStarted` 意图记录，再触发实际副作用，完成后提交 `ToolExecutionFinished`。
+- **原子追加与意图先落盘（Intent-First）**：同一同步跃迁的事实使用 `SessionStore::append_entries` 原子追加，分配连续序号，提交后才发布对应事件。正文与完成终态或整批工具提案、审批决定与拒绝结果或执行意图、错误与失败终态各自同批提交。`TurnStarted`、用量与审批请求独立提交。任何工具执行前须提交执行意图，实际执行结束后独立提交结果。
 - **恢复不变量**：
   1. 依托 SQLite WAL 事务原子性，天然避免半行撕裂尾；启动加载校验 `schema_version` 与 `record_seq` 连续性。
   2. 扫描到存在 `ToolExecutionStarted` 但缺少 `ToolExecutionFinished` 的调用，自动补写 `Interrupted(Unknown)` 配对结果并关闭未终结 Turn，**严禁自动重放副作用**。

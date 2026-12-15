@@ -64,17 +64,17 @@ pub enum JournalEntry {
     ApprovalResolved {
         turn_id: TurnId,
         approval_id: ApprovalId,
-        tool_call_id: ToolCallId,
+        item_id: ItemId,
         decision: ApprovalDecision,
     },
     /// 副作用前须先提交执行意图，恢复时才能识别结果未知的调用并避免重放。
     ToolExecutionStarted {
         turn_id: TurnId,
-        tool_call_id: ToolCallId,
+        item_id: ItemId,
     },
     ToolExecutionFinished {
         turn_id: TurnId,
-        tool_call_id: ToolCallId,
+        item_id: ItemId,
         outcome: ToolCallOutcome,
     },
     UsageRecorded {
@@ -102,7 +102,20 @@ pub trait SessionStore: Send + Sync {
         &self,
         session_id: &SessionId,
         entry: JournalEntry,
-    ) -> Result<JournalRecord, CoreError>;
+    ) -> Result<JournalRecord, CoreError> {
+        let [record] = self
+            .append_entries(session_id, vec![entry])
+            .await?
+            .try_into()
+            .map_err(|_| CoreError::Store("single append must return exactly one record".into()))?;
+        Ok(record)
+    }
+    /// 原子追加同次跃迁的事实，按输入顺序返回序号连续的记录。空批次仍须验证会话存在。
+    async fn append_entries(
+        &self,
+        session_id: &SessionId,
+        entries: Vec<JournalEntry>,
+    ) -> Result<Vec<JournalRecord>, CoreError>;
     async fn load_journal(&self, session_id: &SessionId) -> Result<Vec<JournalRecord>, CoreError>;
 }
 
@@ -148,30 +161,38 @@ impl SessionStore for InMemorySessionStore {
             .collect())
     }
 
-    async fn append_entry(
+    async fn append_entries(
         &self,
         session_id: &SessionId,
-        entry: JournalEntry,
-    ) -> Result<JournalRecord, CoreError> {
+        entries: Vec<JournalEntry>,
+    ) -> Result<Vec<JournalRecord>, CoreError> {
         let mut sessions = self.sessions.write().await;
         let (session, records) = sessions
             .get_mut(session_id)
             .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
         let elapsed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| CoreError::Store(error.to_string()))?;
         let created_at_ms = i64::try_from(elapsed.as_millis())
             .map_err(|error| CoreError::Store(error.to_string()))?;
         // 序号分配、追加和元数据更新时间共用写锁，避免并发追加时交错。
-        let record = JournalRecord {
-            record_seq: records.len() as u64 + 1,
-            schema_version: JOURNAL_SCHEMA_VERSION,
-            created_at_ms,
-            entry,
-        };
-        records.push(record.clone());
+        let first_seq = records.len() as u64 + 1;
+        let appended: Vec<_> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| JournalRecord {
+                record_seq: first_seq + index as u64,
+                schema_version: JOURNAL_SCHEMA_VERSION,
+                created_at_ms,
+                entry,
+            })
+            .collect();
+        records.extend(appended.iter().cloned());
         session.updated_at_ms = created_at_ms;
-        Ok(record)
+        Ok(appended)
     }
 
     async fn load_journal(&self, session_id: &SessionId) -> Result<Vec<JournalRecord>, CoreError> {

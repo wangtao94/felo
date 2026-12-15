@@ -7,6 +7,7 @@ pub mod provider;
 pub mod snapshot;
 pub mod store;
 pub mod tool;
+pub mod turn;
 
 pub use approval::{ApprovalGate, YoloApproveGate};
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
@@ -20,4 +21,5 @@ pub use store::{
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, Session,
     SessionStore,
 };
-pub use tool::{PreparedToolCall, Tool, ToolContext, ToolSpec};
+pub use tool::{PreparedToolCall, StaticToolProvider, Tool, ToolContext, ToolProvider, ToolSpec};
+pub use turn::{DEFAULT_MAX_STEPS, TurnRunner};

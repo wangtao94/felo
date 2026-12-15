@@ -176,6 +176,7 @@ fn approval_request_json() -> Value {
     json!({
         "approval_id": "a1",
         "turn_id": "t1",
+        "item_id": "i3",
         "tool_call_id": "tc1",
         "tool_name": "replace_text",
         "preview": {

@@ -49,10 +49,10 @@ fn propose(turn: &str, item: &str, call: &str, name: &str) -> JournalEntry {
     }
 }
 
-fn finish_tool(turn: &str, call: &str, outcome: ToolCallOutcome) -> JournalEntry {
+fn finish_tool(turn: &str, item: &str, outcome: ToolCallOutcome) -> JournalEntry {
     JournalEntry::ToolExecutionFinished {
         turn_id: turn.into(),
-        tool_call_id: call.into(),
+        item_id: item.into(),
         outcome,
     }
 }
@@ -160,7 +160,53 @@ async fn in_memory_store_keeps_session_metadata_and_independent_sequences() {
 }
 
 #[tokio::test]
-async fn concurrent_appends_allocate_one_contiguous_sequence() {
+async fn empty_batch_requires_a_session_and_preserves_its_metadata() {
+    let store = InMemorySessionStore::new();
+    let original = session("session");
+    assert!(matches!(
+        store.append_entries(&original.id, vec![]).await,
+        Err(CoreError::SessionNotFound(id)) if id == original.id
+    ));
+    assert!(matches!(
+        store.append_entries(&original.id, vec![start("turn", "user", "hello")]).await,
+        Err(CoreError::SessionNotFound(id)) if id == original.id
+    ));
+    store.create_session(original.clone()).await.unwrap();
+    assert!(
+        store
+            .append_entries(&original.id, vec![])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.get_session(&original.id).await.unwrap(), original);
+    assert!(store.load_journal(&original.id).await.unwrap().is_empty());
+
+    let entries = vec![
+        start("turn", "user", "hello"),
+        finish_turn("turn", TurnOutcome::Completed),
+    ];
+    let appended = store
+        .append_entries(&original.id, entries.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        appended
+            .iter()
+            .map(|record| &record.entry)
+            .collect::<Vec<_>>(),
+        entries.iter().collect::<Vec<_>>()
+    );
+    assert!(appended.iter().map(|record| record.record_seq).eq(1..=2));
+    assert_eq!(store.load_journal(&original.id).await.unwrap(), appended);
+    assert_eq!(
+        store.get_session(&original.id).await.unwrap().updated_at_ms,
+        appended[1].created_at_ms
+    );
+}
+
+#[tokio::test]
+async fn concurrent_batches_allocate_contiguous_sequences_without_interleaving() {
     let store = std::sync::Arc::new(InMemorySessionStore::new());
     let session = session("session");
     store.create_session(session.clone()).await.unwrap();
@@ -170,9 +216,12 @@ async fn concurrent_appends_allocate_one_contiguous_sequence() {
         let session_id = session.id.clone();
         tasks.spawn(async move {
             store
-                .append_entry(
+                .append_entries(
                     &session_id,
-                    start(&format!("turn-{index}"), &format!("user-{index}"), "hello"),
+                    vec![
+                        start(&format!("turn-{index}"), &format!("user-{index}"), "hello"),
+                        finish_turn(&format!("turn-{index}"), TurnOutcome::Completed),
+                    ],
                 )
                 .await
                 .unwrap()
@@ -182,13 +231,19 @@ async fn concurrent_appends_allocate_one_contiguous_sequence() {
         result.unwrap();
     }
     let journal = store.load_journal(&session.id).await.unwrap();
-    assert!(journal.iter().map(|record| record.record_seq).eq(1..=12));
+    assert!(journal.iter().map(|record| record.record_seq).eq(1..=24));
+    for [start, finish] in journal.as_chunks::<2>().0 {
+        assert!(matches!((&start.entry, &finish.entry),
+            (JournalEntry::TurnStarted { turn_id, .. }, JournalEntry::TurnFinished { turn_id: finished, .. })
+                if turn_id == finished));
+    }
 }
 
-fn approval(turn: &str, id: &str, call: &str) -> ApprovalRequest {
+fn approval(turn: &str, id: &str, item: &str, call: &str) -> ApprovalRequest {
     ApprovalRequest {
         approval_id: id.into(),
         turn_id: turn.into(),
+        item_id: item.into(),
         tool_call_id: call.into(),
         tool_name: "write".into(),
         preview: ToolPreview {
@@ -203,8 +258,8 @@ fn approval(turn: &str, id: &str, call: &str) -> ApprovalRequest {
 #[test]
 fn snapshot_replays_card_transitions_and_multiple_turns() {
     let session = session("session");
-    let request = approval("first", "approval", "call");
-    let abandoned = approval("second", "abandoned", "call");
+    let request = approval("first", "approval", "tool-1", "call");
+    let abandoned = approval("second", "abandoned", "tool-2", "call");
     let error = ErrorInfo {
         code: "network".into(),
         message: "connection lost".into(),
@@ -221,25 +276,25 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
         JournalEntry::ApprovalResolved {
             turn_id: "first".into(),
             approval_id: "old".into(),
-            tool_call_id: "call".into(),
+            item_id: "tool-1".into(),
             decision: ApprovalDecision::AllowOnce,
         },
         JournalEntry::ApprovalResolved {
             turn_id: "first".into(),
             approval_id: request.approval_id.clone(),
-            tool_call_id: "call".into(),
+            item_id: "tool-1".into(),
             decision: ApprovalDecision::AllowOnce,
         },
         JournalEntry::ToolExecutionStarted {
             turn_id: "first".into(),
-            tool_call_id: "call".into(),
+            item_id: "tool-1".into(),
         },
         JournalEntry::ErrorRecorded {
             turn_id: "first".into(),
             item_id: None,
             error: error.clone(),
         },
-        finish_tool("first", "call", succeeded()),
+        finish_tool("first", "tool-1", succeeded()),
         finish_turn("first", TurnOutcome::Completed),
         start("second", "user-2", "again"),
         propose("second", "tool-2", "call", "write"),
@@ -365,7 +420,7 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
 #[test]
 fn snapshot_ignores_stale_turn_finish_and_approval_records() {
     let session = session("session");
-    let pending = approval("second", "approval", "call");
+    let pending = approval("second", "approval", "tool", "call");
     let entries = records([
         start("first", "user-1", "hello"),
         finish_turn("first", TurnOutcome::Completed),
@@ -376,12 +431,12 @@ fn snapshot_ignores_stale_turn_finish_and_approval_records() {
         },
         finish_turn("first", TurnOutcome::Failed),
         JournalEntry::ApprovalRequested {
-            request: approval("first", "stale", "call"),
+            request: approval("first", "stale", "tool-1", "call"),
         },
         JournalEntry::ApprovalResolved {
             turn_id: "first".into(),
             approval_id: pending.approval_id,
-            tool_call_id: "call".into(),
+            item_id: "tool-1".into(),
             decision: ApprovalDecision::AllowOnce,
         },
     ]);
@@ -400,7 +455,7 @@ fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
     let journal = records([
         start("turn", "user", "hello"),
         propose("turn", "tool", "call", "read"),
-        finish_tool("turn", "call", outcome.clone()),
+        finish_tool("turn", "tool", outcome.clone()),
     ]);
     assert_eq!(
         project_snapshot(&session("session"), &journal).items[1],
@@ -417,10 +472,11 @@ fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
 #[test]
 fn approval_entry_round_trips_with_the_protocol_request() {
     let entry = JournalEntry::ApprovalRequested {
-        request: approval("turn", "approval", "call"),
+        request: approval("turn", "approval", "tool", "call"),
     };
     let value = serde_json::to_value(&entry).unwrap();
     assert_eq!(value["type"], "approval_requested");
+    assert_eq!(value["request"]["item_id"], "tool");
     assert_eq!(value["request"]["preview"]["summary"], "write file");
     assert_eq!(
         serde_json::from_value::<JournalEntry>(value).unwrap(),
@@ -470,13 +526,13 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
         assistant("first", "assistant-2", "the file", vec![]),
         propose("first", "tool-1", "call", "read"),
         propose("first", "tool-2", "other-call", "search"),
-        finish_tool("first", "call", succeeded()),
-        finish_tool("first", "other-call", succeeded()),
+        finish_tool("first", "tool-1", succeeded()),
+        finish_tool("first", "tool-2", succeeded()),
         assistant("first", "assistant-3", "Done", vec![]),
         finish_turn("first", TurnOutcome::Completed),
         start("second", "user-2", "again"),
         propose("second", "tool-3", "call", "search"),
-        finish_tool("second", "call", succeeded()),
+        finish_tool("second", "tool-3", succeeded()),
         assistant("second", "assistant-4", "Found it", vec![]),
     ]);
     let tools = [ToolSpec {
@@ -484,12 +540,14 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
         description: "读取文件".into(),
         input_schema: json!({"type": "object"}),
     }];
-    let request = FullHistoryContextBuilder.build(ContextInput {
-        session: &session("session"),
-        records: &journal,
-        tools: &tools,
-        system_prompt: Some("Be brief"),
-    });
+    let request = FullHistoryContextBuilder
+        .build(ContextInput {
+            session: &session("session"),
+            records: &journal,
+            tools: &tools,
+            system_prompt: Some("Be brief"),
+        })
+        .unwrap();
     assert_eq!(request.model, "test-model");
     assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
     assert_eq!(request.tools, tools);
@@ -539,4 +597,54 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
             },
         ]
     );
+}
+
+#[test]
+fn full_history_rejects_unpaired_proposals_at_every_boundary() {
+    let session = session("session");
+    for boundary in [
+        None,
+        Some(start("next", "next-user", "again")),
+        Some(finish_turn("turn", TurnOutcome::Failed)),
+        Some(assistant("turn", "assistant", "next step", vec![])),
+    ] {
+        let journal = records(
+            [
+                start("turn", "user", "hello"),
+                propose("turn", "tool", "call", "read"),
+            ]
+            .into_iter()
+            .chain(boundary),
+        );
+        assert!(matches!(FullHistoryContextBuilder.build(ContextInput {
+            session: &session, records: &journal, tools: &[], system_prompt: None
+        }), Err(CoreError::InvalidHistory(message)) if message.contains("unpaired tool proposals")));
+    }
+}
+
+#[test]
+fn full_history_rejects_orphaned_and_duplicate_tool_records() {
+    let session = session("session");
+    let proposal = propose("turn", "tool", "call", "read");
+    let result = finish_tool("turn", "tool", succeeded());
+    for (entries, expected) in [
+        (vec![result.clone()], "tool result without a proposal"),
+        (
+            vec![proposal.clone(), result.clone(), result.clone()],
+            "duplicate tool result",
+        ),
+        (
+            vec![proposal.clone(), proposal.clone()],
+            "duplicate tool proposal",
+        ),
+        (
+            vec![proposal.clone(), result, proposal],
+            "duplicate tool proposal",
+        ),
+    ] {
+        let journal = records([start("turn", "user", "hello")].into_iter().chain(entries));
+        assert!(matches!(FullHistoryContextBuilder.build(ContextInput {
+            session: &session, records: &journal, tools: &[], system_prompt: None
+        }), Err(CoreError::InvalidHistory(message)) if message.contains(expected)));
+    }
 }

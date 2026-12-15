@@ -1,14 +1,23 @@
-use std::sync::Arc;
+use std::{
+    future::{Future, pending},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
+};
 
 use async_trait::async_trait;
 use felo_core::{
-    ApprovalGate, ContextBuilder, CoreError, ModelProvider, PreparedToolCall, ProviderError,
-    SessionStore, Tool, ToolContext, ToolError, ToolProvider, ToolSpec, YoloApproveGate,
+    ApprovalGate, ContextBuilder, CoreError, InteractiveApprovalGate, ModelProvider,
+    PendingApproval, PreparedToolCall, ProviderError, SessionStore, Tool, ToolContext, ToolError,
+    ToolProvider, ToolSpec, YoloApproveGate,
     felo_protocol::{
         ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
     },
 };
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -63,6 +72,16 @@ fn tool_errors_keep_their_code_and_model_facing_message() {
 }
 
 #[test]
+fn tool_cancellation_has_its_own_outcome() {
+    assert_eq!(ToolError::Cancelled.code(), "cancelled");
+    assert_eq!(ToolError::Cancelled.to_string(), "tool cancelled");
+    assert_eq!(
+        ToolError::Cancelled.into_outcome(),
+        ToolCallOutcome::CancelledDuringExecution
+    );
+}
+
+#[test]
 fn provider_errors_classify_retryability() {
     for (error, code, message, recoverable) in [
         (
@@ -108,28 +127,146 @@ fn provider_errors_classify_retryability() {
     }
 }
 
-#[tokio::test]
-async fn yolo_gate_allows_once_unless_already_cancelled() {
-    let request = ApprovalRequest {
+fn approval_request() -> ApprovalRequest {
+    ApprovalRequest {
         approval_id: "approval".into(),
         turn_id: "turn".into(),
         item_id: "item".into(),
         tool_call_id: "call".into(),
         tool_name: "example".into(),
         preview: preview("example"),
-    };
+    }
+}
+
+#[tokio::test]
+async fn yolo_gate_allows_once_unless_already_cancelled() {
+    let request = approval_request();
     let cancel = CancellationToken::new();
     assert_eq!(
         YoloApproveGate
-            .request(request.clone(), cancel.clone())
+            .request(request.clone())
+            .unwrap()
+            .wait(cancel.clone())
             .await
             .unwrap(),
         ApprovalDecision::AllowOnce
     );
     cancel.cancel();
     assert!(matches!(
-        YoloApproveGate.request(request, cancel).await,
+        YoloApproveGate.request(request.clone()).unwrap().wait(cancel).await,
         Err(CoreError::Cancelled)
+    ));
+    assert!(!YoloApproveGate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+}
+
+#[tokio::test]
+async fn interactive_gate_resolves_each_request_once() {
+    let gate = InteractiveApprovalGate::new();
+    let dyn_gate: &dyn ApprovalGate = &gate;
+    let request = approval_request();
+    for decision in [
+        ApprovalDecision::AllowOnce,
+        ApprovalDecision::Deny {
+            reason: Some("blocked".into()),
+        },
+    ] {
+        let pending = dyn_gate.request(request.clone()).unwrap();
+        assert_eq!(gate.pending_count(), 1);
+        assert!(matches!(
+            dyn_gate.request(request.clone()),
+            Err(CoreError::Approval(message)) if message == "duplicate approval id: approval"
+        ));
+        assert!(dyn_gate.resolve(&request.approval_id, decision.clone()));
+        assert!(!dyn_gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+        assert_eq!(
+            pending.wait(CancellationToken::new()).await.unwrap(),
+            decision
+        );
+        assert_eq!(gate.pending_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn interactive_gate_unregisters_on_cancel_and_drop() {
+    let gate = InteractiveApprovalGate::new();
+    let request = approval_request();
+    let cancel = CancellationToken::new();
+    let pending = gate.request(request.clone()).unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        pending.wait(cancel).await,
+        Err(CoreError::Cancelled)
+    ));
+    assert_eq!(gate.pending_count(), 0);
+    assert!(!gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+
+    let pending = gate.request(request.clone()).unwrap();
+    assert_eq!(gate.pending_count(), 1);
+    drop(pending);
+    assert_eq!(gate.pending_count(), 0);
+
+    let resolved = gate.request(request.clone()).unwrap();
+    assert!(gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+    let replacement = gate.request(request).unwrap();
+    drop(resolved);
+    assert_eq!(gate.pending_count(), 1);
+    drop(replacement);
+    assert_eq!(gate.pending_count(), 0);
+}
+
+#[test]
+fn interactive_gate_unregisters_when_unpolled_wait_is_dropped() {
+    let gate = InteractiveApprovalGate::new();
+    let pending = gate.request(approval_request()).unwrap();
+    let wait = pending.wait(CancellationToken::new());
+    assert_eq!(gate.pending_count(), 1);
+    drop(wait);
+    assert_eq!(gate.pending_count(), 0);
+}
+
+#[test]
+fn pending_approval_cancels_a_future_that_never_resolves() {
+    let cancel = CancellationToken::new();
+    let mut wait = std::pin::pin!(PendingApproval::new(pending()).wait(cancel.clone()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    cancel.cancel();
+    assert!(matches!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Err(CoreError::Cancelled))
+    ));
+}
+
+#[tokio::test]
+async fn pending_approval_does_not_poll_a_ready_decision_when_already_cancelled() {
+    let cancel = CancellationToken::new();
+    let (tx, rx) = oneshot::channel();
+    tx.send(ApprovalDecision::AllowOnce).unwrap();
+    let polled = Arc::new(AtomicBool::new(false));
+    let was_polled = polled.clone();
+    let pending = PendingApproval::new(async move {
+        was_polled.store(true, Ordering::Relaxed);
+        Ok(rx.await.unwrap())
+    });
+    cancel.cancel();
+    assert!(matches!(
+        pending.wait(cancel).await,
+        Err(CoreError::Cancelled)
+    ));
+    assert!(!polled.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn pending_approval_preserves_errors_from_a_custom_future() {
+    let (tx, rx) = oneshot::channel();
+    drop(tx);
+    let pending = PendingApproval::new(async move {
+        rx.await
+            .map_err(|_| CoreError::Approval("approval channel closed".into()))
+    });
+    assert!(matches!(
+        pending.wait(CancellationToken::new()).await,
+        Err(CoreError::Approval(message)) if message == "approval channel closed"
     ));
 }
 
@@ -158,6 +295,7 @@ impl Tool for ExampleTool {
         &self,
         _ctx: &ToolContext,
         args: Value,
+        _cancel: CancellationToken,
     ) -> Result<PreparedToolCall, ToolError> {
         let text = args
             .as_str()
@@ -168,7 +306,7 @@ impl Tool for ExampleTool {
             true,
             move |cancel| async move {
                 if cancel.is_cancelled() {
-                    return Err(ToolError::ExecutionFailed("example cancelled".into()));
+                    return Err(ToolError::Cancelled);
                 }
                 Ok(ToolOutput {
                     content: text,
@@ -188,10 +326,14 @@ async fn prepared_call_executes_with_owned_validated_input() {
     };
     assert_eq!(tool.spec().name, "example");
     assert!(matches!(
-        tool.prepare(&ctx, json!(42)).await,
+        tool.prepare(&ctx, json!(42), CancellationToken::new())
+            .await,
         Err(ToolError::InvalidArguments(_))
     ));
-    let prepared = tool.prepare(&ctx, json!("text")).await.unwrap();
+    let prepared = tool
+        .prepare(&ctx, json!("text"), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(prepared.preview(), &preview("text"));
     assert!(prepared.needs_approval());
     assert_eq!(

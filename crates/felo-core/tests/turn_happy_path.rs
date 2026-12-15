@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use felo_core::{
     ApprovalGate, ChatMessage, CoreError, FullHistoryContextBuilder, InMemorySessionStore,
     JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, StaticToolProvider,
-    StopReason, Tool, ToolContext, ToolError, ToolSpec, TurnRunner, YoloApproveGate,
+    PendingApproval, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
+    StaticToolProvider, StopReason, Tool, ToolContext, ToolError, ToolSpec, TurnRunner,
+    YoloApproveGate,
     felo_protocol::{
         ApprovalDecision, ApprovalRequest, ErrorInfo, Event, FinishedTurn, Item, OpaqueBlock,
         SessionId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview,
@@ -71,7 +72,12 @@ impl Tool for FakeTool {
         }
     }
 
-    async fn prepare(&self, ctx: &ToolContext, args: Value) -> Result<PreparedToolCall, ToolError> {
+    async fn prepare(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+        _: CancellationToken,
+    ) -> Result<PreparedToolCall, ToolError> {
         assert_eq!(ctx.workspace_root, Path::new("/workspace"));
         let call_id = args
             .as_str()
@@ -384,8 +390,19 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
         &journal[9..10],
         &journal[10..],
     ]);
+    let JournalEntry::ApprovalRequested { request } = &journal[6] else {
+        panic!("expected approval request");
+    };
+    let sequence = request
+        .approval_id
+        .as_str()
+        .strip_prefix("session:turn:approval-")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!(sequence > 0);
     let approval = ApprovalRequest {
-        approval_id: "turn:approval-1".into(),
+        approval_id: request.approval_id.clone(),
         turn_id: "turn".into(),
         item_id: "turn:item-4".into(),
         tool_call_id: write.id.clone(),
@@ -753,14 +770,11 @@ async fn invalid_tool_call_ids_discard_the_entire_batch() {
 
 struct DenyGate;
 
-#[async_trait]
 impl ApprovalGate for DenyGate {
-    async fn request(
-        &self,
-        _: ApprovalRequest,
-        _: CancellationToken,
-    ) -> Result<ApprovalDecision, CoreError> {
-        Ok(ApprovalDecision::Deny { reason: None })
+    fn request(&self, _: ApprovalRequest) -> Result<PendingApproval, CoreError> {
+        Ok(PendingApproval::immediate(ApprovalDecision::Deny {
+            reason: None,
+        }))
     }
 }
 

@@ -62,7 +62,12 @@ impl PreparedToolCall {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
-    async fn prepare(&self, ctx: &ToolContext, args: Value) -> Result<PreparedToolCall, ToolError>;
+    async fn prepare(
+        &self,
+        ctx: &ToolContext,
+        args: Value,
+        cancel: CancellationToken,
+    ) -> Result<PreparedToolCall, ToolError>;
 }
 
 /// 向回合提供可调用工具和模型所需的工具定义。

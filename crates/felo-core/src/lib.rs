@@ -9,7 +9,7 @@ pub mod store;
 pub mod tool;
 pub mod turn;
 
-pub use approval::{ApprovalGate, YoloApproveGate};
+pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloApproveGate};
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};
 pub use felo_protocol;

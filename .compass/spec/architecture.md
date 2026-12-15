@@ -66,7 +66,8 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 - 模型流解码器必须组装出**完整的工具调用与合法 JSON 参数**后才触发校验与审批，半截分片不得触发执行。
 - 模型步仅在 `EndTurn` 无工具或 `ToolUse` 有工具时提交。工具批次内 Provider 调用 ID 必须非空且唯一。截断、异常终止原因与调用 ID 校验失败均终结当前回合，舍弃本步暂存的正文与提案。
 - 工具提案、审批与执行记录通过 `ItemId` 关联。Provider 的 `ToolCallId` 用于模型请求与结果的协议配对，可跨模型步复用。上下文投影校验提案与结果一一配对，并将不完整或重复的配对报告为账本错误。
-- 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。
+- 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。协议层区分三类非正常工具中断结果：执行前取消（`CancelledBeforeExecution`）、执行中主动协作取消（`CancelledDuringExecution`，不得粗暴 drop 执行中 Future）与崩溃恢复后的结果未知（`InterruptedUnknown`）。
+- 交互审批采用两阶段防竞态顺序：先以全局唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者，再落盘并发出 `Event::ApprovalRequested`，最后异步等待决定或取消（退出时自动注销等待者）。
 
 ### 3.2 纯数据强类型 `protocol::Command` / `Event`（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 

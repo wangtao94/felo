@@ -60,6 +60,7 @@ pub enum ToolCallOutcome {
     Failed { code: String, message: String },
     Denied { reason: Option<String> },
     CancelledBeforeExecution,
+    CancelledDuringExecution,
     InterruptedUnknown,
 }
 

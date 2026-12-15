@@ -1,21 +1,31 @@
 //! 推进单回合的模型流与串行工具调用。
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    future::Future,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use felo_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ErrorInfo, Event, ItemId, OpaqueBlock,
-    SessionId, ToolCallId, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnId, TurnOutcome,
-    TurnPhase,
+    SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     ApprovalGate, ContextBuilder, ContextInput, CoreError, JournalEntry, ModelEvent, ModelProvider,
-    ProposedToolCall, ProviderError, Session, SessionStore, StopReason, ToolContext, ToolProvider,
+    PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, StopReason,
+    ToolContext, ToolError, ToolProvider,
 };
 
 pub const DEFAULT_MAX_STEPS: usize = 32;
+
+static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 以会话账本为事实源，协调单回合的模型、审批与工具。调用方负责同会话互斥。
 pub struct TurnRunner {
@@ -72,7 +82,7 @@ impl TurnRunner {
             id: turn_id,
             event_tx,
             items: 0,
-            approvals: 0,
+            cancelling_emitted: false,
         };
         let user_item_id = turn.next_item();
         turn.record(JournalEntry::TurnStarted {
@@ -86,17 +96,26 @@ impl TurnRunner {
             text: user_text,
         });
 
+        let mut pending = VecDeque::new();
+        let result = self
+            .run_steps(&mut turn, &session, &mut pending, cancel)
+            .await;
+        turn.finish(result, pending).await
+    }
+
+    async fn run_steps(
+        &self,
+        turn: &mut TurnExecution<'_>,
+        session: &Session,
+        pending: &mut VecDeque<PendingToolCall>,
+        cancel: CancellationToken,
+    ) -> Result<Option<JournalEntry>, TurnStop> {
         let tool_ctx = ToolContext {
             workspace_root: PathBuf::from(&session.workspace_path),
         };
         for _ in 0..self.max_steps {
-            let step = match self
-                .collect_model_step(&mut turn, &session, cancel.clone())
-                .await?
-            {
-                Ok(step) => step,
-                Err(error) => return turn.fail(error.to_error_info()).await,
-            };
+            let step = self.collect_model_step(turn, session, &cancel).await?;
+            check_cancel(&cancel)?;
             let assistant =
                 step.assistant_item_id
                     .map(|item_id| JournalEntry::AssistantMessageCommitted {
@@ -107,49 +126,28 @@ impl TurnRunner {
                     });
 
             let error = match (step.stop_reason, step.tool_calls.is_empty()) {
-                (StopReason::EndTurn, true) => {
-                    let outcome = TurnOutcome::Completed;
-                    let mut entries: Vec<_> = assistant.into_iter().collect();
-                    entries.push(JournalEntry::TurnFinished {
-                        turn_id: turn.id.clone(),
-                        outcome,
-                    });
-                    turn.record_batch(entries).await?;
-                    turn.emit(Event::TurnFinished { outcome });
-                    return Ok(outcome);
-                }
+                (StopReason::EndTurn, true) => return Ok(assistant),
                 (StopReason::ToolUse, false) => {
-                    let mut ids = HashSet::new();
-                    for call in &step.tool_calls {
-                        let message = if call.id.as_str().trim().is_empty() {
-                            "model returned a blank tool call ID".into()
-                        } else if !ids.insert(&call.id) {
-                            format!("model returned a duplicate tool call ID: {}", call.id)
-                        } else {
-                            continue;
-                        };
-                        return turn
-                            .fail(ProviderError::Protocol(message).to_error_info())
-                            .await;
+                    validate_tool_call_ids(&step.tool_calls).map_err(TurnStop::Failed)?;
+                    *pending = turn
+                        .propose_tool_calls(assistant, step.tool_calls, &cancel)
+                        .await?;
+                    while let Some(tool) = pending.front_mut() {
+                        check_cancel(&cancel)?;
+                        self.run_tool(turn, &tool_ctx, tool, &cancel).await?;
+                        pending.pop_front();
                     }
-                    for (item_id, call) in
-                        turn.propose_tool_calls(assistant, step.tool_calls).await?
-                    {
-                        self.run_tool(&mut turn, &tool_ctx, item_id, call, cancel.clone())
-                            .await?;
-                    }
+                    check_cancel(&cancel)?;
                     turn.phase(TurnPhase::Preparing);
                     continue;
                 }
                 (StopReason::MaxTokens, _) => {
-                    return turn
-                        .fail(ErrorInfo {
-                            code: "max_tokens".into(),
-                            message: "model output truncated due to max_tokens".into(),
-                            recoverable: true,
-                            params: Default::default(),
-                        })
-                        .await;
+                    return Err(TurnStop::Failed(ErrorInfo {
+                        code: "max_tokens".into(),
+                        message: "model output truncated due to max_tokens".into(),
+                        recoverable: true,
+                        params: Default::default(),
+                    }));
                 }
                 (StopReason::ToolUse, true) => {
                     ProviderError::Protocol("model stopped with tool_use without tool calls".into())
@@ -161,25 +159,29 @@ impl TurnRunner {
                     "model stopped with unexpected reason: {reason}"
                 )),
             };
-            return turn.fail(error.to_error_info()).await;
+            return Err(TurnStop::Failed(error.to_error_info()));
         }
 
-        let error = ErrorInfo {
+        Err(TurnStop::Failed(ErrorInfo {
             code: "max_steps_exceeded".into(),
             message: format!("turn exceeded max steps ({})", self.max_steps),
             recoverable: false,
             params: Default::default(),
-        };
-        turn.fail(error).await
+        }))
     }
 
     async fn collect_model_step(
         &self,
         turn: &mut TurnExecution<'_>,
         session: &Session,
-        cancel: CancellationToken,
-    ) -> Result<Result<ModelStep, ProviderError>, CoreError> {
-        let records = self.store.load_journal(turn.session_id).await?;
+        cancel: &CancellationToken,
+    ) -> Result<ModelStep, TurnStop> {
+        check_cancel(cancel)?;
+        let records = self
+            .store
+            .load_journal(turn.session_id)
+            .await
+            .map_err(TurnStop::from_store)?;
         let tool_specs = self.tools.specs();
         let request = self.context_builder.build(ContextInput {
             session,
@@ -187,10 +189,10 @@ impl TurnRunner {
             tools: &tool_specs,
             system_prompt: self.system_prompt.as_deref(),
         })?;
-        let mut stream = match self.provider.stream(request, cancel).await {
-            Ok(stream) => stream,
-            Err(error) => return Ok(Err(error)),
-        };
+        check_cancel(cancel)?;
+        let stream = self.provider.stream(request, cancel.clone()).await;
+        check_cancel(cancel)?;
+        let mut stream = stream.map_err(|error| TurnStop::Failed(error.to_error_info()))?;
         turn.phase(TurnPhase::Streaming);
         // 正文和工具调用先暂存，待回合校验终止原因后一起提交。
         let mut assistant_item_id = None;
@@ -198,7 +200,13 @@ impl TurnRunner {
         let mut opaque_blocks = Vec::new();
         let mut tool_calls = Vec::new();
         let stop_reason = loop {
-            let event = stream.recv().await.unwrap_or_else(|| {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TurnStop::Cancelled(None)),
+                event = stream.recv() => event,
+            };
+            check_cancel(cancel)?;
+            let event = event.unwrap_or_else(|| {
                 Err(ProviderError::StreamBroken(
                     "model stream closed before done".into(),
                 ))
@@ -219,148 +227,202 @@ impl TurnRunner {
                         turn_id: turn.id.clone(),
                         usage: usage.clone(),
                     })
-                    .await?;
+                    .await
+                    .map_err(TurnStop::from_store)?;
                     turn.emit(Event::UsageUpdated { usage });
                 }
                 Ok(ModelEvent::Done { stop_reason }) => break stop_reason,
-                Err(error) => return Ok(Err(error)),
+                Err(error) => return Err(TurnStop::Failed(error.to_error_info())),
             }
         };
         if !opaque_blocks.is_empty() {
             assistant_item_id.get_or_insert_with(|| turn.next_item());
         }
-        Ok(Ok(ModelStep {
+        Ok(ModelStep {
             assistant_item_id,
             text,
             opaque_blocks,
             tool_calls,
             stop_reason,
-        }))
+        })
+    }
+
+    async fn prepare_tool(
+        &self,
+        turn: &mut TurnExecution<'_>,
+        ctx: &ToolContext,
+        pending: &mut PendingToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<Result<PreparedToolCall, ToolCallOutcome>, TurnStop> {
+        let Some(tool) = self.tools.get(&pending.call.name) else {
+            return Ok(Err(ToolCallOutcome::Failed {
+                code: "unknown_tool".into(),
+                message: format!("unknown tool: {}", pending.call.name),
+            }));
+        };
+        let arguments = std::mem::take(&mut pending.call.arguments);
+        let result = turn
+            .await_cooperative(cancel, tool.prepare(ctx, arguments, cancel.clone()))
+            .await;
+        match result {
+            Ok(prepared) => Ok(Ok(prepared)),
+            Err(ToolError::Cancelled) => Err(TurnStop::Cancelled(None)),
+            Err(error) => Ok(Err(error.into_outcome())),
+        }
     }
 
     async fn run_tool(
         &self,
         turn: &mut TurnExecution<'_>,
         ctx: &ToolContext,
-        item_id: ItemId,
-        call: ProposedToolCall,
-        cancel: CancellationToken,
-    ) -> Result<(), CoreError> {
-        let prepared = match self.tools.get(&call.name) {
-            Some(tool) => tool
-                .prepare(ctx, call.arguments)
-                .await
-                .map_err(|error| error.into_outcome()),
-            None => Err(ToolCallOutcome::Failed {
-                code: "unknown_tool".into(),
-                message: format!("unknown tool: {}", call.name),
-            }),
+        pending: &mut PendingToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<(), TurnStop> {
+        let prepared = match self.prepare_tool(turn, ctx, pending, cancel).await? {
+            Ok(prepared) => prepared,
+            Err(outcome) if cancel.is_cancelled() => return Err(TurnStop::Cancelled(Some(outcome))),
+            Err(outcome) => return turn.finish_tool(pending, outcome, Vec::new()).await,
         };
+        check_cancel(cancel)?;
+
+        pending.preview = Some(prepared.preview().clone());
         let mut entries = Vec::new();
-        let (preview, outcome) = match prepared {
-            Err(outcome) => (None, outcome),
-            Ok(prepared) => {
-                let preview = Some(prepared.preview().clone());
-                let allowed = if prepared.needs_approval() {
-                    let (approval_id, decision) = self
-                        .request_approval(
-                            turn,
-                            &item_id,
-                            &call.id,
-                            &call.name,
-                            prepared.preview(),
-                            cancel.clone(),
-                        )
-                        .await?;
-                    let allowed = matches!(decision, ApprovalDecision::AllowOnce);
-                    entries.push(JournalEntry::ApprovalResolved {
-                        turn_id: turn.id.clone(),
-                        approval_id,
-                        item_id: item_id.clone(),
-                        decision,
-                    });
-                    allowed
-                } else {
-                    true
-                };
-                let outcome = if allowed {
-                    // 有执行意图而无结果时，恢复流程才能识别未知副作用并防止重放。
-                    entries.push(JournalEntry::ToolExecutionStarted {
-                        turn_id: turn.id.clone(),
-                        item_id: item_id.clone(),
-                    });
-                    turn.record_batch(std::mem::take(&mut entries)).await?;
-                    turn.phase(TurnPhase::RunningTool);
-                    turn.tool_updated(
-                        &item_id,
-                        &call.id,
-                        &call.name,
-                        preview.clone(),
-                        ToolCallStatus::Running,
-                    );
-                    match prepared.execute(cancel).await {
-                        Ok(output) => ToolCallOutcome::Succeeded { output },
-                        Err(error) => error.into_outcome(),
-                    }
-                } else {
-                    ToolCallOutcome::Denied { reason: None }
-                };
-                (preview, outcome)
+        if prepared.needs_approval() {
+            let (approval_id, decision) = self
+                .request_approval(turn, pending, prepared.preview(), cancel.clone())
+                .await?;
+            entries.push(JournalEntry::ApprovalResolved {
+                turn_id: turn.id.clone(),
+                approval_id,
+                item_id: pending.item_id.clone(),
+                decision: decision.clone(),
+            });
+            if let ApprovalDecision::Deny { reason } = decision {
+                return turn
+                    .finish_tool(pending, ToolCallOutcome::Denied { reason }, entries)
+                    .await;
             }
-        };
-        entries.push(JournalEntry::ToolExecutionFinished {
+        }
+        check_cancel(cancel)?;
+
+        // 有执行意图而无结果时，恢复流程才能识别未知副作用并防止重放。
+        entries.push(JournalEntry::ToolExecutionStarted {
             turn_id: turn.id.clone(),
-            item_id: item_id.clone(),
-            outcome: outcome.clone(),
+            item_id: pending.item_id.clone(),
         });
-        turn.record_batch(entries).await?;
-        turn.tool_updated(
-            &item_id,
-            &call.id,
-            &call.name,
-            preview,
-            ToolCallStatus::Finished { outcome },
-        );
-        Ok(())
+        turn.record_batch(entries)
+            .await
+            .map_err(TurnStop::from_store)?;
+        turn.phase(TurnPhase::RunningTool);
+        turn.tool_updated(pending, ToolCallStatus::Running);
+
+        let result = turn
+            .await_cooperative(cancel, prepared.execute(cancel.clone()))
+            .await;
+        let outcome = match result {
+            Ok(output) => ToolCallOutcome::Succeeded { output },
+            Err(ToolError::Cancelled) => ToolCallOutcome::CancelledDuringExecution,
+            Err(error) => error.into_outcome(),
+        };
+        if cancel.is_cancelled() || outcome == ToolCallOutcome::CancelledDuringExecution {
+            return Err(TurnStop::Cancelled(Some(outcome)));
+        }
+        turn.finish_tool(pending, outcome, Vec::new()).await
     }
 
     async fn request_approval(
         &self,
-        turn: &mut TurnExecution<'_>,
-        item_id: &ItemId,
-        tool_call_id: &ToolCallId,
-        tool_name: &str,
+        turn: &TurnExecution<'_>,
+        tool: &PendingToolCall,
         preview: &ToolPreview,
         cancel: CancellationToken,
-    ) -> Result<(ApprovalId, ApprovalDecision), CoreError> {
-        turn.approvals += 1;
+    ) -> Result<(ApprovalId, ApprovalDecision), TurnStop> {
+        let seq = NEXT_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let request = ApprovalRequest {
-            approval_id: format!("{}:approval-{}", turn.id, turn.approvals).into(),
+            approval_id: format!("{}:{}:approval-{}", turn.session_id, turn.id, seq).into(),
             turn_id: turn.id.clone(),
-            item_id: item_id.clone(),
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.to_owned(),
+            item_id: tool.item_id.clone(),
+            tool_call_id: tool.call.id.clone(),
+            tool_name: tool.call.name.clone(),
             preview: preview.clone(),
         };
+        let pending = self.approval_gate.request(request.clone())?;
         turn.record(JournalEntry::ApprovalRequested {
             request: request.clone(),
         })
-        .await?;
+        .await
+        .map_err(TurnStop::from_store)?;
         turn.phase(TurnPhase::AwaitingApproval);
-        turn.tool_updated(
-            item_id,
-            tool_call_id,
-            tool_name,
-            Some(preview.clone()),
-            ToolCallStatus::AwaitingApproval,
-        );
-        turn.emit(Event::ApprovalRequested {
-            request: request.clone(),
-        });
+        turn.tool_updated(tool, ToolCallStatus::AwaitingApproval);
         let approval_id = request.approval_id.clone();
-        let decision = self.approval_gate.request(request, cancel).await?;
+        turn.emit(Event::ApprovalRequested { request });
+        let decision = pending.wait(cancel).await?;
         Ok((approval_id, decision))
     }
+}
+
+fn validate_tool_call_ids(tool_calls: &[ProposedToolCall]) -> Result<(), ErrorInfo> {
+    let mut ids = HashSet::new();
+    for call in tool_calls {
+        let message = if call.id.as_str().trim().is_empty() {
+            "model returned a blank tool call ID".into()
+        } else if !ids.insert(&call.id) {
+            format!("model returned a duplicate tool call ID: {}", call.id)
+        } else {
+            continue;
+        };
+        return Err(ProviderError::Protocol(message).to_error_info());
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &CancellationToken) -> Result<(), TurnStop> {
+    if cancel.is_cancelled() {
+        return Err(TurnStop::Cancelled(None));
+    }
+    Ok(())
+}
+
+enum TurnStop {
+    Cancelled(Option<ToolCallOutcome>),
+    Failed(ErrorInfo),
+    Store(CoreError),
+}
+
+impl TurnStop {
+    fn from_store(error: CoreError) -> Self {
+        match error {
+            CoreError::Store(_)
+            | CoreError::SessionNotFound(_)
+            | CoreError::SessionAlreadyExists(_) => Self::Store(error),
+            _ => error.into(),
+        }
+    }
+}
+
+impl From<CoreError> for TurnStop {
+    fn from(error: CoreError) -> Self {
+        let code = match error {
+            CoreError::Cancelled => return Self::Cancelled(None),
+            CoreError::Approval(_) => "approval",
+            CoreError::InvalidHistory(_) => "invalid_history",
+            CoreError::Store(_) => "store",
+            CoreError::SessionNotFound(_) => "session_not_found",
+            CoreError::SessionAlreadyExists(_) => "session_already_exists",
+        };
+        Self::Failed(ErrorInfo {
+            code: code.into(),
+            message: error.to_string(),
+            recoverable: false,
+            params: Default::default(),
+        })
+    }
+}
+
+struct PendingToolCall {
+    item_id: ItemId,
+    call: ProposedToolCall,
+    preview: Option<ToolPreview>,
 }
 
 struct ModelStep {
@@ -377,7 +439,7 @@ struct TurnExecution<'a> {
     id: TurnId,
     event_tx: &'a mpsc::UnboundedSender<Event>,
     items: usize,
-    approvals: usize,
+    cancelling_emitted: bool,
 }
 
 impl TurnExecution<'_> {
@@ -390,11 +452,12 @@ impl TurnExecution<'_> {
         &mut self,
         assistant: Option<JournalEntry>,
         tool_calls: Vec<ProposedToolCall>,
-    ) -> Result<Vec<(ItemId, ProposedToolCall)>, CoreError> {
+        cancel: &CancellationToken,
+    ) -> Result<VecDeque<PendingToolCall>, TurnStop> {
         // 上下文投影在第一条工具结果处收拢助手消息，所有提案必须先入账。
         let mut entries = Vec::with_capacity(tool_calls.len() + usize::from(assistant.is_some()));
         entries.extend(assistant);
-        let mut proposed = Vec::with_capacity(tool_calls.len());
+        let mut proposed = VecDeque::with_capacity(tool_calls.len());
         for call in tool_calls {
             let item_id = self.next_item();
             entries.push(JournalEntry::ToolCallProposed {
@@ -405,11 +468,18 @@ impl TurnExecution<'_> {
                 arguments: call.arguments.clone(),
                 preview: None,
             });
-            proposed.push((item_id, call));
+            proposed.push_back(PendingToolCall {
+                item_id,
+                call,
+                preview: None,
+            });
         }
-        self.record_batch(entries).await?;
-        for (item_id, call) in &proposed {
-            self.tool_updated(item_id, &call.id, &call.name, None, ToolCallStatus::Pending);
+        check_cancel(cancel)?;
+        self.record_batch(entries)
+            .await
+            .map_err(TurnStop::from_store)?;
+        for tool in &proposed {
+            self.tool_updated(tool, ToolCallStatus::Pending);
         }
         Ok(proposed)
     }
@@ -432,39 +502,115 @@ impl TurnExecution<'_> {
         self.emit(Event::TurnPhaseChanged { phase });
     }
 
-    fn tool_updated(
-        &self,
-        item_id: &ItemId,
-        tool_call_id: &ToolCallId,
-        tool_name: &str,
-        preview: Option<ToolPreview>,
-        status: ToolCallStatus,
-    ) {
+    fn emit_cancelling(&mut self) {
+        if !self.cancelling_emitted {
+            self.cancelling_emitted = true;
+            self.phase(TurnPhase::Cancelling);
+        }
+    }
+
+    /// 取消触发时先通知 `Cancelling`，仍不 drop 原 Future，等待工具完成协作清理。
+    async fn await_cooperative<F: Future>(&mut self, cancel: &CancellationToken, fut: F) -> F::Output {
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            result = &mut fut => result,
+            _ = cancel.cancelled() => {
+                self.emit_cancelling();
+                fut.await
+            }
+        }
+    }
+
+    fn tool_updated(&self, tool: &PendingToolCall, status: ToolCallStatus) {
         self.emit(Event::ToolCallUpdated {
-            item_id: item_id.clone(),
-            tool_call_id: tool_call_id.clone(),
-            tool_name: tool_name.to_owned(),
-            preview,
+            item_id: tool.item_id.clone(),
+            tool_call_id: tool.call.id.clone(),
+            tool_name: tool.call.name.clone(),
+            preview: tool.preview.clone(),
             status,
         });
     }
 
-    async fn fail(&mut self, error: ErrorInfo) -> Result<TurnOutcome, CoreError> {
-        let outcome = TurnOutcome::Failed;
-        let item_id = Some(self.next_item());
-        self.record_batch(vec![
-            JournalEntry::ErrorRecorded {
+    fn tool_finished_entry(
+        &self,
+        tool: &PendingToolCall,
+        outcome: ToolCallOutcome,
+    ) -> JournalEntry {
+        JournalEntry::ToolExecutionFinished {
+            turn_id: self.id.clone(),
+            item_id: tool.item_id.clone(),
+            outcome,
+        }
+    }
+
+    async fn finish_tool(
+        &self,
+        tool: &PendingToolCall,
+        outcome: ToolCallOutcome,
+        mut entries: Vec<JournalEntry>,
+    ) -> Result<(), TurnStop> {
+        entries.push(self.tool_finished_entry(tool, outcome.clone()));
+        self.record_batch(entries)
+            .await
+            .map_err(TurnStop::from_store)?;
+        self.tool_updated(tool, ToolCallStatus::Finished { outcome });
+        Ok(())
+    }
+
+    async fn finish(
+        &mut self,
+        result: Result<Option<JournalEntry>, TurnStop>,
+        pending: VecDeque<PendingToolCall>,
+    ) -> Result<TurnOutcome, CoreError> {
+        let mut entries = Vec::new();
+        let (outcome, mut current_outcome, error) = match result {
+            Ok(assistant) => {
+                entries.extend(assistant);
+                (TurnOutcome::Completed, None, None)
+            }
+            Err(TurnStop::Cancelled(tool_outcome)) => {
+                self.emit_cancelling();
+                (TurnOutcome::Cancelled, tool_outcome, None)
+            }
+            Err(TurnStop::Failed(info)) => (
+                TurnOutcome::Failed,
+                None,
+                Some((Some(self.next_item()), info)),
+            ),
+            Err(TurnStop::Store(error)) => return Err(error),
+        };
+
+        // 未结算的提案必须与终态同批关闭，下次投影才能读到完整配对。
+        let tool_results: Vec<_> = pending
+            .into_iter()
+            .map(|tool| {
+                let outcome = current_outcome
+                    .take()
+                    .unwrap_or(ToolCallOutcome::CancelledBeforeExecution);
+                entries.push(self.tool_finished_entry(&tool, outcome.clone()));
+                (tool, outcome)
+            })
+            .collect();
+        if let Some((item_id, error)) = &error {
+            entries.push(JournalEntry::ErrorRecorded {
                 turn_id: self.id.clone(),
                 item_id: item_id.clone(),
                 error: error.clone(),
-            },
-            JournalEntry::TurnFinished {
-                turn_id: self.id.clone(),
-                outcome,
-            },
-        ])
-        .await?;
-        self.emit(Event::ErrorRaised { item_id, error });
+            });
+        }
+        entries.push(JournalEntry::TurnFinished {
+            turn_id: self.id.clone(),
+            outcome,
+        });
+        self.record_batch(entries).await?;
+
+        for (tool, outcome) in tool_results {
+            self.tool_updated(&tool, ToolCallStatus::Finished { outcome });
+        }
+        if let Some((item_id, error)) = error {
+            self.emit(Event::ErrorRaised { item_id, error });
+        }
         self.emit(Event::TurnFinished { outcome });
         Ok(outcome)
     }

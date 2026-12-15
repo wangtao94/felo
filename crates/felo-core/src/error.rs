@@ -15,6 +15,8 @@ pub enum ToolError {
     ExecutionFailed(String),
     #[error("{0}")]
     Timeout(String),
+    #[error("tool cancelled")]
+    Cancelled,
 }
 
 impl ToolError {
@@ -25,10 +27,14 @@ impl ToolError {
             Self::OptimisticLockConflict(_) => "optimistic_lock_conflict",
             Self::ExecutionFailed(_) => "execution_failed",
             Self::Timeout(_) => "timeout",
+            Self::Cancelled => "cancelled",
         }
     }
 
     pub fn into_outcome(self) -> ToolCallOutcome {
+        if matches!(self, Self::Cancelled) {
+            return ToolCallOutcome::CancelledDuringExecution;
+        }
         ToolCallOutcome::Failed {
             code: self.code().into(),
             message: self.to_string(),
@@ -79,6 +85,8 @@ pub enum CoreError {
     Store(String),
     #[error("invalid journal history: {0}")]
     InvalidHistory(String),
+    #[error("approval: {0}")]
+    Approval(String),
     #[error("cancelled")]
     Cancelled,
 }

@@ -154,6 +154,7 @@ fn tool_call_outcomes_use_snake_case_type_tags() {
         json!({"type": "failed", "code": "write_failed", "message": "Permission denied"}),
         json!({"type": "denied", "reason": "Keep the file unchanged"}),
         json!({"type": "cancelled_before_execution"}),
+        json!({"type": "cancelled_during_execution"}),
         json!({"type": "interrupted_unknown"}),
     ] {
         assert_json_roundtrip::<ToolCallOutcome>(outcome);

@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 felo-core.workspace = true
 felo-protocol.workspace = true
+felo-tools.workspace = true

@@ -6,7 +6,6 @@ use std::{
     },
 };
 
-use async_trait::async_trait;
 use crate::{
     ApprovalGate, ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
     InMemorySessionStore, InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent,
@@ -20,6 +19,7 @@ use crate::{
     project_snapshot,
     turn::TurnRunner,
 };
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::{
     sync::{Notify, mpsc},
@@ -675,7 +675,8 @@ async fn preparing_cancellation_never_requests_a_model_stream() {
 async fn streaming_cancellation_discards_partial_text_and_tool_proposals() {
     let (model_event_tx, model_event_rx) = mpsc::channel(2);
     model_event_tx.try_send(Ok(proposal("first"))).unwrap();
-    model_event_tx.try_send(Ok(ModelEvent::TextDelta("partial".into())))
+    model_event_tx
+        .try_send(Ok(ModelEvent::TextDelta("partial".into())))
         .unwrap();
     let fixture = Fixture::new("session", [model_event_rx]).await;
     let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
@@ -709,7 +710,8 @@ async fn streaming_cancellation_preserves_the_previous_model_step() {
     let (model_event_tx, model_event_rx) = mpsc::channel(3);
     model_event_tx.try_send(Ok(proposal("second"))).unwrap();
     for delta in ["partial", " draft"] {
-        model_event_tx.try_send(Ok(ModelEvent::TextDelta(delta.into())))
+        model_event_tx
+            .try_send(Ok(ModelEvent::TextDelta(delta.into())))
             .unwrap();
     }
     let fixture = Fixture::new(
@@ -812,6 +814,36 @@ async fn prepare_cancellation_awaits_cleanup_and_preserves_real_errors() {
             None,
         );
     }
+}
+
+#[tokio::test]
+async fn read_outside_workspace_requests_approval_before_execution() {
+    let fixture = Fixture::new(
+        "session",
+        [tools(&["first"]), model_stream([], StopReason::EndTurn)],
+    )
+    .await;
+    let gate = Arc::new(InteractiveApprovalGate::new());
+    let runner = Arc::new(fixture.runner(
+        TestTool::immediate(ToolAction::Read {
+            path: "/outside/file".into(),
+        }),
+        gate.clone(),
+    ));
+    let mut turn = fixture.start(runner, "turn", CancellationToken::new());
+    let request = turn.approval().await;
+    assert_eq!(request.tool_call_id.as_str(), "first");
+    assert!(
+        !fixture
+            .records()
+            .await
+            .iter()
+            .any(|record| matches!(record.entry, JournalEntry::ToolExecutionStarted { .. }))
+    );
+    assert!(gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+    let events = turn.complete(TurnOutcome::Completed).await;
+    assert_tool_results(&events, &[("first", Some(request.preview), succeeded())]);
+    fixture.assert_closed("turn", TurnOutcome::Completed).await;
 }
 
 #[tokio::test]

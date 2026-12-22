@@ -422,9 +422,7 @@ impl Harness {
             let projector = SnapshotProjector::from_records(&session, &records)?;
             self.evict_idle(MAX_IDLE_RUNTIMES - 1);
             let stream_epoch = self.stream_epochs.entry(session_id.clone()).or_default();
-            *stream_epoch = stream_epoch
-                .checked_add(1)
-                .expect("stream_epoch overflow");
+            *stream_epoch = stream_epoch.checked_add(1).expect("stream_epoch overflow");
             self.sessions.insert(
                 session_id.clone(),
                 SessionRuntime {

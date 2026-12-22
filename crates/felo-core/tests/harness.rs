@@ -208,7 +208,11 @@ impl Fixture {
     }
 
     async fn session(&self, model: &str) -> SessionId {
-        self.handle.create_session(".", model).await.unwrap().id
+        self.handle
+            .create_session("/workspace", model)
+            .await
+            .unwrap()
+            .id
     }
 
     async fn model_call(&mut self, model: &str, text: &str) -> ModelCall {

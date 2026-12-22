@@ -10,17 +10,19 @@
 felo/
 ├── Cargo.toml
 └── crates/
-    ├── felo-protocol/ # 零重依赖（仅 serde/serde_json，不引 tokio）：Command / Event / SessionSnapshot / OpaqueBlock
-    ├── felo-core/     # 纯 Rust + Tokio：Harness / HarnessHandle / TurnRunner、5 个薄 Trait、工具、SQLite、Provider
-    ├── felo-cli/      # 极薄终端壳：阶段 1 验收入口，直接通过 HarnessHandle 驱动内核
+    ├── felo-protocol/ # 零重依赖（仅 serde/serde_json，不引 tokio，#![forbid(unsafe_code)]）：Command / Event / SessionSnapshot / OpaqueBlock
+    ├── felo-core/     # 纯中心内核（Rust + Tokio，#![forbid(unsafe_code)]）：Harness / HarnessHandle / TurnRunner、5 个薄 Trait 端口、审批、上下文、SQLite、Provider
+    ├── felo-tools/    # 外围工具适配器（依赖倒置实现 felo-core::Tool）：6 个内置工具、路径边界、hashline、乐观锁与跨平台 ShellExecutor
+    ├── felo-cli/      # 极薄组合根与终端壳：阶段 1 验收入口，装配内核与工具并通过 HarnessHandle 驱动
     └── felo-ui/       # 后续前端壳（UI 选型待定，M2 引入）：通过 HarnessHandle 或薄协议壳消费快照与 Event 流
 ```
 
-- **依赖方向**：
-  - `felo-protocol`：零业务/运行时依赖（物理上杜绝在协议类型中夹带 `oneshot::Sender`、`Arc` 或内部状态）。
-  - `felo-core → felo-protocol`（禁止引入任何 UI crate；内部通过 `mod` 与 `pub(crate)` 组织 `harness`、`turn`、`approval`、`context`、`provider`、`tools`、`store` 模块）。
-  - `felo-cli → felo-core, felo-protocol`；未来 `felo-ui`（或 `felo-server`）仅通过 `felo-protocol` 与 `HarnessHandle` 接入内核。
-- **开发与验收环境**：在物理 Linux 桌面环境下统一完成 `felo-protocol` / `felo-core` / `felo-cli` 及后续前端的开发、单测与端到端验收。
+- **依赖方向（依赖倒置）**：
+  - `felo-protocol`：零业务/运行时依赖（物理上杜绝在协议类型中夹带 `oneshot::Sender`、`Arc` 或内部状态；启用 `#![forbid(unsafe_code)]`）。
+  - `felo-core → felo-protocol`（纯中心内核，禁止引入任何 UI crate 与具体内置工具实现；启用 `#![forbid(unsafe_code)]`；内部通过 `mod` 与 `pub(crate)` 组织 `harness`、`turn`、`approval`、`context`、`provider`、`tool`、`store`、`snapshot` 模块）。
+  - `felo-tools → felo-core, felo-protocol`（外围工具适配器层，反向依赖 `felo-core` 实现 `Tool` Trait，运行时由内核通过 `dyn Tool` 调用；将检索依赖、文件系统副作用与跨平台进程控制 `unsafe` 物理隔离在内核之外）。
+  - `felo-cli → felo-core, felo-tools, felo-protocol`；未来 `felo-ui`（或 `felo-server`）仅通过 `felo-protocol` 与 `HarnessHandle` 接入内核，在组合根装配 `felo-tools`。
+- **开发与验收环境**：在物理 Linux 桌面环境下统一完成 `felo-protocol` / `felo-core` / `felo-tools` / `felo-cli` 及后续前端的开发、单测与端到端验收。
 
 ## 2. 面向渐进演进的 5 个薄抽象边界
 
@@ -29,8 +31,8 @@ felo/
 | 抽象边界 | 最小职责 | V1 实现 | V2 渐进演进方式 |
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；内部封装协议续传块 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | 新增 `OpenAiResponsesProvider`，Loop 零改动 |
-| `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、动作意图（`ToolAction`）、预览与有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | 6 个内置工具（含写入 sha256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点 |
-| `ApprovalGate` | 接收权限裁决判为 `Ask` 的工具预览请求，异步等待人工审批决定（权限裁决由 `felo-core` 内部 `PermissionEvaluator` 消费 `PermissionInput { tool_name, action, workspace_root }` 输出 `PermissionVerdict::{Allow, Ask, Deny}`，严禁接触原始 JSON `Value`） | `InteractiveGate`（最简 `Allow / Deny`）+ `YoloApproveGate`（仅处理 `Ask`，不覆盖策略 `Deny`） | M3 按四段一维管线演进（硬安全约束/`plan` → 显式规则与会话窄授权 → 模式默认策略 → `dont_ask` 收敛），`ApprovalGate` 保持纯交互通道 |
+| `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、动作意图（`ToolAction`）、预览与有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | `felo-tools` 提供 6 个内置工具（`read` / `glob` / `grep` / `edit` / `write` / `shell`，采用 `hashline` + 文件级 SHA-256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点、后台异步 Shell |
+| `ApprovalGate` | 接收权限裁决判为 `Ask` 的工具预览请求，异步等待人工审批决定（权限裁决由 `felo-core` 内部 `PermissionEvaluator` 消费 `PermissionInput { tool_name, action, workspace_root }` 输出 `PermissionVerdict::{Allow, Ask, Deny}`，严禁接触原始 JSON `Value`） | `InteractiveApprovalGate`（最简 `Allow / Deny`）+ `YoloApproveGate`（仅处理 `Ask`，不覆盖策略 `Deny`） | M3 按四段一维管线演进（硬安全约束/`plan` → 显式规则与会话窄授权 → 模式默认策略 → `dont_ask` 收敛），`ApprovalGate` 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、事件顺序追加、事务原子落盘与崩溃恢复 | `SqliteSessionStore`（基于共享底层 `SqliteDb` WAL 连接） | 未来新增其他持久域可共用 `SqliteDb` 但各自暴露独立小 Trait；配置类数据归 `Config` 文件不入库 |
 | `ContextBuilder` | 组装发给模型的输入（系统提示、项目根 `AGENTS.md`/`CLAUDE.md`、历史与本轮工具结果） | `FullHistoryContextBuilder`（+ 基础 token 统计） | 内部加入 `Compaction` 摘要与截断边界 |
 
@@ -93,10 +95,13 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 | 机制 | 架构约束 |
 | :--- | :--- |
-| **路径边界** | 所有文件工具在后端规范化路径并校验位于选定 Workspace 根内（防止 `..` 或越界逃逸）。 |
-| **写入乐观锁（TOCTOU）** | `replace_text` / `write_file` 在生成审批 diff 预览时记录目标文件 sha256（新建文件记录“不存在”）；收到 `Allow` 后写入前重新核对，若期间被外部改动则拒绝覆盖并返回工具错误给模型重读。 |
-| **有界输出截断** | `read_file` 按行分页；`list_paths` / `search_text` 限制命中数与超时；`run_shell` 并发 drain stdout/stderr，按字节预算保留头尾并附带显式截断元信息供 UI 卡片展示。 |
-| **跨平台 Shell 与清理** | 统一通过 `ShellExecutor` 隔离：Unix 使用 `sh -c` 并设独立进程组，取消/超时向进程组发信号（SIGTERM → 宽限 → SIGKILL）；Windows 使用 `pwsh`/`cmd` 并绑定 Job Object（配合 `kill_on_drop` 兜底），确保子孙进程不泄漏。 |
+| **内置工具与权限映射** | `felo-tools` 提供 6 个内置工具（去 `_file` 后缀）：只读 `read` / `glob` / `grep`（`ToolAction::Read`）、写入 `edit` / `write`（`ToolAction::Modify` / `ToolAction::Create`）、命令 `shell`（`ToolAction::Shell`）。 |
+| **路径规范化与工作区权限边界** | 所有文件工具在后端将路径规范化为真实绝对路径（消解 `..` 与 symlink）写入 `ToolAction`（`ToolPreview.file_path` 在工作区内显示相对路径，工作区外一律显示完整绝对路径）；工作区内外权限分流统一由内核 `PermissionEvaluator` 基于 `workspace_root` 裁决（工作区内 `Read` 自动 `Allow`，工作区外 `Read` 及所有 `Create` / `Modify` / `Shell` 均进入 `Ask` 审批，后续 M3 在同一入口叠加用户落盘规则）。 |
+| **编辑范式（`hashline`）** | `read` 输出带行号与短内容哈希（`grep` 命中行可顺带附哈希）；`edit` 基于行哈希锚定原子应用单次多处修改/插入/删除（避免行号漂移）；`write` 仅负责排他新建（`create_new`，禁止覆盖已有文件），**不与 `str_replace` 并存**。 |
+| **双层防过期（TOCTOU）** | `hashline` 锚点防止“读 → `prepare`”期间的内容漂移；文件级 SHA-256 乐观锁防止“`prepare` 审批 → `execute` 落盘”期间的外部篡改（新建文件采用 `create_new` 排他语义），若期间变化则拒绝覆盖并返回工具错误给模型重读；UI Diff 由后端基于 `before / after` 独立生成。 |
+| **检索同源依赖与安全边界** | `glob` 复用 `ignore` + `globset`（对齐 `fd` 遍历、`.gitignore` 与 glob 语义）；`grep` 复用 `ignore` + `globset` + `grep-searcher` + `grep-regex`（对齐 `rg` 正则、过滤与二进制跳过语义）；对齐高频参数语义但**严禁透传任意 CLI flags**（避免击穿只读安全边界）。 |
+| **有界输出截断** | `read` 按行分页；`glob` / `grep` 限制命中数与超时；`shell` 并发 drain stdout/stderr，按字节预算保留头尾并附带显式截断元信息供 UI 卡片展示。 |
+| **跨平台 Shell 与清理** | V1 保持一次性非交互 `shell`（后台异步 Shell 留待 V2），统一通过 `ShellExecutor` 隔离：Unix 使用 `sh -c` 并设独立进程组，取消/超时向进程组发信号（SIGTERM → 宽限 → SIGKILL）；Windows 使用 `pwsh`/`cmd` 并绑定 Job Object（配合 `kill_on_drop` 兜底），确保子孙进程不泄漏。 |
 
 ## 6. SQLite 持久化与配置边界（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 

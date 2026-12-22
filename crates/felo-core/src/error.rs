@@ -8,8 +8,6 @@ pub enum ToolError {
     #[error("{0}")]
     InvalidArguments(String),
     #[error("{0}")]
-    PathOutOfBounds(String),
-    #[error("{0}")]
     OptimisticLockConflict(String),
     #[error("{0}")]
     ExecutionFailed(String),
@@ -23,7 +21,6 @@ impl ToolError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidArguments(_) => "invalid_arguments",
-            Self::PathOutOfBounds(_) => "path_out_of_bounds",
             Self::OptimisticLockConflict(_) => "optimistic_lock_conflict",
             Self::ExecutionFailed(_) => "execution_failed",
             Self::Timeout(_) => "timeout",

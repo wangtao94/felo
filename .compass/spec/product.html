@@ -6,6 +6,7 @@
   <title>felo 产品设计</title>
   <style>
     :root {
+      color-scheme: light;
       --bg: #f4f6f8;
       --surface: #ffffff;
       --surface-subtle: #edf1f5;
@@ -36,6 +37,7 @@
 
     @media (prefers-color-scheme: dark) {
       :root:not([data-theme="light"]) {
+        color-scheme: dark;
         --bg: #0f141a;
         --surface: #161d26;
         --surface-subtle: #1c2530;
@@ -63,6 +65,7 @@
     }
 
     :root[data-theme="dark"] {
+      color-scheme: dark;
       --bg: #0f141a;
       --surface: #161d26;
       --surface-subtle: #1c2530;
@@ -117,7 +120,7 @@
     }
     a:hover { text-decoration: underline; }
 
-    button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+    button:focus-visible, a:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
@@ -142,6 +145,7 @@
       position: sticky;
       top: 0;
       height: 100vh;
+      overflow-y: auto;
       padding: 28px 20px;
       border-right: 1px solid var(--border);
       background: var(--surface);
@@ -209,7 +213,7 @@
       text-decoration: none;
     }
 
-    .nav-list a.active {
+    .nav-list a[aria-current] {
       background: var(--accent-soft);
       color: var(--accent);
     }
@@ -253,7 +257,9 @@
     /* Main content */
     main {
       padding: 40px 48px 80px;
-      max-width: 1040px;
+      max-width: 1150px;
+      min-width: 0;
+      overflow-wrap: anywhere;
       width: 100%;
     }
 
@@ -261,16 +267,6 @@
       padding-bottom: 28px;
       border-bottom: 1px solid var(--border);
       margin-bottom: 36px;
-    }
-
-    .eyebrow {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--accent);
-      font-weight: 600;
-      margin-bottom: 10px;
     }
 
     h1 {
@@ -330,12 +326,6 @@
       font-size: 20px;
       font-weight: 700;
       letter-spacing: -0.01em;
-    }
-
-    .section-tag {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--ink-muted);
     }
 
     .section-intro {
@@ -398,7 +388,7 @@
       border-bottom: 1px solid var(--border);
     }
 
-    tr:last-child td {
+    tbody tr:last-child > * {
       border-bottom: none;
     }
 
@@ -411,7 +401,7 @@
       letter-spacing: 0.02em;
     }
 
-    td:first-child {
+    tbody th {
       font-weight: 600;
       white-space: nowrap;
       color: var(--ink);
@@ -463,9 +453,9 @@
     }
 
     .sim-tab[aria-selected="true"] {
-      background: var(--accent);
+      background: var(--accent-soft);
       border-color: var(--accent);
-      color: #ffffff;
+      color: var(--accent);
     }
 
     .sim-note {
@@ -636,8 +626,9 @@
     }
 
     .btn-allow {
-      background: var(--success);
-      color: #ffffff;
+      background: var(--success-soft);
+      color: var(--success);
+      border-color: var(--success);
     }
 
     .btn-deny {
@@ -672,12 +663,6 @@
       border: 1px solid var(--border-strong);
       background: var(--surface);
       color: var(--ink);
-    }
-
-    .composer-btn.stopping {
-      background: var(--warning-soft);
-      border-color: var(--warning);
-      color: var(--warning);
     }
 
     /* Exception matrix */
@@ -747,7 +732,7 @@
 
     @media (max-width: 960px) {
       .shell {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
       .sidebar {
         position: static;
@@ -770,9 +755,19 @@
         padding: 28px 20px 56px;
       }
       .principles-strip, .object-grid, .state-list, .phase-grid {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
       }
     }
+    .section-head { flex-wrap: wrap; }
+    .state-row h3, .phase-block h3, .sidebar-foot { flex-wrap: wrap; }
+    .theme-btn { gap: 12px; }
+    summary.tool-head { display: list-item; cursor: pointer; }
+    summary.tool-head .badge { margin-inline-start: 6px; }
+    .tool-head:last-child { border-bottom: 0; }
+    pre.tool-body { margin: 0; }
+    pre.tool-body code { display: block; width: max-content; min-width: 100%; padding: 0; border: 0; font-size: inherit; }
+    .composer-btn:not(:disabled) { cursor: pointer; }
+    .composer-btn:disabled { opacity: 0.8; }
   </style>
 </head>
 <body>
@@ -785,7 +780,7 @@
         </div>
         <nav style="margin-top: 22px;">
           <ul class="nav-list">
-            <li><a href="#overview" class="active">定位与原则</a></li>
+            <li><a href="#overview" aria-current="location">定位与原则</a></li>
             <li><a href="#mental-model">用户心智模型</a></li>
             <li><a href="#simulator">核心闭环原型</a></li>
             <li><a href="#scope">V1 / V2 范围边界</a></li>
@@ -795,8 +790,8 @@
         </nav>
       </div>
       <div class="sidebar-foot">
-        <div class="meta-line">SPEC: .compass/spec/product.md<br>REV: 2026-11-26 · V1</div>
-        <button id="themeToggle" class="theme-btn" type="button" aria-label="切换明暗主题">
+        <div class="meta-line">可视化视图 · 真值以对应 .md 规格与源码为准<br>更新于 <time datetime="2026-12-22">2026-12-22</time></div>
+        <button id="themeToggle" class="theme-btn" type="button">
           <span>外观主题</span>
           <span id="themeLabel">跟随系统</span>
         </button>
@@ -805,19 +800,20 @@
 
     <main>
       <header id="overview" class="doc-header">
-        <div class="eyebrow">Product Specification · V1 Minimal Loop</div>
         <h1>felo 产品设计</h1>
+        <p class="meta-line">可视化视图 · 真值以对应 .md 规格与源码为准 · 更新于 <time datetime="2026-12-22">2026-12-22</time></p>
         <p class="lead">
-          一个基于 Rust 核心引擎、前后端协议边界清晰的 Agent Harness（UI 技术栈待选型，未来可灵活接入任意前端）。只做核心闭环，通过薄抽象支持 V2 渐进演进，拒绝边角料。
+          面向可信本地工作区的 Rust Agent Harness。用户在一个窗口中定位、审批、修改和验证代码，前端技术栈将在 M2 确定。
         </p>
+        <p>本页展示 V1 目标和交互原型。当前处于 M0，已建立内核契约与工具适配 Crate 边界。<a href="product.md">产品规格</a> · <a href="roadmap.md">路线图</a> · <a href="m0-plan.md">M0 进展</a></p>
         <dl class="principles-strip">
           <div class="principle-item">
             <dt>交付单位</dt>
             <dd>一条完整编码回合（定位 → 审批 → 修改 → 验证）</dd>
           </div>
           <div class="principle-item">
-            <dt>首发模型兼容</dt>
-            <dd>OpenAI Chat Completions + Anthropic Messages</dd>
+            <dt>Provider 接入顺序</dt>
+            <dd>M0 OpenAI Chat Completions · M1 Anthropic Messages</dd>
           </div>
           <div class="principle-item">
             <dt>研发与测试形态</dt>
@@ -829,23 +825,19 @@
       <section id="mental-model">
         <div class="section-head">
           <h2>用户心智模型</h2>
-          <span class="section-tag">5 Core Entities</span>
         </div>
-        <p class="section-intro">
-          借鉴 Codex App Server、Zed Agent Panel 与 dsh 的分层实践，用户在界面中只需理解 5 个边界清晰的对象。
-        </p>
         <div class="object-grid">
           <div class="object-cell">
             <div class="object-name">Workspace</div>
-            <p class="object-desc">用户选定的本地目录，约束文件工具路径边界，并加载根目录 <code>AGENTS.md</code>（回退 <code>CLAUDE.md</code>）。</p>
+            <p class="object-desc">用户选定的本地目录，决定默认权限放行边界（工作区内只读自动放行，工作区外访问升级审批），并加载根目录 <code>AGENTS.md</code>（回退 <code>CLAUDE.md</code>）。</p>
           </div>
           <div class="object-cell">
             <div class="object-name">Session</div>
-            <p class="object-desc">绑定工作区与单一 Provider/模型的持久对话，以本地 SQLite 落盘，支持重开与继续。</p>
+            <p class="object-desc">绑定工作区与模型配置的持久对话（M1 SQLite 支持重开与继续）。记录当前 Provider/模型偏好，架构支持切换并过滤不兼容续传块。</p>
           </div>
           <div class="object-cell">
             <div class="object-name">Turn</div>
-            <p class="object-desc">一次用户提交发起的一轮工作（可含多次模型请求与工具调用），状态清晰可见。</p>
+            <p class="object-desc">一次提交可引发多次模型请求与工具调用。界面显示运行、待审批、正在停止，或完成、取消、失败。</p>
           </div>
           <div class="object-cell">
             <div class="object-name">Item</div>
@@ -853,7 +845,7 @@
           </div>
           <div class="object-cell">
             <div class="object-name">Approval</div>
-            <p class="object-desc">针对写入或命令执行的人工确认，展示精确 diff 或命令与 <code>cwd</code>，通过乐观锁防静默覆盖。</p>
+            <p class="object-desc">针对写入或命令执行的人工确认，展示精确 diff 或命令加 <code>cwd</code>。编辑在准备时校验 <code>hashline</code>，执行时复核文件级 SHA-256。</p>
           </div>
         </div>
       </section>
@@ -861,39 +853,34 @@
       <section id="simulator">
         <div class="section-head">
           <h2>核心闭环与单窗口交互原型</h2>
-          <span class="section-tag">Interactive State Preview</span>
         </div>
-        <p class="section-intro">
-          点击下方状态，直接验证 <code>felo</code> 单窗口在主链路、审批乐观锁、拒绝、停止与崩溃恢复五种关键场景下的界面表现与产品语义。
-        </p>
-
-        <div class="sim-controls" role="tablist" aria-label="交互状态切换">
-          <button class="sim-tab" role="tab" aria-selected="true" data-scene="approval" type="button">1. 审批挂起与执行</button>
-          <button class="sim-tab" role="tab" aria-selected="false" data-scene="toctou" type="button">2. 审批乐观锁冲突</button>
-          <button class="sim-tab" role="tab" aria-selected="false" data-scene="deny" type="button">3. 用户拒绝（Deny）</button>
-          <button class="sim-tab" role="tab" aria-selected="false" data-scene="cancel" type="button">4. 中途停止（Cancel）</button>
-          <button class="sim-tab" role="tab" aria-selected="false" data-scene="crash" type="button">5. 崩溃恢复（未知结果）</button>
+        <p class="section-intro">选择场景查看单窗口交互。主链路中的 diff、短行哈希与测试结果均为示例。</p>
+        <div class="sim-controls" role="tablist" aria-label="原型场景">
+          <button id="scene-approval" class="sim-tab" role="tab" aria-controls="scene-panel" aria-selected="true" data-scene="approval" type="button">审批挂起与执行</button>
+          <button id="scene-toctou" class="sim-tab" role="tab" aria-controls="scene-panel" aria-selected="false" tabindex="-1" data-scene="toctou" type="button">乐观锁冲突</button>
+          <button id="scene-deny" class="sim-tab" role="tab" aria-controls="scene-panel" aria-selected="false" tabindex="-1" data-scene="deny" type="button">用户拒绝</button>
+          <button id="scene-cancel" class="sim-tab" role="tab" aria-controls="scene-panel" aria-selected="false" tabindex="-1" data-scene="cancel" type="button">中途停止</button>
+          <button id="scene-crash" class="sim-tab" role="tab" aria-controls="scene-panel" aria-selected="false" tabindex="-1" data-scene="crash" type="button">崩溃恢复</button>
         </div>
-
-        <p id="simNote" class="sim-note"></p>
-
-        <div class="app-window" aria-live="polite">
-          <div class="app-titlebar">
-            <div class="app-title-left">
-              <strong>felo</strong>
-              <span>workspace: ~/project/demo-rs</span>
-              <span>session: #04</span>
+        <div id="scene-panel" role="tabpanel" aria-labelledby="scene-approval" tabindex="0">
+          <p id="simNote" class="sim-note"></p>
+          <div class="app-window">
+            <div class="app-titlebar">
+              <div class="app-title-left">
+                <strong>felo</strong>
+                <span>~/project/demo-rs</span>
+                <span>Session #04</span>
+              </div>
+              <div class="app-title-right">
+                <span>OpenAI Chat Completions</span>
+                <span id="simStatus" class="status-pill" role="status" tabindex="-1"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
+              </div>
             </div>
-            <div class="app-title-right">
-              <span>anthropic / claude-sonnet</span>
-              <span id="simTokens">tokens: 3,420</span>
-              <span id="simStatus" class="status-pill"></span>
+            <div id="simStream" class="app-stream"></div>
+            <div class="app-composer">
+              <div id="simDraft" class="composer-input"></div>
+              <button id="simAction" class="composer-btn" type="button" disabled>发送</button>
             </div>
-          </div>
-          <div id="simStream" class="app-stream"></div>
-          <div class="app-composer">
-            <div id="simDraft" class="composer-input"></div>
-            <div id="simAction" class="composer-btn"></div>
           </div>
         </div>
       </section>
@@ -901,54 +888,53 @@
       <section id="scope">
         <div class="section-head">
           <h2>V1 最小闭环与 V2 渐进边界</h2>
-          <span class="section-tag">Scope &amp; Non-Goals</span>
         </div>
         <p class="section-intro">
-          V1 严格锁定学习与实践现代 Harness 所需的最小闭环；V2 能力与前端接入仅在技术架构中预留薄抽象与纯数据协议边界，不在 V1 提前绑定具体 UI 框架。
+          V1 覆盖编码回合所需的内核、工具、会话与前端交互。M0–M2 的实现顺序见路线图，V2 扩展沿用内核的薄接口。
         </p>
-        <div class="table-wrap">
+        <div class="table-wrap" role="region" aria-label="功能范围对照表" tabindex="0">
           <table>
             <thead>
               <tr>
-                <th>模块</th>
-                <th><span class="badge badge-v1">V1 必做</span></th>
-                <th><span class="badge badge-v2">V2 渐进演进</span></th>
-                <th><span class="badge badge-no">明确不做</span></th>
+                <th scope="col">模块</th>
+                <th scope="col"><span class="badge badge-v1">V1 必做</span></th>
+                <th scope="col"><span class="badge badge-v2">V2 渐进演进</span></th>
+                <th scope="col"><span class="badge badge-no">明确不做</span></th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>Agent Loop</td>
+                <th scope="row">Agent Loop</th>
                 <td>单 Agent、单活动 Turn、多轮串行工具调用、随时中断并清理资源</td>
                 <td>工具并行执行、运行中 steering / 排队消息</td>
                 <td>多 Agent 编排、后台守护任务</td>
               </tr>
               <tr>
-                <td>核心工具集</td>
-                <td><code>read_file</code>（分页行号）、<code>list_paths</code>、<code>search_text</code>、<code>replace_text</code>（唯一精确替换）、<code>write_file</code>（新建）、<code>run_shell</code>（一次性非交互、有界截断）</td>
-                <td>多文件 patch、文件回退检查点</td>
+                <th scope="row">核心工具集</th>
+                <td><code>read</code>（分页行号与短行哈希）、<code>glob</code>、<code>grep</code>、<code>edit</code>（<code>hashline</code> 行哈希锚定原子编辑）、<code>write</code>（排他新建，禁止覆盖已有文件）、<code>shell</code>（一次性非交互、有界输出截断）</td>
+                <td>多文件 patch、文件回退检查点、后台异步 Shell</td>
                 <td>交互式 PTY、内置终端模拟器、浏览器控制、MCP 全家桶</td>
               </tr>
               <tr>
-                <td>权限与审批</td>
-                <td>读/检索自动放行；写入与 Shell 挂起等待 <code>Allow / Deny</code>（附开发期自动批准开关）；写入前文件指纹乐观锁校验；明示宿主权限执行</td>
+                <th scope="row">权限与审批</th>
+                <td><code>ToolAction::Read</code> 自动放行（<code>Allow</code>），<code>Create</code>、<code>Modify</code>、<code>Shell</code> 请求人工确认（<code>Ask</code>），等候 <code>Allow / Deny</code>。策略 <code>Deny</code> 直接拒绝，开发开关 <code>YoloApproveGate</code> 仅自动批准 <code>Ask</code>。显示宿主权限与精确预览。编辑用 <code>hashline</code> 与文件级 SHA-256 双层防过期。</td>
                 <td>窄范围会话级授权（同文件 / 同 <code>cwd</code> 完整命令）、拒绝附理由、规则持久化</td>
                 <td>OS 级不可信沙盒、AI 风险自动判官</td>
               </tr>
               <tr>
-                <td>会话与上下文</td>
+                <th scope="row">会话与上下文</th>
                 <td>本地 SQLite 持久化、重启恢复与继续对话、基础 token 用量展示、加载项目根 <code>AGENTS.md</code>（回退 <code>CLAUDE.md</code>）</td>
                 <td>自动/手动上下文压缩（Compaction）、摘要条目、全文检索</td>
                 <td>历史分叉树、云同步、跨设备漫游</td>
               </tr>
               <tr>
-                <td>模型 Provider</td>
-                <td><code>OpenAI Chat Completions</code> + <code>Anthropic Messages</code>（先打通其一跑通闭环，再补第二个验证解耦）；会话绑定单一 Provider/模型</td>
+                <th scope="row">模型 Provider</th>
+                <td><code>OpenAI Chat Completions</code> + <code>Anthropic Messages</code>（先打通其一跑通闭环，再补第二个验证解耦）；会话记录当前 Provider/模型偏好（架构支持切换并过滤不兼容续传块）</td>
                 <td><code>OpenAI Responses</code> 适配器、流式思考摘要折叠优化</td>
                 <td>自动路由/Fallback、跨 Provider 续传、内置网关</td>
               </tr>
               <tr>
-                <td>交互前端（UI 待选型）</td>
+                <th scope="row">交互前端（UI 待选型）</th>
                 <td>单窗口极简布局：工作区与会话切换、流式消息列表（底部跟随/上滚锁定）、可折叠工具卡片、内联审批条、多行输入 + 停止按钮</td>
                 <td>快捷键体系、富 Markdown 与代码高亮、窗口状态记忆</td>
                 <td>多窗口、IDE 级编辑器、主题市场、插件系统</td>
@@ -961,16 +947,15 @@
       <section id="exceptions">
         <div class="section-head">
           <h2>关键异常与安全语义</h2>
-          <span class="section-tag">Failure Modes</span>
         </div>
         <div class="state-list">
           <div class="state-row">
-            <h3><span>工具失败 vs 回合失败</span><span class="badge badge-warn">可自愈区分</span></h3>
-            <p>工具执行报错（如匹配失败、命令非零退出）回传模型继续修正；模型断流或网络异常使当前 Turn 进入 <code>Failed</code>，提示原因并允许重新提交。</p>
+            <h3><span>工具失败、回合失败与用户取消</span><span class="badge badge-warn">可自愈区分</span></h3>
+            <p>工具执行报错（如匹配失败、命令非零退出）回传模型继续修正；模型断流或网络异常使当前 Turn 进入 <code>Failed</code>，提示原因并允许重新提交；用户主动停止以 <code>Cancelled</code> 收尾。</p>
           </div>
           <div class="state-row">
-            <h3><span>写入乐观锁（TOCTOU）</span><span class="badge badge-ok">防数据损坏</span></h3>
-            <p>生成 diff 预览时记录文件指纹；用户点击 <code>Allow</code> 写入前复核指纹未变。若期间被外部修改，拒绝覆盖并回传错误让模型重读。</p>
+            <h3><span>双层防过期</span><span class="badge badge-ok">防数据损坏</span></h3>
+            <p><code>Tool::prepare</code> 校验 <code>hashline</code> 锚点，防止读到准备期间的漂移。<code>edit</code> 在写入前比对准备时的文件级 SHA-256，防止审批期间被外部修改。冲突时拒绝覆盖并让模型重新 <code>read</code>。<code>write</code> 使用 <code>create_new</code> 排他新建。</p>
           </div>
           <div class="state-row">
             <h3><span>截断与边界可见</span><span class="badge badge-v1">有界输出</span></h3>
@@ -978,7 +963,7 @@
           </div>
           <div class="state-row">
             <h3><span>崩溃恢复禁重放</span><span class="badge badge-no">UNKNOWN</span></h3>
-            <p>重启恢复历史时，对已获准执行但未落盘结果的动作显式标为“中断（结果未知）”，禁止自动重跑副作用，由用户核对后继续。</p>
+            <p>重启恢复历史时，对已有执行意图但缺少结果的动作显式标为“中断（结果未知）”，禁止自动重跑副作用，由用户核对后继续。待审批且无执行意图时，补记 <code>CancelledBeforeExecution</code>。</p>
           </div>
         </div>
       </section>
@@ -986,13 +971,13 @@
       <section id="acceptance">
         <div class="section-head">
           <h2>两阶段验收标准</h2>
-          <span class="section-tag">Definition of Done</span>
         </div>
         <div class="phase-grid">
           <div class="phase-block">
             <h3><span class="badge badge-v1">阶段 1</span>无 UI 核心闭环（CLI）</h3>
             <ol class="check-list">
-              <li>通过极薄 CLI 驱动 <code>felo-core</code>，在真实 Rust 项目中完成“定位 → 预览批准修改 → <code>cargo test</code> 验证 → 报告”。</li>
+              <li>由 <code>felo-cli</code> 静态装配 <code>felo-core</code> 与 <code>felo-tools</code>，经 <code>HarnessHandle</code> 驱动回合，在真实 Rust 项目中完成“定位 → 预览批准修改 → <code>cargo test</code> 验证 → 报告”。</li>
+              <li>验证读到准备期间的行锚点冲突，以及审批期间文件发生变化时的 SHA-256 冲突。</li>
               <li>点击 <strong>Deny</strong> 后工具不执行，模型收到拒绝结果并可调整方案。</li>
               <li>在流式生成、等待审批、Shell 执行中分别触发 <strong>Cancel</strong>，均进入 <code>Cancelled</code> 且子进程清理完毕。</li>
               <li>退出重开同一持久化会话可继续对话，且不重放历史副作用。</li>
@@ -1014,209 +999,274 @@
   </div>
 
   <script>
-    const SCENES = {
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    function selectTab(selected, focus = false) {
+      for (const tab of tabs) {
+        const active = tab === selected;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+      }
+      if (focus) selected.focus();
+    }
+
+    for (const [index, tab] of tabs.entries()) {
+      tab.addEventListener('click', () => activateTab(tab));
+      tab.addEventListener('keydown', event => {
+        let selected;
+        if (event.key === 'ArrowLeft') selected = (index - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'ArrowRight') selected = (index + 1) % tabs.length;
+        else if (event.key === 'Home') selected = 0;
+        else if (event.key === 'End') selected = tabs.length - 1;
+        else return;
+        event.preventDefault();
+        activateTab(tabs[selected], true);
+      });
+    }
+
+    const scenePanel = document.getElementById('scene-panel');
+    const note = document.getElementById('simNote');
+    const status = document.getElementById('simStatus');
+    const stream = document.getElementById('simStream');
+    const draft = document.getElementById('simDraft');
+    const action = document.getElementById('simAction');
+    const defaultDraft = '输入下一条指令…';
+    const caller = '<div class="msg-user">把默认超时从 15 秒改为 30 秒，并运行 cargo test 验证。</div>';
+    const reads = `
+      <details class="tool-card">
+        <summary class="tool-head"><span>grep · DEFAULT_TIMEOUT</span><span class="badge badge-ok">1 处命中</span></summary>
+        <div class="tool-body">src/config.rs · L12 · 行哈希 <code>c8a1</code> · DEFAULT_TIMEOUT_SECS</div>
+      </details>
+      <details class="tool-card">
+        <summary class="tool-head"><span>read · src/config.rs</span><span class="badge badge-ok">第 1 页 · L1–L24</span></summary>
+        <div class="tool-body">L12 · 行哈希 <code>c8a1</code> · pub const DEFAULT_TIMEOUT_SECS: u64 = 15;</div>
+      </details>`;
+    const applied = `
+      <details class="tool-card">
+        <summary class="tool-head"><span>edit · src/config.rs</span><span class="badge badge-ok">已原子写入</span></summary>
+        <div class="tool-body">SHA-256 复核通过。默认超时已从 15 秒改为 30 秒。</div>
+      </details>`;
+
+    const scenes = {
       approval: {
-        note: '主链路：只读工具自动执行并折叠；写入工具内联展开精确 diff 并挂起 Turn，等待 Allow / Deny。',
-        statusText: 'AwaitingApproval',
-        statusBg: 'var(--warning-soft)',
-        statusColor: 'var(--warning)',
-        draft: '等待当前审批完成…（草稿保留）',
-        action: '停止 (Cancel)',
-        actionStopping: false,
-        html: `
-          <div class="msg-user">把 timeout 默认值从 15 秒改成 30 秒，并跑一次 cargo test 确认。</div>
-          <div class="tool-card">
-            <div class="tool-head">
-              <span>▸ search_text · "DEFAULT_TIMEOUT"</span>
-              <span class="badge badge-ok">Completed · 2 hits</span>
-            </div>
-          </div>
-          <div class="tool-card">
-            <div class="tool-head">
-              <span>▸ read_file · src/config.rs (L1–L40)</span>
-              <span class="badge badge-ok">Completed · 40 lines</span>
-            </div>
-          </div>
-          <div class="tool-card pending">
-            <div class="tool-head">
-              <span>▾ replace_text · src/config.rs</span>
-              <span class="badge badge-warn">Waiting Approval</span>
-            </div>
-            <div class="tool-body">
-              <span class="diff-line">@@ -12,1 +12,1 @@</span>
-              <span class="diff-line diff-del">- pub const DEFAULT_TIMEOUT_SECS: u64 = 15;</span>
-              <span class="diff-line diff-add">+ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;</span>
-            </div>
+        note: '只读工具自动执行。展开摘要可查看行号与短行哈希。批准编辑后，Shell 会单独请求审批。',
+        phase: 'AwaitingApproval',
+        tone: 'warn',
+        running: true,
+        draft: '当前回合等待审批 · 保留输入草稿',
+        content: caller + reads + `
+          <article class="tool-card pending">
+            <div class="tool-head"><span>edit · src/config.rs</span><span class="badge badge-warn">等待审批</span></div>
+            <pre class="tool-body" tabindex="0" aria-label="精确编辑差异"><code><span class="diff-line">@@ -12,1 +12,1 @@</span><span class="diff-line diff-del">- pub const DEFAULT_TIMEOUT_SECS: u64 = 15;</span><span class="diff-line diff-add">+ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;</span></code></pre>
             <div class="approval-bar">
-              <span class="approval-meta">将修改工作区文件 · 写入前自动校验文件指纹（乐观锁）</span>
+              <span class="approval-meta">准备时已校验 <code>hashline</code> 锚点。以宿主权限写入前再次复核文件级 SHA-256。</span>
               <div class="approval-actions">
-                <button class="btn-sm btn-deny" type="button" onclick="setScene('deny')">Deny</button>
-                <button class="btn-sm btn-allow" type="button" onclick="approveDemo()">Allow</button>
+                <button class="btn-sm btn-deny" type="button" data-action="deny-edit">Deny</button>
+                <button class="btn-sm btn-allow" type="button" data-action="allow-edit">Allow</button>
               </div>
             </div>
-          </div>
-        `
+          </article>`
       },
       toctou: {
-        note: '乐观锁防覆盖：用户点击 Allow 时检测到文件指纹已变化，后端拒绝静默覆盖并将错误回传模型重读。',
-        statusText: 'Streaming',
-        statusBg: 'var(--accent-soft)',
-        statusColor: 'var(--accent)',
-        draft: '输入下一条指令…',
-        action: '停止 (Cancel)',
-        actionStopping: false,
-        html: `
-          <div class="tool-card critical">
-            <div class="tool-head">
-              <span>▾ replace_text · src/config.rs</span>
-              <span class="badge badge-no">Tool Error · File Changed</span>
-            </div>
-            <div class="tool-body">error: src/config.rs 在审批期间被外部修改（sha256 不匹配），已取消写入以防覆盖。请重新 read_file 后再提交变更。</div>
-          </div>
-          <div class="msg-assistant"><p>检测到 <code>src/config.rs</code> 刚被修改，我先重新读取最新内容再生成新的 diff。</p></div>
-        `
+        note: '批准后执行时发现文件级 SHA-256 不匹配。工具返回错误，模型继续处理。',
+        phase: 'Streaming',
+        tone: 'v1',
+        running: true,
+        content: `
+          <article class="tool-card critical">
+            <div class="tool-head"><span>edit · src/config.rs</span><span class="badge badge-no">文件已变化</span></div>
+            <div class="tool-body">已拒绝覆盖。请重新 <code>read</code> 获取最新行哈希后再提交变更。</div>
+          </article>
+          <div class="msg-assistant"><p>我会重新读取 <code>src/config.rs</code>，根据最新内容生成差异。</p></div>`
       },
       deny: {
-        note: '用户拒绝：工具不执行，后端将“用户拒绝”配对为合法工具结果回传模型，由模型调整方案或结束本轮。',
-        statusText: 'Completed',
-        statusBg: 'var(--success-soft)',
-        statusColor: 'var(--success)',
-        draft: '输入指令…',
-        action: '发送',
-        actionStopping: false,
-        html: `
-          <div class="tool-card">
-            <div class="tool-head">
-              <span>▸ replace_text · src/config.rs</span>
-              <span class="badge badge-no">Denied by User</span>
-            </div>
-          </div>
-          <div class="msg-assistant"><p>已取消对 <code>src/config.rs</code> 的修改，未改动工作区文件。如需改成其他超时值，请告诉我。</p></div>
-        `
+        note: '用户选择 Deny。内核配对记录拒绝结果，模型可以调整方案或结束本轮。',
+        phase: 'Completed',
+        tone: 'ok',
+        content: `
+          <details class="tool-card">
+            <summary class="tool-head"><span>edit · src/config.rs</span><span class="badge badge-no">用户拒绝</span></summary>
+            <div class="tool-body">Denied · 本次修改未执行。</div>
+          </details>
+          <div class="msg-assistant"><p>本轮已结束，工作区文件未修改。</p></div>`
       },
       cancel: {
-        note: '中途停止：点击停止后立即进入 Cancelling，终止模型流与运行中的子进程；清理完毕后进入 Cancelled，草稿不丢失。',
-        statusText: 'Cancelling → Cancelled',
-        statusBg: 'var(--warning-soft)',
-        statusColor: 'var(--warning)',
-        draft: '顺便帮我检查一下 README（草稿已保留）',
-        action: '正在停止…',
-        actionStopping: true,
-        html: `
-          <div class="tool-card">
-            <div class="tool-head">
-              <span>▾ run_shell · cargo test</span>
-              <span class="badge badge-warn">Cancelled · 已终止子进程</span>
-            </div>
-            <div class="tool-body">running 12 tests...<br>[output truncated · 已保留末尾 4 KiB · 因用户停止中断]</div>
-          </div>
-          <div class="msg-assistant"><p>本轮已停止。此前批准的 <code>src/config.rs</code> 修改继续保留在工作区。</p></div>
-        `
+        note: '停止时先显示 Cancelling，清理完成后恢复发送并保留输入草稿。',
+        phase: 'Cancelled',
+        tone: 'warn',
+        draft: '顺便帮我检查 README（草稿已保留）',
+        content: `
+          <article class="tool-card">
+            <div class="tool-head"><span>shell · cargo test</span><span class="badge badge-warn">已取消 · 进程组已终止</span></div>
+            <div class="tool-body">CancelledDuringExecution · 已截断，仅显示保留的头部和尾部。</div>
+          </article>
+          <div class="msg-assistant"><p>本轮已停止。此前批准的修改保留在工作区。</p></div>`
       },
       crash: {
-        note: '崩溃恢复：重启打开会话后，已进入执行但未落盘结果的副作用标为“中断（结果未知）”，禁止自动重放。',
-        statusText: 'Idle (Recovered)',
-        statusBg: 'var(--surface-subtle)',
-        statusColor: 'var(--ink-secondary)',
+        note: 'M1 恢复场景。历史已加载，可以核对工作区后开启新回合。',
+        phase: 'Session 空闲 · 已恢复',
+        tone: 'v2',
         draft: '核对工作区后可继续提问…',
-        action: '发送',
-        actionStopping: false,
-        html: `
-          <div class="tool-card critical">
-            <div class="tool-head">
-              <span>▾ run_shell · cargo test --workspace</span>
-              <span class="badge badge-no">Interrupted · 结果未知</span>
-            </div>
-            <div class="tool-body">该命令在上次进程异常退出前已启动但未记录结束结果。为避免重复副作用，felo 不会自动重跑，请核对工作区状态后继续对话。</div>
-          </div>
-        `
+        content: `
+          <article class="tool-card critical">
+            <div class="tool-head"><span>shell · cargo test --workspace</span><span class="badge badge-no">中断（结果未知）</span></div>
+            <div class="tool-body">执行意图已记录，结果缺失。恢复时补记 <code>InterruptedUnknown</code>，禁止自动重放。<code>active_turn = None</code></div>
+          </article>`
       }
     };
 
-    function setScene(key) {
-      const s = SCENES[key];
-      if (!s) return;
-      document.querySelectorAll('.sim-tab').forEach(btn => {
-        btn.setAttribute('aria-selected', String(btn.dataset.scene === key));
+    function showScene({ note: description, phase, tone, draft: input = defaultDraft, running = false, content }) {
+      note.textContent = description;
+      status.className = 'status-pill badge-' + tone;
+      status.querySelector('.status-text').textContent = phase;
+      stream.innerHTML = content;
+      draft.textContent = input;
+      action.textContent = running ? '停止' : '发送';
+      action.disabled = !running;
+    }
+
+    let cancellationTimer;
+    function activateTab(tab, focus) {
+      window.clearTimeout(cancellationTimer);
+      selectTab(tab, focus);
+      scenePanel.setAttribute('aria-labelledby', tab.id);
+      showScene(scenes[tab.dataset.scene]);
+    }
+
+    function approveDemo(tool) {
+      if (tool === 'edit') {
+        showScene({
+          note: 'edit 复核 SHA-256 后已写入。请确认接下来要执行的命令和工作目录。',
+          phase: 'AwaitingApproval',
+          tone: 'warn',
+          running: true,
+          draft: scenes.approval.draft,
+          content: caller + reads + applied + `
+            <article class="tool-card pending">
+              <div class="tool-head"><span>shell · cargo test</span><span class="badge badge-warn">等待审批</span></div>
+              <div class="tool-body"><code>cargo test</code> · cwd <code>~/project/demo-rs</code> · 以宿主权限执行</div>
+              <div class="approval-bar">
+                <div class="approval-actions">
+                  <button class="btn-sm btn-deny" type="button" data-action="deny-shell">Deny</button>
+                  <button class="btn-sm btn-allow" type="button" data-action="allow-shell">Allow</button>
+                </div>
+              </div>
+            </article>`
+        });
+        stream.querySelector('[data-action="allow-shell"]').focus();
+        return;
+      }
+
+      showScene({
+        note: 'edit 与 shell 分别获准执行。工具结果已回传模型，本轮完成。',
+        phase: 'Completed',
+        tone: 'ok',
+        content: caller + reads + applied + `
+          <details class="tool-card">
+            <summary class="tool-head"><span>shell · cargo test</span><span class="badge badge-ok">退出码 0</span></summary>
+            <div class="tool-body">12 passed, 0 failed</div>
+          </details>
+          <div class="msg-assistant"><p>已将 <code>src/config.rs</code> 的默认超时改为 30 秒，<code>cargo test</code> 的 12 个测试全部通过。</p></div>`
       });
-      document.getElementById('simNote').textContent = s.note;
-      const pill = document.getElementById('simStatus');
-      pill.style.background = s.statusBg;
-      pill.style.color = s.statusColor;
-      pill.innerHTML = `<span class="status-dot" aria-hidden="true"></span>${s.statusText}`;
-      document.getElementById('simStream').innerHTML = s.html;
-      document.getElementById('simDraft').textContent = s.draft;
-      const act = document.getElementById('simAction');
-      act.textContent = s.action;
-      act.className = s.actionStopping ? 'composer-btn stopping' : 'composer-btn';
+      status.focus();
     }
 
-    function approveDemo() {
-      const pill = document.getElementById('simStatus');
-      pill.style.background = 'var(--success-soft)';
-      pill.style.color = 'var(--success)';
-      pill.innerHTML = '<span class="status-dot" aria-hidden="true"></span>Completed';
-      document.getElementById('simNote').textContent = '已批准执行：乐观锁校验通过并落盘，随后运行 cargo test 验证并汇报结果。';
-      document.getElementById('simStream').innerHTML = `
-        <div class="msg-user">把 timeout 默认值从 15 秒改成 30 秒，并跑一次 cargo test 确认。</div>
-        <div class="tool-card">
-          <div class="tool-head">
-            <span>▸ replace_text · src/config.rs</span>
-            <span class="badge badge-ok">Applied · sha256 verified</span>
-          </div>
-        </div>
-        <div class="tool-card">
-          <div class="tool-head">
-            <span>▸ run_shell · cargo test</span>
-            <span class="badge badge-ok">Exit 0 · 12 passed</span>
-          </div>
-        </div>
-        <div class="msg-assistant"><p>已将 <code>src/config.rs</code> 中的 <code>DEFAULT_TIMEOUT_SECS</code> 更新为 <code>30</code>，并运行 <code>cargo test</code>（12 passed, 0 failed）。</p></div>
-      `;
-      document.getElementById('simDraft').textContent = '输入下一条指令…';
-      document.getElementById('simAction').textContent = '发送';
-    }
-
-    document.querySelectorAll('.sim-tab').forEach(btn => {
-      btn.addEventListener('click', () => setScene(btn.dataset.scene));
+    stream.addEventListener('click', event => {
+      switch (event.target.closest('button[data-action]')?.dataset.action) {
+        case 'allow-edit':
+          approveDemo('edit');
+          break;
+        case 'allow-shell':
+          approveDemo('shell');
+          break;
+        case 'deny-edit':
+          activateTab(document.getElementById('scene-deny'), true);
+          break;
+        case 'deny-shell':
+          showScene({
+            note: '用户拒绝 Shell 调用。此前获准完成的编辑仍保留。',
+            phase: 'Completed',
+            tone: 'ok',
+            content: caller + reads + applied + `
+              <article class="tool-card">
+                <div class="tool-head"><span>shell · cargo test</span><span class="badge badge-no">用户拒绝</span></div>
+              </article>`
+          });
+          status.focus();
+          break;
+      }
     });
-    setScene('approval');
 
-    // Theme toggle
+    action.addEventListener('click', () => {
+      showScene({
+        note: '正在停止。取消模型流，撤销待决审批或等待工具协作清理。',
+        phase: 'Cancelling',
+        tone: 'warn',
+        draft: draft.textContent,
+        content: '<div class="msg-assistant"><p>正在停止…</p></div>'
+      });
+      action.textContent = '正在停止…';
+      const retained = draft.textContent;
+      status.focus();
+      cancellationTimer = window.setTimeout(() => {
+        showScene({
+          note: '资源已清理。本轮已取消，输入草稿保留。',
+          phase: 'Cancelled',
+          tone: 'warn',
+          draft: retained,
+          content: '<div class="msg-assistant"><p>本轮已停止。</p></div>'
+        });
+      }, 500);
+    });
+
+    activateTab(tabs[0]);
+
     const root = document.documentElement;
     const themeLabel = document.getElementById('themeLabel');
     const modes = ['auto', 'light', 'dark'];
     const labels = { auto: '跟随系统', light: '浅色', dark: '深色' };
-    let current = localStorage.getItem('felo-doc-theme') || 'auto';
+    let current = 'auto';
+    try {
+      const saved = localStorage.getItem('felo-doc-theme');
+      if (modes.includes(saved)) current = saved;
+    } catch {
+      // 本地浏览器可能禁用存储，当前页面仍可切换主题。
+    }
 
     function applyTheme(mode) {
       current = mode;
-      if (mode === 'auto') {
-        root.removeAttribute('data-theme');
-      } else {
-        root.setAttribute('data-theme', mode);
-      }
+      if (mode === 'auto') root.removeAttribute('data-theme');
+      else root.setAttribute('data-theme', mode);
       themeLabel.textContent = labels[mode];
-      localStorage.setItem('felo-doc-theme', mode);
     }
     applyTheme(current);
-
     document.getElementById('themeToggle').addEventListener('click', () => {
-      const next = modes[(modes.indexOf(current) + 1) % modes.length];
-      applyTheme(next);
+      applyTheme(modes[(modes.indexOf(current) + 1) % modes.length]);
+      try {
+        localStorage.setItem('felo-doc-theme', current);
+      } catch {
+        // 主题已经在当前页面生效。
+      }
     });
 
-    // Active nav highlight
     const links = Array.from(document.querySelectorAll('.nav-list a'));
-    const sections = links.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
-    const observer = new IntersectionObserver(entries => {
-      entries.forEach(entry => {
-        if (entry.isIntersecting) {
-          links.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + entry.target.id));
-        }
-      });
-    }, { rootMargin: '-20% 0px -65% 0px' });
-    sections.forEach(sec => observer.observe(sec));
+    function updateNavigation() {
+      const line = window.innerHeight * 0.32;
+      let active = links[0];
+      for (const link of links) {
+        const section = document.getElementById(link.hash.slice(1));
+        if (section.getBoundingClientRect().top <= line) active = link;
+      }
+      if (window.scrollY > 0 && window.innerHeight + window.scrollY >= root.scrollHeight - 2) {
+        active = links.at(-1);
+      }
+      for (const link of links) {
+        if (link === active) link.setAttribute('aria-current', 'location');
+        else link.removeAttribute('aria-current');
+      }
+    }
+    window.addEventListener('scroll', updateNavigation, { passive: true });
+    window.addEventListener('resize', updateNavigation);
+    updateNavigation();
   </script>
 </body>
 </html>

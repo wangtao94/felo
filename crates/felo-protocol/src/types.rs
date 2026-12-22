@@ -37,7 +37,7 @@ pub struct FinishedTurn {
     pub outcome: TurnOutcome,
 }
 
-/// 面向 UI/CLI 审批与工具卡片展示的动作预览（乐观锁指纹等执行凭证留在 felo-core 内部，不对外暴露）。
+/// 面向 UI/CLI 审批与工具卡片展示的动作预览（乐观锁指纹等执行凭证由工具准备闭包持有，不经协议对外暴露）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPreview {
     pub summary: String,

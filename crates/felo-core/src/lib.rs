@@ -1,5 +1,7 @@
 //! `felo` 核心 Agent Harness 引擎（无 UI 依赖）。
 
+#![forbid(unsafe_code)]
+
 pub mod approval;
 pub mod context;
 pub mod error;

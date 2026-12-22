@@ -40,11 +40,6 @@ fn tool_errors_keep_their_code_and_model_facing_message() {
             "expected text",
         ),
         (
-            ToolError::PathOutOfBounds("outside workspace".into()),
-            "path_out_of_bounds",
-            "outside workspace",
-        ),
-        (
             ToolError::OptimisticLockConflict("file changed".into()),
             "optimistic_lock_conflict",
             "file changed",
@@ -153,7 +148,11 @@ async fn yolo_gate_allows_once_unless_already_cancelled() {
     );
     cancel.cancel();
     assert!(matches!(
-        YoloApproveGate.request(request.clone()).unwrap().wait(cancel).await,
+        YoloApproveGate
+            .request(request.clone())
+            .unwrap()
+            .wait(cancel)
+            .await,
         Err(CoreError::Cancelled)
     ));
     assert!(!YoloApproveGate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));

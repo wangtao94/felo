@@ -2,9 +2,10 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fmt,
+    fmt, fs,
     future::Future,
-    path::Path,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -19,7 +20,6 @@ pub(crate) struct PermissionInput<'a> {
     #[expect(dead_code, reason = "M0 默认裁决无需工具名")]
     pub(crate) tool_name: &'a str,
     pub(crate) action: &'a ToolAction,
-    #[expect(dead_code, reason = "M0 默认裁决无需工作区根路径")]
     pub(crate) workspace_root: &'a Path,
 }
 
@@ -34,7 +34,7 @@ pub(crate) enum PermissionVerdict {
 
 #[derive(Default)]
 pub(crate) struct PermissionEvaluator {
-    #[cfg(test)]                
+    #[cfg(test)]
     denial_reason: Option<String>,
 }
 
@@ -48,10 +48,13 @@ impl PermissionEvaluator {
         }
 
         match input.action {
-            ToolAction::Read { .. } => PermissionVerdict::Allow,
-            ToolAction::Create { .. } | ToolAction::Modify { .. } | ToolAction::Shell { .. } => {
-                PermissionVerdict::Ask
+            ToolAction::Read { path } if is_within_workspace(path, input.workspace_root) => {
+                PermissionVerdict::Allow
             }
+            ToolAction::Read { .. }
+            | ToolAction::Create { .. }
+            | ToolAction::Modify { .. }
+            | ToolAction::Shell { .. } => PermissionVerdict::Ask,
         }
     }
 
@@ -63,8 +66,60 @@ impl PermissionEvaluator {
     }
 }
 
+fn is_within_workspace(target: &Path, workspace_root: &Path) -> bool {
+    let root = fs::canonicalize(workspace_root)
+        .ok()
+        .or_else(|| resolve_for_comparison(workspace_root));
+    match (root, resolve_for_comparison(target)) {
+        (Some(root), Some(path)) => path.starts_with(&root),
+        _ => false,
+    }
+}
+
+fn resolve_for_comparison(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+
+    for ancestor in path.ancestors() {
+        match fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                // 先解析真实祖先，再消解缺失路径中的 `..`，保留符号链接的实际指向。
+                let suffix = path.strip_prefix(ancestor).expect("path ancestor");
+                return normalize_absolute(&canonical.join(suffix));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // 只有确实缺失才回退，悬空链接和权限错误均交给审批。
+                if !matches!(fs::symlink_metadata(ancestor), Err(error) if error.kind() == ErrorKind::NotFound)
+                {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    normalize_absolute(path)
+}
+
+fn normalize_absolute(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    Some(normalized)
+}
+
 type ApprovalFuture =
-        Pin<Box<dyn Future<Output = Result<ApprovalDecision, CoreError>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<ApprovalDecision, CoreError>> + Send + 'static>>;
 
 /// 发起审批请求。同步返回即表示已就绪接收决定（交互实现须在此完成等待者注册），
 /// 确保外部收到审批事件后可立即提交决定。
@@ -193,6 +248,140 @@ impl ApprovalGate for YoloApproveGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict(workspace_root: &Path, action: ToolAction) -> PermissionVerdict {
+        PermissionEvaluator::default().evaluate(&PermissionInput {
+            tool_name: "file tool",
+            action: &action,
+            workspace_root,
+        })
+    }
+
+    #[test]
+    fn reads_require_normalized_workspace_containment() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("virtual-workspace");
+        let read = |path| verdict(&root, ToolAction::Read { path });
+        for inside in [root.join("file"), root.join("missing/../file")] {
+            assert!(matches!(read(inside), PermissionVerdict::Allow));
+        }
+        for outside in [
+            temp.path().join("outside"),
+            root.join("../outside"),
+            temp.path().join("virtual-workspace-other/file"),
+        ] {
+            assert!(matches!(read(outside), PermissionVerdict::Ask));
+        }
+        assert!(matches!(
+            verdict(
+                Path::new("missing/relative/root"),
+                ToolAction::Read {
+                    path: root.join("file")
+                }
+            ),
+            PermissionVerdict::Ask
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn virtual_workspace_under_a_symlinked_parent_allows_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        let real = temp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let root = alias.join("virtual-ws");
+
+        assert!(matches!(
+            verdict(
+                &root,
+                ToolAction::Read {
+                    path: root.join("file")
+                }
+            ),
+            PermissionVerdict::Allow
+        ));
+    }
+
+    #[test]
+    fn relative_read_target_asks_even_if_it_exists_in_the_current_directory() {
+        let root = std::env::current_dir().unwrap();
+        let path = PathBuf::from("Cargo.toml");
+        assert!(path.is_file());
+        assert!(matches!(
+            verdict(&root, ToolAction::Read { path }),
+            PermissionVerdict::Ask
+        ));
+        assert!(matches!(
+            verdict(
+                Path::new("."),
+                ToolAction::Read {
+                    path: root.join("Cargo.toml")
+                }
+            ),
+            PermissionVerdict::Allow
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_use_their_real_workspace_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("file"), "inside").unwrap();
+        fs::write(outside.join("file"), "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(&root, temp.path().join("alias")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing"), root.join("dangling")).unwrap();
+
+        assert!(matches!(
+            verdict(
+                &temp.path().join("alias"),
+                ToolAction::Read {
+                    path: root.join("file")
+                }
+            ),
+            PermissionVerdict::Allow
+        ));
+        for path in [
+            root.join("escape/file"),
+            root.join("escape/missing/file"),
+            root.join("dangling/file"),
+        ] {
+            assert!(matches!(
+                verdict(&root, ToolAction::Read { path }),
+                PermissionVerdict::Ask
+            ));
+        }
+    }
+
+    #[test]
+    fn writes_and_shell_always_ask() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        for path in [root.join("file"), temp.path().join("outside")] {
+            for action in [
+                ToolAction::Create { path: path.clone() },
+                ToolAction::Modify { path },
+            ] {
+                assert!(matches!(verdict(&root, action), PermissionVerdict::Ask));
+            }
+        }
+        assert!(matches!(
+            verdict(
+                &root,
+                ToolAction::Shell {
+                    cwd: root.clone(),
+                    command: "pwd".into()
+                }
+            ),
+            PermissionVerdict::Ask
+        ));
+    }
 
     #[tokio::test]
     async fn pending_guard_reports_closed_channel() {

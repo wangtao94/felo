@@ -31,6 +31,12 @@ pub enum Item {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssistantDraft {
+    pub item_id: ItemId,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub session_id: SessionId,
     pub workspace_path: String,
@@ -42,4 +48,5 @@ pub struct SessionSnapshot {
     pub last_turn: Option<FinishedTurn>,
     pub items: Vec<Item>,
     pub pending_approval: Option<ApprovalRequest>,
+    pub assistant_draft: Option<AssistantDraft>,
 }

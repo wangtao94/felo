@@ -45,7 +45,6 @@ fn propose(turn: &str, item: &str, call: &str, name: &str) -> JournalEntry {
         tool_call_id: call.into(),
         tool_name: name.into(),
         arguments: json!({"path": "file.txt"}),
-        preview: None,
     }
 }
 
@@ -255,6 +254,22 @@ fn approval(turn: &str, id: &str, item: &str, call: &str) -> ApprovalRequest {
     }
 }
 
+fn prepared(request: &ApprovalRequest) -> JournalEntry {
+    JournalEntry::ToolCallPrepared {
+        turn_id: request.turn_id.clone(),
+        item_id: request.item_id.clone(),
+        preview: request.preview.clone(),
+    }
+}
+
+fn requested(request: &ApprovalRequest) -> JournalEntry {
+    JournalEntry::ApprovalRequested {
+        turn_id: request.turn_id.clone(),
+        item_id: request.item_id.clone(),
+        approval_id: request.approval_id.clone(),
+    }
+}
+
 #[test]
 fn snapshot_replays_card_transitions_and_multiple_turns() {
     let session = session("session");
@@ -270,9 +285,8 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
         start("first", "user-1", "hello"),
         assistant("first", "assistant-1", "I can help", vec![]),
         propose("first", "tool-1", "call", "write"),
-        JournalEntry::ApprovalRequested {
-            request: request.clone(),
-        },
+        prepared(&request),
+        requested(&request),
         JournalEntry::ApprovalResolved {
             turn_id: "first".into(),
             approval_id: "old".into(),
@@ -298,9 +312,8 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
         finish_turn("first", TurnOutcome::Completed),
         start("second", "user-2", "again"),
         propose("second", "tool-2", "call", "write"),
-        JournalEntry::ApprovalRequested {
-            request: abandoned.clone(),
-        },
+        prepared(&abandoned),
+        requested(&abandoned),
         JournalEntry::ErrorRecorded {
             turn_id: "second".into(),
             item_id: Some("error-2".into()),
@@ -308,7 +321,7 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
         },
         finish_turn("second", TurnOutcome::Failed),
     ]);
-    let at = |count| project_snapshot(&session, &entries[..count]);
+    let at = |count| project_snapshot(&session, &entries[..count]).unwrap();
     let idle = at(0);
     assert_eq!(idle.active_turn, None);
     assert_eq!(idle.last_turn, None);
@@ -349,26 +362,29 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
             phase,
         })
     };
-    let awaiting = at(4);
+    assert_eq!(at(4).active_turn, first_turn(TurnPhase::Preparing));
+    assert_eq!(at(4).pending_approval, None);
+    assert_eq!(at(4).items[2], card(ToolCallStatus::Pending));
+    let awaiting = at(5);
     assert_eq!(
         awaiting.active_turn,
         first_turn(TurnPhase::AwaitingApproval)
     );
     assert_eq!(awaiting.pending_approval.as_ref(), Some(&request));
     assert_eq!(awaiting.items[2], card(ToolCallStatus::AwaitingApproval));
-    assert_eq!(at(5).pending_approval.as_ref(), Some(&request));
-    let resolved = at(6);
+    assert_eq!(at(6).pending_approval.as_ref(), Some(&request));
+    let resolved = at(7);
     assert_eq!(resolved.active_turn, first_turn(TurnPhase::Preparing));
     assert_eq!(resolved.pending_approval, None);
     assert_eq!(resolved.items, awaiting.items);
 
-    let running = at(7);
+    let running = at(8);
     assert_eq!(running.active_turn, first_turn(TurnPhase::RunningTool));
     assert_eq!(running.pending_approval, None);
     assert_eq!(running.items[2], card(ToolCallStatus::Running));
-    assert_eq!(at(8).items, running.items);
-    assert_eq!(at(9).active_turn, first_turn(TurnPhase::Preparing));
-    let completed = at(10);
+    assert_eq!(at(9).items, running.items);
+    assert_eq!(at(10).active_turn, first_turn(TurnPhase::Preparing));
+    let completed = at(11);
     assert_eq!(completed.active_turn, None);
     assert_eq!(
         completed.last_turn,
@@ -385,16 +401,16 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
     );
     assert_eq!(completed.items.len(), 3);
     assert_eq!(
-        at(11).active_turn,
+        at(12).active_turn,
         Some(ActiveTurn {
             id: "second".into(),
             phase: TurnPhase::Preparing,
         })
     );
-    for count in 11..entries.len() {
+    for count in 12..entries.len() {
         assert_eq!(at(count).last_turn, completed.last_turn);
     }
-    assert_eq!(at(13).pending_approval, Some(abandoned));
+    assert_eq!(at(15).pending_approval, Some(abandoned));
 
     let failed = at(entries.len());
     assert_eq!(failed.active_turn, None);
@@ -426,12 +442,14 @@ fn snapshot_ignores_stale_turn_finish_and_approval_records() {
         finish_turn("first", TurnOutcome::Completed),
         start("second", "user-2", "again"),
         propose("second", "tool", "call", "write"),
-        JournalEntry::ApprovalRequested {
-            request: pending.clone(),
-        },
+        prepared(&pending),
+        requested(&pending),
         finish_turn("first", TurnOutcome::Failed),
-        JournalEntry::ApprovalRequested {
-            request: approval("first", "stale", "tool-1", "call"),
+        requested(&approval("first", "stale", "tool-1", "call")),
+        prepared(&approval("first", "stale", "tool-1", "call")),
+        JournalEntry::ToolExecutionStarted {
+            turn_id: "first".into(),
+            item_id: "tool-1".into(),
         },
         JournalEntry::ApprovalResolved {
             turn_id: "first".into(),
@@ -440,9 +458,12 @@ fn snapshot_ignores_stale_turn_finish_and_approval_records() {
             decision: ApprovalDecision::AllowOnce,
         },
     ]);
-    let awaiting = project_snapshot(&session, &entries[..5]);
-    for count in 6..=entries.len() {
-        assert_eq!(project_snapshot(&session, &entries[..count]), awaiting);
+    let awaiting = project_snapshot(&session, &entries[..6]).unwrap();
+    for count in 7..=entries.len() {
+        assert_eq!(
+            project_snapshot(&session, &entries[..count]).unwrap(),
+            awaiting
+        );
     }
 }
 
@@ -458,7 +479,9 @@ fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
         finish_tool("turn", "tool", outcome.clone()),
     ]);
     assert_eq!(
-        project_snapshot(&session("session"), &journal).items[1],
+        project_snapshot(&session("session"), &journal)
+            .unwrap()
+            .items[1],
         Item::ToolCall {
             id: "tool".into(),
             tool_call_id: "call".into(),
@@ -470,18 +493,59 @@ fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
 }
 
 #[test]
-fn approval_entry_round_trips_with_the_protocol_request() {
-    let entry = JournalEntry::ApprovalRequested {
-        request: approval("turn", "approval", "tool", "call"),
+fn approval_and_preparation_entries_round_trip_as_separate_facts() {
+    let request = approval("turn", "approval", "tool", "call");
+    for (entry, expected) in [
+        (
+            requested(&request),
+            json!({
+                "type": "approval_requested", "turn_id": "turn", "item_id": "tool", "approval_id": "approval"
+            }),
+        ),
+        (
+            prepared(&request),
+            json!({
+                "type": "tool_call_prepared", "turn_id": "turn", "item_id": "tool",
+                "preview": {"summary": "write file", "detail": null, "cwd": null, "file_path": "file.txt"}
+            }),
+        ),
+    ] {
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value, expected);
+        assert_eq!(
+            serde_json::from_value::<JournalEntry>(value).unwrap(),
+            entry
+        );
+    }
+}
+
+#[test]
+fn snapshot_rejects_missing_or_duplicate_tool_preparation() {
+    let session = session("session");
+    let request = approval("turn", "approval", "tool", "call");
+    let proposal = propose("turn", "tool", "call", "write");
+    let started = JournalEntry::ToolExecutionStarted {
+        turn_id: request.turn_id.clone(),
+        item_id: request.item_id.clone(),
     };
-    let value = serde_json::to_value(&entry).unwrap();
-    assert_eq!(value["type"], "approval_requested");
-    assert_eq!(value["request"]["item_id"], "tool");
-    assert_eq!(value["request"]["preview"]["summary"], "write file");
-    assert_eq!(
-        serde_json::from_value::<JournalEntry>(value).unwrap(),
-        entry
-    );
+    let cases = [
+        vec![prepared(&request)],
+        vec![requested(&request)],
+        vec![started.clone()],
+        vec![proposal.clone(), requested(&request)],
+        vec![proposal.clone(), started],
+        vec![proposal.clone(), prepared(&request), prepared(&request)],
+    ];
+    for entries in cases {
+        let journal = records([start("turn", "user", "hello")].into_iter().chain(entries));
+        assert!(
+            matches!(
+                project_snapshot(&session, &journal),
+                Err(CoreError::InvalidHistory(_))
+            ),
+            "{journal:?}"
+        );
+    }
 }
 
 #[test]
@@ -540,14 +604,31 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
         description: "读取文件".into(),
         input_schema: json!({"type": "object"}),
     }];
-    let request = FullHistoryContextBuilder
-        .build(ContextInput {
-            session: &session("session"),
-            records: &journal,
-            tools: &tools,
-            system_prompt: Some("Be brief"),
-        })
-        .unwrap();
+    let session = session("session");
+    let build = |records| {
+        FullHistoryContextBuilder
+            .build(ContextInput {
+                session: &session,
+                records,
+                tools: &tools,
+                system_prompt: Some("Be brief"),
+            })
+            .unwrap()
+    };
+    let request = build(&journal);
+    let mut with_preparation = journal.clone();
+    let first_request = approval("first", "approval", "tool-1", "call");
+    with_preparation.insert(
+        5,
+        JournalRecord {
+            entry: prepared(&first_request),
+            ..journal[5].clone()
+        },
+    );
+    for (index, record) in with_preparation.iter_mut().enumerate() {
+        record.record_seq = index as u64 + 1;
+    }
+    assert_eq!(build(&with_preparation).messages, request.messages);
     assert_eq!(request.model, "test-model");
     assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
     assert_eq!(request.tools, tools);

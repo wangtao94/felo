@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalRequest, ErrorInfo, ItemId, SessionId, TokenUsage, ToolCallId, ToolCallStatus,
-    ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalRequest, ErrorInfo, ItemId, OpaqueBlock, SessionId, TokenUsage, ToolCallId,
+    ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +27,11 @@ pub enum Event {
     TextDelta {
         item_id: ItemId,
         delta: String,
+    },
+    AssistantMessageCommitted {
+        item_id: ItemId,
+        text: String,
+        opaque_blocks: Vec<OpaqueBlock>,
     },
     ToolCallUpdated {
         item_id: ItemId,

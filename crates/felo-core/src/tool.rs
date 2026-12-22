@@ -21,6 +21,15 @@ pub struct ToolContext {
     pub workspace_root: PathBuf,
 }
 
+/// 供内核裁决权限的动作意图，独立于展示用预览。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolAction {
+    Read { path: PathBuf },
+    Create { path: PathBuf },
+    Modify { path: PathBuf },
+    Shell { cwd: PathBuf, command: String },
+}
+
 type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send>>;
 type ToolExecutor = Box<dyn FnOnce(CancellationToken) -> ToolFuture + Send>;
 
@@ -28,19 +37,19 @@ type ToolExecutor = Box<dyn FnOnce(CancellationToken) -> ToolFuture + Send>;
 /// 写入时的 SHA-256 乐观锁等内部凭证由闭包持有，协议只传递展示用预览。
 pub struct PreparedToolCall {
     preview: ToolPreview,
-    needs_approval: bool,
+    action: ToolAction,
     executor: ToolExecutor,
 }
 
 impl PreparedToolCall {
-    pub fn new<F, Fut>(preview: ToolPreview, needs_approval: bool, executor: F) -> Self
+    pub fn new<F, Fut>(preview: ToolPreview, action: ToolAction, executor: F) -> Self
     where
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
     {
         Self {
             preview,
-            needs_approval,
+            action,
             executor: Box::new(move |cancel| Box::pin(executor(cancel))),
         }
     }
@@ -49,8 +58,8 @@ impl PreparedToolCall {
         &self.preview
     }
 
-    pub fn needs_approval(&self) -> bool {
-        self.needs_approval
+    pub fn action(&self) -> &ToolAction {
+        &self.action
     }
 
     pub async fn execute(self, cancel: CancellationToken) -> Result<ToolOutput, ToolError> {

@@ -1,9 +1,10 @@
-//! 将审批策略与工具执行解耦。
+//! 区分同步权限裁决与异步交互审批。
 
 use std::{
     collections::{HashMap, hash_map::Entry},
     fmt,
     future::Future,
+    path::Path,
     pin::Pin,
     sync::{Arc, Mutex},
 };
@@ -12,10 +13,58 @@ use felo_protocol::{ApprovalDecision, ApprovalId, ApprovalRequest};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::CoreError;
+use crate::{error::CoreError, tool::ToolAction};
+
+pub(crate) struct PermissionInput<'a> {
+    #[expect(dead_code, reason = "M0 默认裁决无需工具名")]
+    pub(crate) tool_name: &'a str,
+    pub(crate) action: &'a ToolAction,
+    #[expect(dead_code, reason = "M0 默认裁决无需工作区根路径")]
+    pub(crate) workspace_root: &'a Path,
+}
+
+pub(crate) enum PermissionVerdict {
+    Allow,
+    Ask,
+    #[cfg_attr(not(test), expect(dead_code, reason = "默认策略尚无拒绝规则"))]
+    Deny {
+        reason: String,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct PermissionEvaluator {
+    #[cfg(test)]                
+    denial_reason: Option<String>,
+}
+
+impl PermissionEvaluator {
+    pub(crate) fn evaluate(&self, input: &PermissionInput<'_>) -> PermissionVerdict {
+        #[cfg(test)]
+        if let Some(reason) = &self.denial_reason {
+            return PermissionVerdict::Deny {
+                reason: reason.clone(),
+            };
+        }
+
+        match input.action {
+            ToolAction::Read { .. } => PermissionVerdict::Allow,
+            ToolAction::Create { .. } | ToolAction::Modify { .. } | ToolAction::Shell { .. } => {
+                PermissionVerdict::Ask
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deny_all(reason: impl Into<String>) -> Self {
+        Self {
+            denial_reason: Some(reason.into()),
+        }
+    }
+}
 
 type ApprovalFuture =
-    Pin<Box<dyn Future<Output = Result<ApprovalDecision, CoreError>> + Send + 'static>>;
+        Pin<Box<dyn Future<Output = Result<ApprovalDecision, CoreError>> + Send + 'static>>;
 
 /// 发起审批请求。同步返回即表示已就绪接收决定（交互实现须在此完成等待者注册），
 /// 确保外部收到审批事件后可立即提交决定。

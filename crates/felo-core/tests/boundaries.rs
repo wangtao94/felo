@@ -10,8 +10,8 @@ use std::{
 use async_trait::async_trait;
 use felo_core::{
     ApprovalGate, ContextBuilder, CoreError, InteractiveApprovalGate, ModelProvider,
-    PendingApproval, PreparedToolCall, ProviderError, SessionStore, Tool, ToolContext, ToolError,
-    ToolProvider, ToolSpec, YoloApproveGate,
+    PendingApproval, PreparedToolCall, ProviderError, SessionStore, Tool, ToolAction, ToolContext,
+    ToolError, ToolProvider, ToolSpec, YoloApproveGate,
     felo_protocol::{
         ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
     },
@@ -293,7 +293,7 @@ impl Tool for ExampleTool {
 
     async fn prepare(
         &self,
-        _ctx: &ToolContext,
+        ctx: &ToolContext,
         args: Value,
         _cancel: CancellationToken,
     ) -> Result<PreparedToolCall, ToolError> {
@@ -303,7 +303,9 @@ impl Tool for ExampleTool {
             .to_owned();
         Ok(PreparedToolCall::new(
             preview(&text),
-            true,
+            ToolAction::Modify {
+                path: ctx.workspace_root.join("example"),
+            },
             move |cancel| async move {
                 if cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
@@ -335,7 +337,12 @@ async fn prepared_call_executes_with_owned_validated_input() {
         .await
         .unwrap();
     assert_eq!(prepared.preview(), &preview("text"));
-    assert!(prepared.needs_approval());
+    assert_eq!(
+        prepared.action(),
+        &ToolAction::Modify {
+            path: ctx.workspace_root.join("example")
+        }
+    );
     assert_eq!(
         prepared.execute(CancellationToken::new()).await.unwrap(),
         ToolOutput {

@@ -1,83 +1,67 @@
-//! 将事实账本投影为面向前端的权威 `SessionSnapshot`。
+//! 将事实账本与实时事件投影为面向前端的会话快照。
 
 use std::collections::HashMap;
 
 use felo_protocol::{
-    ActiveTurn, FinishedTurn, Item, ItemId, SessionSnapshot, ToolCallStatus, ToolPreview, TurnId,
-    TurnPhase,
+    ActiveTurn, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, ItemId, OpaqueBlock,
+    SessionSnapshot, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
-use crate::store::{JournalEntry, JournalRecord, Session};
-
-fn update_tool_item(
-    items: &mut [Item],
-    folded_items: &HashMap<&ItemId, usize>,
-    item_id: &ItemId,
-    new_preview: Option<&ToolPreview>,
-    new_status: ToolCallStatus,
-) {
-    if let Some(&index) = folded_items.get(item_id)
-        && let Item::ToolCall {
-            preview, status, ..
-        } = &mut items[index]
-    {
-        if let Some(incoming) = new_preview {
-            preview.get_or_insert_with(|| incoming.clone());
-        }
-        *status = new_status;
-    }
-}
-
-fn set_turn_phase(snapshot: &mut SessionSnapshot, turn_id: &TurnId, phase: TurnPhase) -> bool {
-    let Some(active_turn) = snapshot
-        .active_turn
-        .as_mut()
-        .filter(|turn| turn.id == *turn_id)
-    else {
-        return false;
-    };
-
-    active_turn.phase = phase;
-    // 平铺的审批只在当前回合等待审批时有效。
-    if phase != TurnPhase::AwaitingApproval {
-        snapshot.pending_approval = None;
-    }
-    true
-}
+use crate::{
+    CoreError,
+    store::{JournalEntry, JournalRecord, Session},
+};
 
 /// 按账本顺序重建快照，事件流的水位由运行时另行设置。
-pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> SessionSnapshot {
-    let mut snapshot = SessionSnapshot {
-        session_id: session.id.clone(),
-        workspace_path: session.workspace_path.clone(),
-        provider: session.provider.clone(),
-        model: session.model.clone(),
-        last_event_seq: 0,
-        stream_epoch: 0,
-        active_turn: None,
-        last_turn: None,
-        items: Vec::new(),
-        pending_approval: None,
-    };
-    let mut folded_items: HashMap<&ItemId, usize> = HashMap::new();
+pub fn project_snapshot(
+    session: &Session,
+    records: &[JournalRecord],
+) -> Result<SessionSnapshot, CoreError> {
+    SnapshotProjector::from_records(session, records).map(SnapshotProjector::into_snapshot)
+}
 
-    for record in records {
-        match &record.entry {
+/// 在同一快照上折叠持久事实或有序的实时事件。
+pub struct SnapshotProjector {
+    snapshot: SessionSnapshot,
+    folded_items: HashMap<ItemId, usize>,
+}
+
+impl SnapshotProjector {
+    pub fn new(session: &Session) -> Self {
+        Self {
+            snapshot: SessionSnapshot {
+                session_id: session.id.clone(),
+                workspace_path: session.workspace_path.clone(),
+                provider: session.provider.clone(),
+                model: session.model.clone(),
+                last_event_seq: 0,
+                stream_epoch: 0,
+                active_turn: None,
+                last_turn: None,
+                items: Vec::new(),
+                pending_approval: None,
+                assistant_draft: None,
+            },
+            folded_items: HashMap::new(),
+        }
+    }
+
+    pub fn from_records(session: &Session, records: &[JournalRecord]) -> Result<Self, CoreError> {
+        let mut projector = Self::new(session);
+        for record in records {
+            projector.apply_entry(&record.entry)?;
+        }
+        Ok(projector)
+    }
+
+    pub fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), CoreError> {
+        match entry {
             JournalEntry::TurnStarted {
                 turn_id,
                 user_item_id,
                 text,
             } => {
-                folded_items.clear();
-                snapshot.active_turn = Some(ActiveTurn {
-                    id: turn_id.clone(),
-                    phase: TurnPhase::Preparing,
-                });
-                snapshot.pending_approval = None;
-                snapshot.items.push(Item::UserMessage {
-                    id: user_item_id.clone(),
-                    text: text.clone(),
-                });
+                self.start_turn(turn_id, user_item_id, text);
             }
             JournalEntry::AssistantMessageCommitted {
                 item_id,
@@ -85,41 +69,73 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
                 opaque_blocks,
                 ..
             } => {
-                snapshot.items.push(Item::AssistantMessage {
-                    id: item_id.clone(),
-                    text: text.clone(),
-                    opaque_blocks: opaque_blocks.clone(),
-                });
+                self.commit_message(item_id, text, opaque_blocks);
             }
             JournalEntry::ToolCallProposed {
                 item_id,
                 tool_call_id,
                 tool_name,
-                preview,
                 ..
             } => {
-                let index = snapshot.items.len();
-                snapshot.items.push(Item::ToolCall {
-                    id: item_id.clone(),
+                self.insert_tool_item(
+                    item_id,
+                    Item::ToolCall {
+                        id: item_id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        preview: None,
+                        status: ToolCallStatus::Pending,
+                    },
+                );
+            }
+            JournalEntry::ToolCallPrepared {
+                turn_id,
+                item_id,
+                preview,
+            } if self.is_active(Some(turn_id)) => {
+                let Some(Item::ToolCall {
+                    preview: current, ..
+                }) = self.tool_item_mut(item_id)
+                else {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "tool preparation without a proposal for item {item_id}"
+                    )));
+                };
+                if current.is_some() {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "duplicate tool preparation for item {item_id}"
+                    )));
+                }
+                *current = Some(preview.clone());
+            }
+            JournalEntry::ApprovalRequested {
+                turn_id,
+                item_id,
+                approval_id,
+            } if self.is_active(Some(turn_id)) => {
+                let Some(Item::ToolCall {
+                    tool_call_id,
+                    tool_name,
+                    preview: Some(preview),
+                    status,
+                    ..
+                }) = self.tool_item_mut(item_id)
+                else {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "approval request without tool preparation for item {item_id}"
+                    )));
+                };
+                let request = ApprovalRequest {
+                    approval_id: approval_id.clone(),
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
                     tool_call_id: tool_call_id.clone(),
                     tool_name: tool_name.clone(),
                     preview: preview.clone(),
-                    status: ToolCallStatus::Pending,
-                });
-                folded_items.insert(item_id, index);
-            }
-            JournalEntry::ApprovalRequested { request } => {
-                if !set_turn_phase(&mut snapshot, &request.turn_id, TurnPhase::AwaitingApproval) {
-                    continue;
-                }
-                snapshot.pending_approval = Some(request.clone());
-                update_tool_item(
-                    &mut snapshot.items,
-                    &folded_items,
-                    &request.item_id,
-                    Some(&request.preview),
-                    ToolCallStatus::AwaitingApproval,
-                );
+                };
+                *status = ToolCallStatus::AwaitingApproval;
+                self.set_turn_phase(TurnPhase::AwaitingApproval);
+                self.snapshot.pending_approval = Some(request);
             }
             JournalEntry::ApprovalResolved {
                 turn_id,
@@ -127,37 +143,47 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
                 item_id,
                 ..
             } => {
-                if snapshot.pending_approval.as_ref().is_some_and(|request| {
-                    request.turn_id == *turn_id
-                        && request.approval_id == *approval_id
-                        && request.item_id == *item_id
-                }) {
-                    snapshot.pending_approval = None;
-                    set_turn_phase(&mut snapshot, turn_id, TurnPhase::Preparing);
+                if self
+                    .snapshot
+                    .pending_approval
+                    .as_ref()
+                    .is_some_and(|request| {
+                        request.turn_id == *turn_id
+                            && request.approval_id == *approval_id
+                            && request.item_id == *item_id
+                    })
+                {
+                    self.set_turn_phase(TurnPhase::Preparing);
                 }
             }
-            JournalEntry::ToolExecutionStarted { turn_id, item_id } => {
-                set_turn_phase(&mut snapshot, turn_id, TurnPhase::RunningTool);
-                update_tool_item(
-                    &mut snapshot.items,
-                    &folded_items,
-                    item_id,
-                    None,
-                    ToolCallStatus::Running,
-                );
+            JournalEntry::ToolExecutionStarted { turn_id, item_id }
+                if self.is_active(Some(turn_id)) =>
+            {
+                let Some(Item::ToolCall {
+                    preview: Some(_),
+                    status,
+                    ..
+                }) = self.tool_item_mut(item_id)
+                else {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "tool execution without tool preparation for item {item_id}"
+                    )));
+                };
+                *status = ToolCallStatus::Running;
+                self.set_turn_phase(TurnPhase::RunningTool);
             }
             JournalEntry::ToolExecutionFinished {
                 turn_id,
                 item_id,
                 outcome,
             } => {
-                set_turn_phase(&mut snapshot, turn_id, TurnPhase::Preparing);
-                update_tool_item(
-                    &mut snapshot.items,
-                    &folded_items,
+                if self.is_active(Some(turn_id)) {
+                    self.set_turn_phase(TurnPhase::Preparing);
+                }
+                self.update_tool_item(
                     item_id,
                     None,
-                    ToolCallStatus::Finished {
+                    &ToolCallStatus::Finished {
                         outcome: outcome.clone(),
                     },
                 );
@@ -167,29 +193,188 @@ pub fn project_snapshot(session: &Session, records: &[JournalRecord]) -> Session
                 error,
                 ..
             } => {
-                snapshot.items.push(Item::ErrorNotice {
+                self.snapshot.items.push(Item::ErrorNotice {
                     id: id.clone(),
                     error: error.clone(),
                 });
             }
             JournalEntry::TurnFinished { turn_id, outcome } => {
-                if snapshot
-                    .active_turn
-                    .as_ref()
-                    .is_some_and(|turn| turn.id == *turn_id)
+                self.finish_turn(Some(turn_id), *outcome)
+            }
+            JournalEntry::ToolCallPrepared { .. }
+            | JournalEntry::ApprovalRequested { .. }
+            | JournalEntry::ToolExecutionStarted { .. }
+            | JournalEntry::UsageRecorded { .. }
+            | JournalEntry::ErrorRecorded { item_id: None, .. } => {}
+        }
+        Ok(())
+    }
+
+    /// 消费同一会话的有序事件，由调用方管理事件水位和代次。
+    pub fn apply_event(&mut self, turn_id: Option<&TurnId>, event: &Event) {
+        match event {
+            Event::TurnStarted { user_item_id, text } => {
+                if let Some(turn_id) = turn_id {
+                    self.start_turn(turn_id, user_item_id, text);
+                }
+            }
+            _ if turn_id.is_some() && !self.is_active(turn_id) => {}
+            Event::TurnPhaseChanged { phase } => self.set_turn_phase(*phase),
+            Event::TextDelta { item_id, delta } => {
+                if let Some(draft) = self
+                    .snapshot
+                    .assistant_draft
+                    .as_mut()
+                    .filter(|draft| draft.item_id == *item_id)
                 {
-                    snapshot.active_turn = None;
-                    snapshot.pending_approval = None;
-                    snapshot.last_turn = Some(FinishedTurn {
-                        id: turn_id.clone(),
-                        outcome: *outcome,
+                    draft.text.push_str(delta);
+                } else {
+                    self.snapshot.assistant_draft = Some(AssistantDraft {
+                        item_id: item_id.clone(),
+                        text: delta.clone(),
                     });
                 }
             }
-            JournalEntry::UsageRecorded { .. }
-            | JournalEntry::ErrorRecorded { item_id: None, .. } => {}
+            Event::AssistantMessageCommitted {
+                item_id,
+                text,
+                opaque_blocks,
+            } => {
+                self.commit_message(item_id, text, opaque_blocks);
+            }
+            Event::ToolCallUpdated {
+                item_id,
+                tool_call_id,
+                tool_name,
+                preview,
+                status,
+            } => {
+                if self.folded_items.contains_key(item_id) {
+                    self.update_tool_item(item_id, preview.as_ref(), status);
+                } else {
+                    self.insert_tool_item(
+                        item_id,
+                        Item::ToolCall {
+                            id: item_id.clone(),
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            preview: preview.clone(),
+                            status: status.clone(),
+                        },
+                    );
+                }
+            }
+            Event::ApprovalRequested { request } => {
+                if self.is_active(Some(&request.turn_id)) {
+                    self.set_turn_phase(TurnPhase::AwaitingApproval);
+                    self.snapshot.pending_approval = Some(request.clone());
+                    self.update_tool_item(
+                        &request.item_id,
+                        Some(&request.preview),
+                        &ToolCallStatus::AwaitingApproval,
+                    );
+                }
+            }
+            Event::ErrorRaised {
+                item_id: Some(id),
+                error,
+            } => {
+                self.snapshot.items.push(Item::ErrorNotice {
+                    id: id.clone(),
+                    error: error.clone(),
+                });
+            }
+            Event::TurnFinished { outcome } => self.finish_turn(turn_id, *outcome),
+            Event::UsageUpdated { .. } | Event::ErrorRaised { item_id: None, .. } => {}
         }
     }
 
-    snapshot
+    pub fn snapshot(&self) -> &SessionSnapshot {
+        &self.snapshot
+    }
+
+    pub fn into_snapshot(self) -> SessionSnapshot {
+        self.snapshot
+    }
+
+    fn is_active(&self, turn_id: Option<&TurnId>) -> bool {
+        self.snapshot
+            .active_turn
+            .as_ref()
+            .is_some_and(|active| turn_id.is_none_or(|id| active.id == *id))
+    }
+
+    fn start_turn(&mut self, turn_id: &TurnId, item_id: &ItemId, text: &str) {
+        self.folded_items.clear();
+        self.snapshot.active_turn = Some(ActiveTurn {
+            id: turn_id.clone(),
+            phase: TurnPhase::Preparing,
+        });
+        self.snapshot.pending_approval = None;
+        self.snapshot.assistant_draft = None;
+        self.snapshot.items.push(Item::UserMessage {
+            id: item_id.clone(),
+            text: text.into(),
+        });
+    }
+
+    fn set_turn_phase(&mut self, phase: TurnPhase) {
+        if let Some(active) = self.snapshot.active_turn.as_mut() {
+            active.phase = phase;
+            // 平铺的审批只在当前回合等待审批时有效。
+            if phase != TurnPhase::AwaitingApproval {
+                self.snapshot.pending_approval = None;
+            }
+        }
+    }
+
+    fn finish_turn(&mut self, turn_id: Option<&TurnId>, outcome: TurnOutcome) {
+        if self.is_active(turn_id)
+            && let Some(active) = self.snapshot.active_turn.take()
+        {
+            self.snapshot.last_turn = Some(FinishedTurn {
+                id: active.id,
+                outcome,
+            });
+            self.snapshot.pending_approval = None;
+            self.snapshot.assistant_draft = None;
+        }
+    }
+
+    fn commit_message(&mut self, item_id: &ItemId, text: &str, opaque_blocks: &[OpaqueBlock]) {
+        self.snapshot.assistant_draft = None;
+        self.snapshot.items.push(Item::AssistantMessage {
+            id: item_id.clone(),
+            text: text.into(),
+            opaque_blocks: opaque_blocks.to_vec(),
+        });
+    }
+
+    fn insert_tool_item(&mut self, item_id: &ItemId, item: Item) {
+        self.folded_items
+            .insert(item_id.clone(), self.snapshot.items.len());
+        self.snapshot.items.push(item);
+    }
+
+    fn tool_item_mut(&mut self, item_id: &ItemId) -> Option<&mut Item> {
+        let index = *self.folded_items.get(item_id)?;
+        Some(&mut self.snapshot.items[index])
+    }
+
+    fn update_tool_item(
+        &mut self,
+        item_id: &ItemId,
+        new_preview: Option<&ToolPreview>,
+        new_status: &ToolCallStatus,
+    ) {
+        if let Some(Item::ToolCall {
+            preview, status, ..
+        }) = self.tool_item_mut(item_id)
+        {
+            if let Some(incoming) = new_preview {
+                preview.get_or_insert_with(|| incoming.clone());
+            }
+            *status = new_status.clone();
+        }
+    }
 }

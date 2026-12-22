@@ -14,13 +14,13 @@ use felo_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, ErrorInfo, Event, ItemId, OpaqueBlock,
     SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     ApprovalGate, ContextBuilder, ContextInput, CoreError, JournalEntry, ModelEvent, ModelProvider,
     PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, StopReason,
     ToolContext, ToolError, ToolProvider,
+    approval::{PermissionEvaluator, PermissionInput, PermissionVerdict},
 };
 
 pub const DEFAULT_MAX_STEPS: usize = 32;
@@ -28,11 +28,12 @@ pub const DEFAULT_MAX_STEPS: usize = 32;
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 以会话账本为事实源，协调单回合的模型、审批与工具。调用方负责同会话互斥。
-pub struct TurnRunner {
+pub(crate) struct TurnRunner {
     provider: Arc<dyn ModelProvider>,
     store: Arc<dyn SessionStore>,
     context_builder: Arc<dyn ContextBuilder>,
     approval_gate: Arc<dyn ApprovalGate>,
+    permission_evaluator: PermissionEvaluator,
     tools: Arc<dyn ToolProvider>,
     system_prompt: Option<String>,
     max_steps: usize,
@@ -51,10 +52,17 @@ impl TurnRunner {
             store,
             context_builder,
             approval_gate,
+            permission_evaluator: PermissionEvaluator::default(),
             tools,
             system_prompt: None,
             max_steps: DEFAULT_MAX_STEPS,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_permission_evaluator(mut self, evaluator: PermissionEvaluator) -> Self {
+        self.permission_evaluator = evaluator;
+        self
     }
 
     pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -72,7 +80,7 @@ impl TurnRunner {
         session_id: &SessionId,
         turn_id: TurnId,
         user_text: String,
-        event_tx: &mpsc::UnboundedSender<Event>,
+        publish: &(dyn Fn(Event) + Sync),
         cancel: CancellationToken,
     ) -> Result<TurnOutcome, CoreError> {
         let session = self.store.get_session(session_id).await?;
@@ -80,7 +88,7 @@ impl TurnRunner {
             store: self.store.as_ref(),
             session_id,
             id: turn_id,
-            event_tx,
+            publish,
             items: 0,
             cancelling_emitted: false,
         };
@@ -280,32 +288,57 @@ impl TurnRunner {
     ) -> Result<(), TurnStop> {
         let prepared = match self.prepare_tool(turn, ctx, pending, cancel).await? {
             Ok(prepared) => prepared,
-            Err(outcome) if cancel.is_cancelled() => return Err(TurnStop::Cancelled(Some(outcome))),
+            Err(outcome) if cancel.is_cancelled() => {
+                return Err(TurnStop::Cancelled(Some(outcome)));
+            }
             Err(outcome) => return turn.finish_tool(pending, outcome, Vec::new()).await,
         };
         check_cancel(cancel)?;
 
-        pending.preview = Some(prepared.preview().clone());
+        pending.preview = PreviewState::Unrecorded(prepared.preview().clone());
         let mut entries = Vec::new();
-        if prepared.needs_approval() {
-            let (approval_id, decision) = self
-                .request_approval(turn, pending, prepared.preview(), cancel.clone())
-                .await?;
-            entries.push(JournalEntry::ApprovalResolved {
-                turn_id: turn.id.clone(),
-                approval_id,
-                item_id: pending.item_id.clone(),
-                decision: decision.clone(),
-            });
-            if let ApprovalDecision::Deny { reason } = decision {
+        let input = PermissionInput {
+            tool_name: &pending.call.name,
+            action: prepared.action(),
+            workspace_root: &ctx.workspace_root,
+        };
+        match self.permission_evaluator.evaluate(&input) {
+            PermissionVerdict::Allow => {}
+            PermissionVerdict::Ask => {
+                let (approval_id, decision) = self
+                    .request_approval(turn, pending, prepared.preview(), cancel.clone())
+                    .await?;
+                entries.push(JournalEntry::ApprovalResolved {
+                    turn_id: turn.id.clone(),
+                    approval_id,
+                    item_id: pending.item_id.clone(),
+                    decision: decision.clone(),
+                });
+                match decision {
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::Deny { reason } => {
+                        return turn
+                            .finish_tool(pending, ToolCallOutcome::Denied { reason }, entries)
+                            .await;
+                    }
+                }
+            }
+            PermissionVerdict::Deny { reason } => {
                 return turn
-                    .finish_tool(pending, ToolCallOutcome::Denied { reason }, entries)
+                    .finish_tool(
+                        pending,
+                        ToolCallOutcome::Denied {
+                            reason: Some(reason),
+                        },
+                        entries,
+                    )
                     .await;
             }
         }
         check_cancel(cancel)?;
 
         // 有执行意图而无结果时，恢复流程才能识别未知副作用并防止重放。
+        entries.extend(pending.prepared_entry(&turn.id));
         entries.push(JournalEntry::ToolExecutionStarted {
             turn_id: turn.id.clone(),
             item_id: pending.item_id.clone(),
@@ -313,6 +346,7 @@ impl TurnRunner {
         turn.record_batch(entries)
             .await
             .map_err(TurnStop::from_store)?;
+        pending.mark_preview_recorded();
         turn.phase(TurnPhase::RunningTool);
         turn.tool_updated(pending, ToolCallStatus::Running);
 
@@ -333,7 +367,7 @@ impl TurnRunner {
     async fn request_approval(
         &self,
         turn: &TurnExecution<'_>,
-        tool: &PendingToolCall,
+        tool: &mut PendingToolCall,
         preview: &ToolPreview,
         cancel: CancellationToken,
     ) -> Result<(ApprovalId, ApprovalDecision), TurnStop> {
@@ -347,11 +381,14 @@ impl TurnRunner {
             preview: preview.clone(),
         };
         let pending = self.approval_gate.request(request.clone())?;
-        turn.record(JournalEntry::ApprovalRequested {
-            request: request.clone(),
-        })
-        .await
-        .map_err(TurnStop::from_store)?;
+        let mut entries: Vec<_> = tool.prepared_entry(&turn.id).into_iter().collect();
+        entries.push(JournalEntry::ApprovalRequested {
+            turn_id: request.turn_id.clone(),
+            item_id: request.item_id.clone(),
+            approval_id: request.approval_id.clone(),
+        });
+        turn.record_batch(entries).await.map_err(TurnStop::Store)?;
+        tool.mark_preview_recorded();
         turn.phase(TurnPhase::AwaitingApproval);
         turn.tool_updated(tool, ToolCallStatus::AwaitingApproval);
         let approval_id = request.approval_id.clone();
@@ -409,6 +446,8 @@ impl From<CoreError> for TurnStop {
             CoreError::Store(_) => "store",
             CoreError::SessionNotFound(_) => "session_not_found",
             CoreError::SessionAlreadyExists(_) => "session_already_exists",
+            CoreError::SessionBusy(_) => "session_busy",
+            CoreError::HarnessClosed => "harness_closed",
         };
         Self::Failed(ErrorInfo {
             code: code.into(),
@@ -422,7 +461,44 @@ impl From<CoreError> for TurnStop {
 struct PendingToolCall {
     item_id: ItemId,
     call: ProposedToolCall,
-    preview: Option<ToolPreview>,
+    preview: PreviewState,
+}
+
+#[derive(Default)]
+enum PreviewState {
+    #[default]
+    Absent,
+    Unrecorded(ToolPreview),
+    Recorded(ToolPreview),
+}
+
+impl PreviewState {
+    fn recorded(&self) -> Option<&ToolPreview> {
+        match self {
+            Self::Recorded(preview) => Some(preview),
+            Self::Absent | Self::Unrecorded(_) => None,
+        }
+    }
+}
+
+impl PendingToolCall {
+    fn prepared_entry(&self, turn_id: &TurnId) -> Option<JournalEntry> {
+        let PreviewState::Unrecorded(preview) = &self.preview else {
+            return None;
+        };
+        Some(JournalEntry::ToolCallPrepared {
+            turn_id: turn_id.clone(),
+            item_id: self.item_id.clone(),
+            preview: preview.clone(),
+        })
+    }
+
+    fn mark_preview_recorded(&mut self) {
+        self.preview = match std::mem::take(&mut self.preview) {
+            PreviewState::Unrecorded(preview) => PreviewState::Recorded(preview),
+            state => state,
+        };
+    }
 }
 
 struct ModelStep {
@@ -437,7 +513,7 @@ struct TurnExecution<'a> {
     store: &'a dyn SessionStore,
     session_id: &'a SessionId,
     id: TurnId,
-    event_tx: &'a mpsc::UnboundedSender<Event>,
+    publish: &'a (dyn Fn(Event) + Sync),
     items: usize,
     cancelling_emitted: bool,
 }
@@ -466,12 +542,11 @@ impl TurnExecution<'_> {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
                 arguments: call.arguments.clone(),
-                preview: None,
             });
             proposed.push_back(PendingToolCall {
                 item_id,
                 call,
-                preview: None,
+                preview: PreviewState::Absent,
             });
         }
         check_cancel(cancel)?;
@@ -490,12 +565,28 @@ impl TurnExecution<'_> {
     }
 
     async fn record_batch(&self, entries: Vec<JournalEntry>) -> Result<(), CoreError> {
-        self.store.append_entries(self.session_id, entries).await?;
+        let records = self.store.append_entries(self.session_id, entries).await?;
+        // 正文与同批提案或完成终态一起提交，先于它们的事件发布。
+        for record in records {
+            if let JournalEntry::AssistantMessageCommitted {
+                item_id,
+                text,
+                opaque_blocks,
+                ..
+            } = record.entry
+            {
+                self.emit(Event::AssistantMessageCommitted {
+                    item_id,
+                    text,
+                    opaque_blocks,
+                });
+            }
+        }
         Ok(())
     }
 
     fn emit(&self, event: Event) {
-        let _ = self.event_tx.send(event);
+        (self.publish)(event);
     }
 
     fn phase(&self, phase: TurnPhase) {
@@ -510,7 +601,11 @@ impl TurnExecution<'_> {
     }
 
     /// 取消触发时先通知 `Cancelling`，仍不 drop 原 Future，等待工具完成协作清理。
-    async fn await_cooperative<F: Future>(&mut self, cancel: &CancellationToken, fut: F) -> F::Output {
+    async fn await_cooperative<F: Future>(
+        &mut self,
+        cancel: &CancellationToken,
+        fut: F,
+    ) -> F::Output {
         tokio::pin!(fut);
         tokio::select! {
             biased;
@@ -527,7 +622,7 @@ impl TurnExecution<'_> {
             item_id: tool.item_id.clone(),
             tool_call_id: tool.call.id.clone(),
             tool_name: tool.call.name.clone(),
-            preview: tool.preview.clone(),
+            preview: tool.preview.recorded().cloned(),
             status,
         });
     }
@@ -546,14 +641,17 @@ impl TurnExecution<'_> {
 
     async fn finish_tool(
         &self,
-        tool: &PendingToolCall,
+        tool: &mut PendingToolCall,
         outcome: ToolCallOutcome,
         mut entries: Vec<JournalEntry>,
     ) -> Result<(), TurnStop> {
+        entries.extend(tool.prepared_entry(&self.id));
         entries.push(self.tool_finished_entry(tool, outcome.clone()));
         self.record_batch(entries)
             .await
             .map_err(TurnStop::from_store)?;
+        // 终态事件只能携带已落盘的预览，保持两种投影一致。
+        tool.mark_preview_recorded();
         self.tool_updated(tool, ToolCallStatus::Finished { outcome });
         Ok(())
     }
@@ -588,6 +686,7 @@ impl TurnExecution<'_> {
                 let outcome = current_outcome
                     .take()
                     .unwrap_or(ToolCallOutcome::CancelledBeforeExecution);
+                entries.extend(tool.prepared_entry(&self.id));
                 entries.push(self.tool_finished_entry(&tool, outcome.clone()));
                 (tool, outcome)
             })
@@ -605,7 +704,8 @@ impl TurnExecution<'_> {
         });
         self.record_batch(entries).await?;
 
-        for (tool, outcome) in tool_results {
+        for (mut tool, outcome) in tool_results {
+            tool.mark_preview_recorded();
             self.tool_updated(&tool, ToolCallStatus::Finished { outcome });
         }
         if let Some((item_id, error)) = error {

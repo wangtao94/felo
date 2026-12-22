@@ -7,8 +7,8 @@ use std::{
 
 use async_trait::async_trait;
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ErrorInfo, ItemId, OpaqueBlock, SessionId,
-    TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, ErrorInfo, ItemId, OpaqueBlock, SessionId, TokenUsage,
+    ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +17,13 @@ use tokio::sync::RwLock;
 use crate::error::CoreError;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+pub(crate) fn now_ms() -> Result<i64, CoreError> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| CoreError::Store(error.to_string()))?;
+    i64::try_from(elapsed.as_millis()).map_err(|error| CoreError::Store(error.to_string()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
@@ -56,10 +63,18 @@ pub enum JournalEntry {
         tool_call_id: ToolCallId,
         tool_name: String,
         arguments: Value,
-        preview: Option<ToolPreview>,
+    },
+    /// 工作区准备确定预览后，须与首条审批请求、执行意图或提前终结结果同批提交。
+    /// 此账本事实不引入协议事件或运行阶段。
+    ToolCallPrepared {
+        turn_id: TurnId,
+        item_id: ItemId,
+        preview: ToolPreview,
     },
     ApprovalRequested {
-        request: ApprovalRequest,
+        turn_id: TurnId,
+        item_id: ItemId,
+        approval_id: ApprovalId,
     },
     ApprovalResolved {
         turn_id: TurnId,
@@ -173,11 +188,7 @@ impl SessionStore for InMemorySessionStore {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let elapsed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| CoreError::Store(error.to_string()))?;
-        let created_at_ms = i64::try_from(elapsed.as_millis())
-            .map_err(|error| CoreError::Store(error.to_string()))?;
+        let created_at_ms = now_ms()?;
         // 序号分配、追加和元数据更新时间共用写锁，避免并发追加时交错。
         let first_seq = records.len() as u64 + 1;
         let appended: Vec<_> = entries

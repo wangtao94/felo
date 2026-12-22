@@ -1,0 +1,1102 @@
+use std::{
+    future::{Future, poll_fn},
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use felo_core::{
+    ChatMessage, CoreError, EventReceiver, EventRecvError, Harness, HarnessHandle,
+    InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
+    ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
+    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
+    felo_protocol::{
+        ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, Item, SessionId, TokenUsage,
+        ToolCallOutcome, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    },
+    project_snapshot,
+};
+use serde_json::{Value, json};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    task::yield_now,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+enum ModelReply {
+    Stream(ModelStream),
+    Fail,
+    Panic,
+}
+
+struct ModelCall {
+    request: ModelRequest,
+    reply_tx: oneshot::Sender<ModelReply>,
+    cancel: CancellationToken,
+}
+
+impl ModelCall {
+    fn stream(self) -> mpsc::Sender<Result<ModelEvent, ProviderError>> {
+        let (model_event_tx, model_event_rx) = mpsc::channel(4);
+        assert!(
+            self.reply_tx
+                .send(ModelReply::Stream(model_event_rx))
+                .is_ok()
+        );
+        model_event_tx
+    }
+}
+
+struct TestProvider {
+    model_call_tx: mpsc::UnboundedSender<ModelCall>,
+}
+
+#[async_trait]
+impl ModelProvider for TestProvider {
+    fn provider_name(&self) -> &str {
+        "harness-test"
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.model_call_tx
+            .send(ModelCall {
+                request,
+                reply_tx,
+                cancel: cancel.clone(),
+            })
+            .unwrap();
+        let reply = tokio::select! {
+            _ = cancel.cancelled() => return Err(ProviderError::Network("cancelled".into())),
+            reply = reply_rx => reply.unwrap(),
+        };
+        match reply {
+            ModelReply::Stream(stream) => Ok(stream),
+            ModelReply::Fail => Err(ProviderError::Network("模拟连接失败".into())),
+            ModelReply::Panic => panic!("模拟 Provider panic"),
+        }
+    }
+}
+
+struct PanicOnUsageStore(Arc<InMemorySessionStore>);
+
+#[async_trait]
+impl SessionStore for PanicOnUsageStore {
+    async fn create_session(&self, session: Session) -> Result<(), CoreError> {
+        self.0.create_session(session).await
+    }
+
+    async fn get_session(&self, id: &SessionId) -> Result<Session, CoreError> {
+        self.0.get_session(id).await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<Session>, CoreError> {
+        self.0.list_sessions().await
+    }
+
+    async fn append_entries(
+        &self,
+        id: &SessionId,
+        entries: Vec<JournalEntry>,
+    ) -> Result<Vec<JournalRecord>, CoreError> {
+        // 流生产者和回合任务通过通道隔离，使用用量事件在消费流的任务内注入 panic。
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, JournalEntry::UsageRecorded { .. })),
+            "模拟消费模型流时回合任务 panic"
+        );
+        self.0.append_entries(id, entries).await
+    }
+
+    async fn load_journal(&self, id: &SessionId) -> Result<Vec<JournalRecord>, CoreError> {
+        self.0.load_journal(id).await
+    }
+}
+
+struct TestTool {
+    cleanup_started_tx: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+}
+
+#[async_trait]
+impl Tool for TestTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "test_tool".into(),
+            description: String::new(),
+            input_schema: json!({ "type": "object" }),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        ctx: &ToolContext,
+        _args: Value,
+        _cancel: CancellationToken,
+    ) -> Result<PreparedToolCall, ToolError> {
+        let cleanup_started_tx = self.cleanup_started_tx.clone();
+        let path = ctx.workspace_root.join("test");
+        let action = if cleanup_started_tx.is_some() {
+            ToolAction::Read { path }
+        } else {
+            ToolAction::Modify { path }
+        };
+        Ok(PreparedToolCall::new(
+            ToolPreview {
+                summary: "测试工具".into(),
+                detail: None,
+                cwd: None,
+                file_path: None,
+            },
+            action,
+            move |cancel| async move {
+                if let Some(cleanup_started_tx) = cleanup_started_tx {
+                    cancel.cancelled().await;
+                    let (cleanup_release_tx, cleanup_release_rx) = oneshot::channel();
+                    cleanup_started_tx.send(cleanup_release_tx).unwrap();
+                    cleanup_release_rx.await.unwrap();
+                    return Err(ToolError::Cancelled);
+                }
+                Ok(ToolOutput {
+                    content: "approved".into(),
+                    truncated: false,
+                    original_bytes: None,
+                })
+            },
+        ))
+    }
+}
+
+struct Fixture {
+    handle: HarnessHandle,
+    store: Arc<InMemorySessionStore>,
+    model_call_rx: mpsc::UnboundedReceiver<ModelCall>,
+}
+
+impl Fixture {
+    fn new(tool: Option<TestTool>) -> Self {
+        let store = Arc::new(InMemorySessionStore::new());
+        Self::with_store(tool, store.clone(), store)
+    }
+
+    fn with_store(
+        tool: Option<TestTool>,
+        store: Arc<InMemorySessionStore>,
+        harness_store: Arc<dyn SessionStore>,
+    ) -> Self {
+        let (model_call_tx, model_call_rx) = mpsc::unbounded_channel();
+        let mut builder = Harness::builder(Arc::new(TestProvider { model_call_tx }), harness_store);
+        if let Some(tool) = tool {
+            let mut tools = StaticToolProvider::new();
+            tools.register(Arc::new(tool));
+            builder = builder.tools(Arc::new(tools));
+        }
+        Self {
+            handle: builder.spawn(&Handle::current()),
+            store,
+            model_call_rx,
+        }
+    }
+
+    async fn session(&self, model: &str) -> SessionId {
+        self.handle.create_session(".", model).await.unwrap().id
+    }
+
+    async fn model_call(&mut self, model: &str, text: &str) -> ModelCall {
+        let call = timeout(DEADLINE, self.model_call_rx.recv())
+            .await
+            .expect("模型请求超时")
+            .unwrap();
+        assert_eq!(call.request.model, model);
+        assert_eq!(
+            call.request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| matches!(message, ChatMessage::User { .. })),
+            Some(&ChatMessage::User { text: text.into() })
+        );
+        call
+    }
+
+    async fn find_entry<T>(
+        &self,
+        session_id: &SessionId,
+        mut find: impl FnMut(JournalEntry) -> Option<T>,
+    ) -> T {
+        timeout(DEADLINE, async {
+            loop {
+                let records = self.store.load_journal(session_id).await.unwrap();
+                if let Some(value) = records
+                    .into_iter()
+                    .rev()
+                    .find_map(|record| find(record.entry))
+                {
+                    return value;
+                }
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("等待账本记录超时")
+    }
+
+    async fn started_turn(&self, session_id: &SessionId) -> TurnId {
+        self.find_entry(session_id, |entry| match entry {
+            JournalEntry::TurnStarted { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn outcome(&self, session_id: &SessionId, expected_turn: &TurnId) -> TurnOutcome {
+        self.find_entry(session_id, |entry| match entry {
+            JournalEntry::TurnFinished { turn_id, outcome } if turn_id == *expected_turn => {
+                Some(outcome)
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    async fn resubmit(&self, session_id: &SessionId, text: &str) {
+        timeout(DEADLINE, async {
+            loop {
+                match self.handle.send(submit(session_id, text)).await {
+                    Ok(()) => return,
+                    Err(CoreError::SessionBusy(id)) => assert_eq!(id, *session_id),
+                    Err(error) => panic!("再次提交失败：{error}"),
+                }
+                yield_now().await;
+            }
+        })
+        .await
+        .expect("等待回合槽位释放超时");
+    }
+}
+
+fn submit(session_id: &SessionId, text: &str) -> Command {
+    Command::Submit {
+        command_id: text.into(),
+        session_id: session_id.clone(),
+        text: text.into(),
+    }
+}
+
+fn cancel(session_id: &SessionId, turn_id: &TurnId) -> Command {
+    Command::Cancel {
+        command_id: "cancel".into(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+    }
+}
+
+fn open(session_id: &SessionId) -> Command {
+    Command::OpenSession {
+        command_id: "open".into(),
+        session_id: session_id.clone(),
+    }
+}
+
+fn allow(approval_id: ApprovalId) -> Command {
+    Command::ResolveApproval {
+        command_id: "allow".into(),
+        approval_id,
+        decision: ApprovalDecision::AllowOnce,
+    }
+}
+
+fn end_stream(model_event_tx: mpsc::Sender<Result<ModelEvent, ProviderError>>) {
+    model_event_tx
+        .try_send(Ok(ModelEvent::Done {
+            stop_reason: StopReason::EndTurn,
+        }))
+        .unwrap();
+}
+
+fn propose_tool(model_event_tx: mpsc::Sender<Result<ModelEvent, ProviderError>>) {
+    model_event_tx
+        .try_send(Ok(ModelEvent::ToolCallComplete(ProposedToolCall {
+            id: "call".into(),
+            name: "test_tool".into(),
+            arguments: json!({}),
+        })))
+        .unwrap();
+    model_event_tx
+        .try_send(Ok(ModelEvent::Done {
+            stop_reason: StopReason::ToolUse,
+        }))
+        .unwrap();
+}
+
+async fn assert_pending<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+async fn next_event(receiver: &mut EventReceiver) -> EventEnvelope {
+    timeout(DEADLINE, receiver.recv()).await.unwrap().unwrap()
+}
+
+async fn turn_events(receiver: &mut EventReceiver) -> Vec<EventEnvelope> {
+    timeout(DEADLINE, async {
+        let mut events = Vec::new();
+        loop {
+            let event = receiver.recv().await.unwrap();
+            let finished = matches!(event.payload, Event::TurnFinished { .. });
+            events.push(event);
+            if finished {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("等待回合终态事件超时")
+}
+
+#[tokio::test]
+async fn creates_lists_and_opens_sessions() {
+    let fixture = Fixture::new(None);
+    assert!(fixture.handle.list_sessions().await.unwrap().is_empty());
+    let first = fixture
+        .handle
+        .create_session("/one", "model-a")
+        .await
+        .unwrap();
+    let second = fixture
+        .handle
+        .create_session("/two", "model-b")
+        .await
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.workspace_path, "/one");
+    assert_eq!(first.model, "model-a");
+    assert_eq!(first.provider, "harness-test");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!(first.created_at_ms > 0);
+    assert!(first.created_at_ms as u128 <= now_ms);
+    assert_eq!(first.created_at_ms, first.updated_at_ms);
+    let sessions = fixture.handle.list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.contains(&first) && sessions.contains(&second));
+
+    fixture.handle.send(open(&first.id)).await.unwrap();
+    let missing = SessionId::from("missing");
+    assert!(
+        matches!(fixture.handle.send(open(&missing)).await, Err(CoreError::SessionNotFound(id)) if id == missing)
+    );
+    assert!(
+        matches!(fixture.handle.send(submit(&missing, "missing")).await, Err(CoreError::SessionNotFound(id)) if id == missing)
+    );
+    assert!(
+        matches!(fixture.handle.subscribe(&missing).await, Err(CoreError::SessionNotFound(id)) if id == missing)
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn midstream_subscriptions_join_the_draft_and_discard_it_on_cancel() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    let (initial, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!((initial.stream_epoch, initial.last_event_seq), (1, 0));
+    fixture
+        .handle
+        .send(submit(&session, "cancel me"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "cancel me").await.stream();
+    stream
+        .send(Ok(ModelEvent::TextDelta("first".into())))
+        .await
+        .unwrap();
+
+    let started = next_event(&mut events).await;
+    assert!(matches!(started.payload, Event::TurnStarted { .. }));
+    let turn_id = started.turn_id.unwrap();
+    assert_eq!(
+        next_event(&mut events).await.payload,
+        Event::TurnPhaseChanged {
+            phase: TurnPhase::Streaming
+        }
+    );
+    let first = next_event(&mut events).await;
+    let Event::TextDelta { item_id, delta } = &first.payload else {
+        panic!("期望收到正文增量");
+    };
+    assert_eq!(delta, "first");
+
+    let (mid, mut mid_events) = fixture.handle.subscribe(&session).await.unwrap();
+    let draft = mid.assistant_draft.unwrap();
+    assert_eq!(&draft.item_id, item_id);
+    assert_eq!(draft.text, "first");
+    assert_eq!(mid.active_turn.unwrap().phase, TurnPhase::Streaming);
+    assert_eq!((mid.stream_epoch, mid.last_event_seq), (1, first.event_seq));
+    stream
+        .send(Ok(ModelEvent::TextDelta(" second".into())))
+        .await
+        .unwrap();
+    let second = next_event(&mut mid_events).await;
+    assert_eq!(second.event_seq, mid.last_event_seq + 1);
+    assert_eq!(
+        second.payload,
+        Event::TextDelta {
+            item_id: draft.item_id,
+            delta: " second".into()
+        }
+    );
+    let (joined, _) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(joined.assistant_draft.unwrap().text, "first second");
+
+    fixture
+        .handle
+        .send(cancel(&session, &turn_id))
+        .await
+        .unwrap();
+    let tail = turn_events(&mut mid_events).await;
+    assert_eq!(
+        tail.iter().map(|event| &event.payload).collect::<Vec<_>>(),
+        [
+            &Event::TurnPhaseChanged {
+                phase: TurnPhase::Cancelling
+            },
+            &Event::TurnFinished {
+                outcome: TurnOutcome::Cancelled
+            },
+        ]
+    );
+    let (finished, _) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(finished.last_event_seq, tail.last().unwrap().event_seq);
+    assert_eq!(finished.last_turn.unwrap().outcome, TurnOutcome::Cancelled);
+    assert!(finished.active_turn.is_none());
+    assert!(finished.assistant_draft.is_none());
+    assert!(matches!(
+        finished.items.as_slice(),
+        [Item::UserMessage { .. }]
+    ));
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn racing_subscriptions_each_receive_the_suffix_above_the_snapshot_watermark() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    let (_, mut baseline) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture.handle.send(submit(&session, "race")).await.unwrap();
+    let stream = fixture.model_call("a", "race").await.stream();
+
+    let subscribe_while_streaming = async {
+        let mut subscriptions = Vec::new();
+        for _ in 0..8 {
+            subscriptions.push(fixture.handle.subscribe(&session).await.unwrap());
+            yield_now().await;
+        }
+        subscriptions
+    };
+    let send_deltas = async {
+        for _ in 0..16 {
+            stream
+                .send(Ok(ModelEvent::TextDelta("x".into())))
+                .await
+                .unwrap();
+            yield_now().await;
+        }
+    };
+    let (subscriptions, ()) = tokio::join!(subscribe_while_streaming, send_deltas);
+    end_stream(stream);
+    let all = turn_events(&mut baseline).await;
+    for (snapshot, mut receiver) in subscriptions {
+        assert_eq!(snapshot.stream_epoch, 1);
+        let (prefix, suffix) = all.split_at(snapshot.last_event_seq as usize);
+        let expected_prefix = prefix
+            .iter()
+            .filter_map(|event| match &event.payload {
+                Event::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            snapshot
+                .assistant_draft
+                .as_ref()
+                .map_or("", |draft| &draft.text),
+            expected_prefix
+        );
+        assert_eq!(turn_events(&mut receiver).await, suffix);
+    }
+    for (index, event) in all.iter().enumerate() {
+        assert_eq!(event.event_seq, index as u64 + 1);
+        assert_eq!(event.stream_epoch, 1);
+    }
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lagged_receiver_resubscribes_with_a_current_snapshot() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    let (_, mut slow) = fixture.handle.subscribe(&session).await.unwrap();
+    let (_, mut fast) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&session, "long response"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "long response").await.stream();
+    assert!(matches!(
+        next_event(&mut fast).await.payload,
+        Event::TurnStarted { .. }
+    ));
+    assert_eq!(
+        next_event(&mut fast).await.payload,
+        Event::TurnPhaseChanged {
+            phase: TurnPhase::Streaming
+        }
+    );
+    for _ in 0..128 {
+        stream
+            .send(Ok(ModelEvent::TextDelta("x".into())))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_event(&mut fast).await.payload,
+            Event::TextDelta { .. }
+        ));
+    }
+    assert!(matches!(slow.recv().await, Err(EventRecvError::Lagged(skipped)) if skipped > 0));
+    let (snapshot, mut resumed) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(snapshot.stream_epoch, 1);
+    assert_eq!(snapshot.assistant_draft.unwrap().text, "x".repeat(128));
+    end_stream(stream);
+    let tail = turn_events(&mut resumed).await;
+    assert_eq!(tail[0].event_seq, snapshot.last_event_seq + 1);
+    assert_eq!(tail, turn_events(&mut fast).await);
+    assert!(
+        matches!(&tail[0].payload, Event::AssistantMessageCommitted { text, .. } if text == &"x".repeat(128))
+    );
+    fixture.handle.shutdown().await.unwrap();
+    assert_eq!(resumed.recv().await, Err(EventRecvError::Closed));
+}
+
+#[tokio::test]
+async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
+    let mut fixture = Fixture::new(None);
+    let pinned = fixture.session("pinned").await;
+    let (pinned_before, _pinned_events) = fixture.handle.subscribe(&pinned).await.unwrap();
+    let running = fixture.session("running").await;
+    fixture
+        .handle
+        .send(submit(&running, "in progress"))
+        .await
+        .unwrap();
+    let running_stream = fixture.model_call("running", "in progress").await.stream();
+
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        let session = fixture.session("idle").await;
+        fixture
+            .store
+            .append_entries(
+                &session,
+                vec![
+                    JournalEntry::TurnStarted {
+                        turn_id: "prior".into(),
+                        user_item_id: "user".into(),
+                        text: "persisted".into(),
+                    },
+                    JournalEntry::TurnFinished {
+                        turn_id: "prior".into(),
+                        outcome: TurnOutcome::Completed,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let (snapshot, _) = fixture.handle.subscribe(&session).await.unwrap();
+        assert_eq!(snapshot.stream_epoch, 1);
+        idle.push(session);
+    }
+    fixture.handle.send(open(&pinned)).await.unwrap();
+    assert_eq!(
+        fixture.handle.subscribe(&pinned).await.unwrap().0,
+        pinned_before
+    );
+    let (running_snapshot, mut running_events) = fixture.handle.subscribe(&running).await.unwrap();
+    assert_eq!(running_snapshot.stream_epoch, 1);
+    assert!(
+        matches!(fixture.handle.send(submit(&running, "competing")).await, Err(CoreError::SessionBusy(id)) if id == running)
+    );
+
+    let mut rebuilt = 0;
+    for session_id in idle {
+        let (snapshot, _) = fixture.handle.subscribe(&session_id).await.unwrap();
+        if snapshot.stream_epoch == 2 {
+            rebuilt += 1;
+            assert_eq!(snapshot.last_event_seq, 0);
+            let session = fixture.store.get_session(&session_id).await.unwrap();
+            let journal = fixture.store.load_journal(&session_id).await.unwrap();
+            let mut expected = project_snapshot(&session, &journal).unwrap();
+            expected.stream_epoch = 2;
+            assert_eq!(snapshot, expected);
+        } else {
+            assert_eq!(snapshot.stream_epoch, 1);
+        }
+    }
+    assert!(rebuilt >= 16);
+    end_stream(running_stream);
+    let first_turn_last = turn_events(&mut running_events).await.pop().unwrap();
+    assert_eq!(first_turn_last.stream_epoch, 1);
+    assert!(matches!(
+        first_turn_last.payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
+    ));
+    // 同一已挂载会话继续启动新 Turn，不换代且 event_seq 持续单调递增。
+    fixture.resubmit(&running, "second").await;
+    end_stream(fixture.model_call("running", "second").await.stream());
+    let second_turn = turn_events(&mut running_events).await;
+    assert!(second_turn.iter().all(|event| event.stream_epoch == 1));
+    assert_eq!(
+        second_turn.first().unwrap().event_seq,
+        first_turn_last.event_seq + 1
+    );
+    assert!(matches!(
+        second_turn.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
+    ));
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn panic_after_a_text_delta_closes_the_old_stream_and_replays_the_unmodified_journal() {
+    let store = Arc::new(InMemorySessionStore::new());
+    let mut fixture = Fixture::with_store(None, store.clone(), Arc::new(PanicOnUsageStore(store)));
+    let session_id = fixture.session("a").await;
+    let (initial, mut old_events) = fixture.handle.subscribe(&session_id).await.unwrap();
+    assert_eq!((initial.stream_epoch, initial.last_event_seq), (1, 0));
+    fixture
+        .handle
+        .send(submit(&session_id, "interrupted"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "interrupted").await.stream();
+    stream
+        .send(Ok(ModelEvent::TextDelta("partial".into())))
+        .await
+        .unwrap();
+    let started = next_event(&mut old_events).await;
+    let panicked_turn = started.turn_id.unwrap();
+    assert!(matches!(started.payload, Event::TurnStarted { .. }));
+    assert_eq!(
+        next_event(&mut old_events).await.payload,
+        Event::TurnPhaseChanged {
+            phase: TurnPhase::Streaming
+        }
+    );
+    let delta = next_event(&mut old_events).await;
+    assert!(matches!(&delta.payload, Event::TextDelta { delta, .. } if delta == "partial"));
+    let (live, _) = fixture.handle.subscribe(&session_id).await.unwrap();
+    assert_eq!(
+        (live.stream_epoch, live.last_event_seq),
+        (1, delta.event_seq)
+    );
+    assert_eq!(live.active_turn.unwrap().phase, TurnPhase::Streaming);
+    assert_eq!(live.assistant_draft.unwrap().text, "partial");
+
+    let before_panic = fixture.store.load_journal(&session_id).await.unwrap();
+    assert!(matches!(
+        before_panic.as_slice(),
+        [JournalRecord {
+            entry: JournalEntry::TurnStarted { .. },
+            ..
+        }]
+    ));
+    stream
+        .send(Ok(ModelEvent::Usage(TokenUsage {
+            input_tokens: 1,
+            output_tokens: 1,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(DEADLINE, old_events.recv()).await.unwrap(),
+        Err(EventRecvError::Closed)
+    );
+    assert_eq!(
+        fixture.store.load_journal(&session_id).await.unwrap(),
+        before_panic
+    );
+
+    let (rebuilt, mut new_events) = fixture.handle.subscribe(&session_id).await.unwrap();
+    assert_eq!((rebuilt.stream_epoch, rebuilt.last_event_seq), (2, 0));
+    assert!(rebuilt.assistant_draft.is_none());
+    let active = rebuilt.active_turn.as_ref().unwrap();
+    assert_eq!(active.id, panicked_turn);
+    assert_eq!(active.phase, TurnPhase::Preparing);
+    let session = fixture.store.get_session(&session_id).await.unwrap();
+    let mut expected = project_snapshot(&session, &before_panic).unwrap();
+    expected.stream_epoch = 2;
+    assert_eq!(rebuilt, expected);
+
+    fixture
+        .handle
+        .send(submit(&session_id, "recovered"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "recovered").await.stream();
+    stream
+        .send(Ok(ModelEvent::TextDelta("complete".into())))
+        .await
+        .unwrap();
+    end_stream(stream);
+    let events = turn_events(&mut new_events).await;
+    let recovered_turn = events[0].turn_id.as_ref().unwrap();
+    assert_ne!(*recovered_turn, panicked_turn);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.session_id, session_id);
+        assert_eq!(event.turn_id.as_ref(), Some(recovered_turn));
+        assert_eq!((event.stream_epoch, event.event_seq), (2, index as u64 + 1));
+    }
+    assert!(matches!(
+        events.iter().map(|event| &event.payload).collect::<Vec<_>>().as_slice(),
+        [
+            Event::TurnStarted { .. },
+            Event::TurnPhaseChanged { phase: TurnPhase::Streaming },
+            Event::TextDelta { delta, .. },
+            Event::AssistantMessageCommitted { text, .. },
+            Event::TurnFinished { outcome: TurnOutcome::Completed },
+        ] if delta == "complete" && text == "complete"
+    ));
+    let (finished, _) = fixture.handle.subscribe(&session_id).await.unwrap();
+    assert_eq!(
+        (finished.stream_epoch, finished.last_event_seq),
+        (2, events.len() as u64)
+    );
+    assert!(finished.active_turn.is_none());
+    let last_turn = finished.last_turn.unwrap();
+    assert_eq!(last_turn.id, *recovered_turn);
+    assert_eq!(last_turn.outcome, TurnOutcome::Completed);
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn submit_is_exclusive_within_a_session_and_concurrent_across_sessions() {
+    let mut fixture = Fixture::new(None);
+    let a = fixture.session("a").await;
+    let b = fixture.session("b").await;
+    let (first, second) = tokio::join!(
+        fixture.handle.send(submit(&a, "first")),
+        fixture.handle.send(submit(&a, "competing")),
+    );
+    first.unwrap();
+    assert!(matches!(second, Err(CoreError::SessionBusy(id)) if id == a));
+    let a_stream = fixture.model_call("a", "first").await.stream();
+    let first_turn = fixture.started_turn(&a).await;
+
+    fixture
+        .handle
+        .send(submit(&b, "independent"))
+        .await
+        .unwrap();
+    end_stream(fixture.model_call("b", "independent").await.stream());
+    let b_turn = fixture.started_turn(&b).await;
+    assert_ne!(b_turn, first_turn);
+    assert_eq!(fixture.outcome(&b, &b_turn).await, TurnOutcome::Completed);
+    assert!(
+        matches!(fixture.handle.send(submit(&a, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == a)
+    );
+
+    end_stream(a_stream);
+    assert_eq!(
+        fixture.outcome(&a, &first_turn).await,
+        TurnOutcome::Completed
+    );
+    fixture.resubmit(&a, "again").await;
+    end_stream(fixture.model_call("a", "again").await.stream());
+    let next_turn = fixture.started_turn(&a).await;
+    assert_ne!(next_turn, first_turn);
+    assert_eq!(
+        fixture.outcome(&a, &next_turn).await,
+        TurnOutcome::Completed
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_matches_only_the_active_turn() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    fixture
+        .handle
+        .send(submit(&session, "first"))
+        .await
+        .unwrap();
+    end_stream(fixture.model_call("a", "first").await.stream());
+    let past = fixture.started_turn(&session).await;
+    assert_eq!(
+        fixture.outcome(&session, &past).await,
+        TurnOutcome::Completed
+    );
+    fixture.handle.send(cancel(&session, &past)).await.unwrap();
+
+    fixture.resubmit(&session, "cancel me").await;
+    let call = fixture.model_call("a", "cancel me").await;
+    let cancel_token = call.cancel.clone();
+    let model_event_tx = call.stream();
+    let active = fixture.started_turn(&session).await;
+    assert_ne!(active, past);
+    fixture.handle.send(cancel(&session, &past)).await.unwrap();
+    fixture
+        .handle
+        .send(cancel(&"missing".into(), &active))
+        .await
+        .unwrap();
+    assert!(
+        matches!(fixture.handle.send(submit(&session, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == session)
+    );
+    assert!(!cancel_token.is_cancelled());
+    fixture
+        .handle
+        .send(cancel(&session, &active))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.outcome(&session, &active).await,
+        TurnOutcome::Cancelled
+    );
+    timeout(DEADLINE, model_event_tx.closed()).await.unwrap();
+    fixture
+        .handle
+        .send(cancel(&session, &active))
+        .await
+        .unwrap();
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolve_approval_unblocks_a_tool_and_ignores_repeated_or_unknown_ids() {
+    let mut fixture = Fixture::new(Some(TestTool {
+        cleanup_started_tx: None,
+    }));
+    let session = fixture.session("a").await;
+    fixture
+        .handle
+        .send(submit(&session, "use tool"))
+        .await
+        .unwrap();
+    propose_tool(fixture.model_call("a", "use tool").await.stream());
+    let approval_id = fixture
+        .find_entry(&session, |entry| match entry {
+            JournalEntry::ApprovalRequested { approval_id, .. } => Some(approval_id),
+            _ => None,
+        })
+        .await;
+    fixture
+        .handle
+        .send(Command::ResolveApproval {
+            command_id: "deny unknown".into(),
+            approval_id: "unknown".into(),
+            decision: ApprovalDecision::Deny { reason: None },
+        })
+        .await
+        .unwrap();
+    fixture
+        .handle
+        .send(allow(approval_id.clone()))
+        .await
+        .unwrap();
+    fixture
+        .handle
+        .send(allow(approval_id.clone()))
+        .await
+        .unwrap();
+
+    let next = fixture.model_call("a", "use tool").await;
+    assert!(
+        matches!(next.request.messages.last(), Some(ChatMessage::ToolResult {
+        outcome: ToolCallOutcome::Succeeded { output }, ..
+    }) if output.content == "approved")
+    );
+    end_stream(next.stream());
+    let turn_id = fixture.started_turn(&session).await;
+    assert_eq!(
+        fixture.outcome(&session, &turn_id).await,
+        TurnOutcome::Completed
+    );
+    fixture.handle.send(allow(approval_id)).await.unwrap();
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_error_and_panic_release_the_slot_and_isolate_other_sessions() {
+    let mut fixture = Fixture::new(None);
+    let a = fixture.session("a").await;
+    let b = fixture.session("b").await;
+    fixture.handle.send(submit(&a, "fail")).await.unwrap();
+    let call = fixture.model_call("a", "fail").await;
+    assert!(call.reply_tx.send(ModelReply::Fail).is_ok());
+    let failed = fixture.started_turn(&a).await;
+    assert_eq!(fixture.outcome(&a, &failed).await, TurnOutcome::Failed);
+    assert!(
+        fixture
+            .store
+            .load_journal(&a)
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| {
+                matches!(&record.entry, JournalEntry::ErrorRecorded { turn_id, error, .. }
+            if *turn_id == failed && error.code == "network")
+            })
+    );
+
+    fixture.resubmit(&a, "panic").await;
+    let panicking = fixture.model_call("a", "panic").await;
+    let panicked_turn = fixture.started_turn(&a).await;
+    fixture
+        .handle
+        .send(submit(&b, "independent"))
+        .await
+        .unwrap();
+    let b_stream = fixture.model_call("b", "independent").await.stream();
+
+    assert!(panicking.reply_tx.send(ModelReply::Panic).is_ok());
+    fixture.resubmit(&a, "recovered").await;
+    let recovered = fixture.model_call("a", "recovered").await;
+    let recovered_turn = fixture.started_turn(&a).await;
+    assert_ne!(recovered_turn, panicked_turn);
+    end_stream(recovered.stream());
+    assert_eq!(
+        fixture.outcome(&a, &recovered_turn).await,
+        TurnOutcome::Completed
+    );
+
+    assert!(
+        matches!(fixture.handle.send(submit(&b, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == b)
+    );
+    end_stream(b_stream);
+    let b_turn = fixture.started_turn(&b).await;
+    assert_eq!(fixture.outcome(&b, &b_turn).await, TurnOutcome::Completed);
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_drains_requests_and_all_callers_wait_for_every_turn() {
+    let (cleanup_started_tx, mut cleanup_started_rx) = mpsc::unbounded_channel();
+    let mut fixture = Fixture::new(Some(TestTool {
+        cleanup_started_tx: Some(cleanup_started_tx),
+    }));
+    let a = fixture.session("a").await;
+    let b = fixture.session("b").await;
+    for (session, model) in [(&a, "a"), (&b, "b")] {
+        fixture
+            .handle
+            .send(submit(session, "use tool"))
+            .await
+            .unwrap();
+        propose_tool(fixture.model_call(model, "use tool").await.stream());
+        fixture
+            .find_entry(session, |entry| match entry {
+                JournalEntry::ToolExecutionStarted { .. } => Some(()),
+                _ => None,
+            })
+            .await;
+    }
+    let a_turn = fixture.started_turn(&a).await;
+    let b_turn = fixture.started_turn(&b).await;
+
+    let handle = fixture.handle.clone();
+    let mut first = std::pin::pin!(handle.shutdown());
+    let mut queued_shutdown = std::pin::pin!(handle.shutdown());
+    let mut queued_list = std::pin::pin!(handle.list_sessions());
+    // 单线程执行器在这三次轮询间不会运行 Actor，三个请求按序入队。
+    assert_pending(first.as_mut()).await;
+    assert_pending(queued_shutdown.as_mut()).await;
+    assert_pending(queued_list.as_mut()).await;
+
+    let first_release_tx = timeout(DEADLINE, cleanup_started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second_release_tx = timeout(DEADLINE, cleanup_started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        timeout(DEADLINE, queued_list).await.unwrap(),
+        Err(CoreError::HarnessClosed)
+    ));
+
+    let mut late_shutdown = std::pin::pin!(handle.shutdown());
+    assert_pending(late_shutdown.as_mut()).await;
+    assert_pending(first.as_mut()).await;
+    assert_pending(queued_shutdown.as_mut()).await;
+
+    first_release_tx.send(()).unwrap();
+    let first_outcome = tokio::select! {
+        outcome = fixture.outcome(&a, &a_turn) => outcome,
+        outcome = fixture.outcome(&b, &b_turn) => outcome,
+    };
+    assert_eq!(first_outcome, TurnOutcome::Cancelled);
+    assert_pending(late_shutdown.as_mut()).await;
+    second_release_tx.send(()).unwrap();
+
+    let (first, queued, late) = timeout(DEADLINE, async {
+        tokio::join!(first, queued_shutdown, late_shutdown)
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    queued.unwrap();
+    late.unwrap();
+    for (session, turn_id) in [(&a, &a_turn), (&b, &b_turn)] {
+        let records = fixture.store.load_journal(session).await.unwrap();
+        assert!(records.iter().any(|record| matches!(
+            &record.entry,
+            JournalEntry::ToolExecutionFinished {
+                outcome: ToolCallOutcome::CancelledDuringExecution,
+                ..
+            }
+        )));
+        assert!(matches!(records.last().map(|record| &record.entry),
+            Some(JournalEntry::TurnFinished { turn_id: finished, outcome: TurnOutcome::Cancelled })
+                if finished == turn_id
+        ));
+    }
+
+    assert!(matches!(
+        handle.create_session(".", "a").await,
+        Err(CoreError::HarnessClosed)
+    ));
+    assert!(matches!(
+        handle.list_sessions().await,
+        Err(CoreError::HarnessClosed)
+    ));
+    assert!(matches!(
+        handle.send(submit(&a, "closed")).await,
+        Err(CoreError::HarnessClosed)
+    ));
+    assert!(matches!(
+        handle.subscribe(&a).await,
+        Err(CoreError::HarnessClosed)
+    ));
+    handle.shutdown().await.unwrap();
+}

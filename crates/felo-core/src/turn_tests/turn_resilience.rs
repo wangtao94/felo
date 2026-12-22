@@ -7,17 +7,18 @@ use std::{
 };
 
 use async_trait::async_trait;
-use felo_core::{
+use crate::{
     ApprovalGate, ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
     InMemorySessionStore, InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent,
     ModelProvider, ModelRequest, ModelStream, PendingApproval, PreparedToolCall, ProposedToolCall,
-    ProviderError, Session, SessionStore, StaticToolProvider, StopReason, Tool, ToolContext,
-    ToolError, ToolSpec, TurnRunner, YoloApproveGate,
+    ProviderError, Session, SessionStore, SnapshotProjector, StaticToolProvider, StopReason, Tool,
+    ToolAction, ToolContext, ToolError, ToolSpec, YoloApproveGate,
     felo_protocol::{
-        ApprovalDecision, ApprovalRequest, Event, FinishedTurn, SessionId, ToolCallOutcome,
-        ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+        ApprovalDecision, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, SessionId,
+        ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
     },
     project_snapshot,
+    turn::TurnRunner,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -147,15 +148,23 @@ impl Fixture {
     fn start(&self, runner: Arc<TurnRunner>, id: &str, cancel: CancellationToken) -> ObservedTurn {
         let session_id = self.session.id.clone();
         let turn_id = TurnId::from(id);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             runner
-                .run(&session_id, turn_id, "hello".into(), &tx, cancel)
+                .run(
+                    &session_id,
+                    turn_id,
+                    "hello".into(),
+                    &|event| {
+                        let _ = event_tx.send(event);
+                    },
+                    cancel,
+                )
                 .await
         });
         ObservedTurn {
             task,
-            rx,
+            event_rx,
             events: Vec::new(),
         }
     }
@@ -164,9 +173,21 @@ impl Fixture {
         self.store.load_journal(&self.session.id).await.unwrap()
     }
 
+    async fn assert_projection(&self, turn_id: &TurnId, events: &[Event]) {
+        let records = self.records().await;
+        let mut projector = SnapshotProjector::new(&self.session);
+        for event in events {
+            projector.apply_event(Some(turn_id), event);
+        }
+        assert_eq!(
+            projector.into_snapshot(),
+            project_snapshot(&self.session, &records).unwrap()
+        );
+    }
+
     async fn assert_closed(&self, id: &str, outcome: TurnOutcome) -> Vec<JournalEntry> {
         let records = self.records().await;
-        let snapshot = project_snapshot(&self.session, &records);
+        let snapshot = project_snapshot(&self.session, &records).unwrap();
         assert_eq!(snapshot.active_turn, None);
         assert_eq!(snapshot.pending_approval, None);
         assert_eq!(
@@ -176,6 +197,20 @@ impl Fixture {
                 outcome
             })
         );
+        for item in &snapshot.items {
+            if let Item::ToolCall { id, preview, .. } = item {
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|record| matches!(&record.entry,
+                            JournalEntry::ToolCallPrepared { item_id, .. } if item_id == id
+                        ))
+                        .count(),
+                    usize::from(preview.is_some()),
+                    "{id}"
+                );
+            }
+        }
         FullHistoryContextBuilder
             .build(ContextInput {
                 session: &self.session,
@@ -190,13 +225,13 @@ impl Fixture {
 
 struct ObservedTurn {
     task: JoinHandle<Result<TurnOutcome, CoreError>>,
-    rx: mpsc::UnboundedReceiver<Event>,
+    event_rx: mpsc::UnboundedReceiver<Event>,
     events: Vec<Event>,
 }
 
 impl ObservedTurn {
     async fn until(&mut self, matches: impl Fn(&Event) -> bool) -> Event {
-        while let Some(event) = self.rx.recv().await {
+        while let Some(event) = self.event_rx.recv().await {
             self.events.push(event.clone());
             if matches(&event) {
                 return event;
@@ -217,7 +252,7 @@ impl ObservedTurn {
 
     async fn complete(mut self, expected: TurnOutcome) -> Vec<Event> {
         assert_eq!(self.task.await.unwrap().unwrap(), expected);
-        while let Some(event) = self.rx.recv().await {
+        while let Some(event) = self.event_rx.recv().await {
             self.events.push(event);
         }
         assert_eq!(
@@ -240,11 +275,11 @@ fn model_stream(
         .into_iter()
         .chain([ModelEvent::Done { stop_reason }])
         .collect();
-    let (tx, rx) = mpsc::channel(events.len());
+    let (model_event_tx, model_event_rx) = mpsc::channel(events.len());
     for event in events {
-        tx.try_send(Ok(event)).unwrap();
+        model_event_tx.try_send(Ok(event)).unwrap();
     }
-    rx
+    model_event_rx
 }
 
 fn proposal(id: &str) -> ModelEvent {
@@ -276,9 +311,7 @@ impl Cleanup {
 }
 
 enum ToolMode {
-    Immediate {
-        approval: bool,
-    },
+    Immediate(ToolAction),
     Prepare {
         cleanup: Arc<Cleanup>,
         result: Result<(), ToolError>,
@@ -296,8 +329,20 @@ impl TestTool {
         Self(Mutex::new(Some(mode)))
     }
 
-    fn immediate(approval: bool) -> Self {
-        Self::new(ToolMode::Immediate { approval })
+    fn immediate(action: ToolAction) -> Self {
+        Self::new(ToolMode::Immediate(action))
+    }
+
+    fn read() -> Self {
+        Self::immediate(ToolAction::Read {
+            path: "/workspace/file".into(),
+        })
+    }
+
+    fn modify() -> Self {
+        Self::immediate(ToolAction::Modify {
+            path: "/workspace/file".into(),
+        })
     }
 }
 
@@ -334,7 +379,7 @@ impl Tool for TestTool {
 
     async fn prepare(
         &self,
-        _: &ToolContext,
+        ctx: &ToolContext,
         args: Value,
         cancel: CancellationToken,
     ) -> Result<PreparedToolCall, ToolError> {
@@ -345,17 +390,20 @@ impl Tool for TestTool {
             .unwrap()
             .take()
             .expect("unexpected tool preparation");
-        let approval = match mode {
-            ToolMode::Immediate { approval } => approval,
+        let read = ToolAction::Read {
+            path: ctx.workspace_root.join("file"),
+        };
+        let action = match mode {
+            ToolMode::Immediate(action) => action,
             ToolMode::Prepare { cleanup, result } => {
                 cleanup.after_cancel(cancel).await;
                 result?;
-                false
+                read
             }
             ToolMode::Execute { cleanup, result } => {
                 return Ok(PreparedToolCall::new(
                     preview(),
-                    false,
+                    read,
                     move |cancel| async move {
                         cleanup.after_cancel(cancel).await;
                         result?;
@@ -364,7 +412,7 @@ impl Tool for TestTool {
                 ));
             }
         };
-        Ok(PreparedToolCall::new(preview(), approval, |_| async {
+        Ok(PreparedToolCall::new(preview(), action, |_| async {
             Ok(output())
         }))
     }
@@ -417,19 +465,41 @@ fn assert_final_batch(
     journal: &[JournalEntry],
     results: &[ToolCallOutcome],
     failure_code: Option<&str>,
+    prepared_preview: Option<ToolPreview>,
 ) {
     let batches = fixture.store.batches.lock().unwrap();
     let batch = batches.last().unwrap();
     assert_eq!(
         batch.len(),
-        results.len() + usize::from(failure_code.is_some()) + 1
+        results.len()
+            + usize::from(failure_code.is_some())
+            + usize::from(prepared_preview.is_some())
+            + 1
     );
     assert_eq!(batch, &journal[journal.len() - batch.len()..]);
+    let mut results_batch = batch.as_slice();
+    if let Some(expected) = prepared_preview {
+        let [
+            JournalEntry::ToolCallPrepared {
+                item_id, preview, ..
+            },
+            JournalEntry::ToolExecutionFinished {
+                item_id: finished, ..
+            },
+            ..,
+        ] = results_batch
+        else {
+            panic!("expected preparation followed by the first result");
+        };
+        assert_eq!(item_id, finished);
+        assert_eq!(preview, &expected);
+        results_batch = &results_batch[1..];
+    }
     let proposals = journal.iter().filter_map(|entry| match entry {
         JournalEntry::ToolCallProposed { item_id, .. } => Some(item_id),
         _ => None,
     });
-    for ((entry, expected), proposed) in batch.iter().zip(results).zip(proposals) {
+    for ((entry, expected), proposed) in results_batch.iter().zip(results).zip(proposals) {
         assert!(
             matches!(entry, JournalEntry::ToolExecutionFinished { item_id, outcome, .. }
             if item_id == proposed && outcome == expected),
@@ -438,7 +508,7 @@ fn assert_final_batch(
     }
     if let Some(code) = failure_code {
         assert!(
-            matches!(&batch[results.len()], JournalEntry::ErrorRecorded { error, .. }
+            matches!(&results_batch[results.len()], JournalEntry::ErrorRecorded { error, .. }
             if error.code == code)
         );
     }
@@ -464,7 +534,14 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
     for fixture in [&allow, &deny] {
         let gate = gate.clone();
         *fixture.store.check_append.lock().unwrap() = Some(Box::new(move |entries| {
-            if matches!(entries, [JournalEntry::ApprovalRequested { .. }]) {
+            if entries
+                .iter()
+                .any(|entry| matches!(entry, JournalEntry::ApprovalRequested { .. }))
+            {
+                assert!(matches!(entries, [
+                    JournalEntry::ToolCallPrepared { item_id, .. },
+                    JournalEntry::ApprovalRequested { item_id: requested, .. }
+                ] if item_id == requested));
                 assert!(gate.pending_count() > 0);
             }
             Ok(())
@@ -472,16 +549,28 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
     }
 
     let mut allowed = allow.start(
-        Arc::new(allow.runner(TestTool::immediate(true), gate.clone())),
+        Arc::new(allow.runner(
+            TestTool::immediate(ToolAction::Create {
+                path: "/workspace/new".into(),
+            }),
+            gate.clone(),
+        )),
         "shared",
         CancellationToken::new(),
     );
     let mut denied = deny.start(
-        Arc::new(deny.runner(TestTool::immediate(true), gate.clone())),
+        Arc::new(deny.runner(TestTool::modify(), gate.clone())),
         "shared",
         CancellationToken::new(),
     );
     let allow_request = allowed.approval().await;
+    assert_eq!(
+        project_snapshot(&allow.session, &allow.records().await)
+            .unwrap()
+            .pending_approval
+            .as_ref(),
+        Some(&allow_request)
+    );
     assert!(gate.resolve(&allow_request.approval_id, ApprovalDecision::AllowOnce));
     let deny_request = denied.approval().await;
     let reason = Some("workspace is read-only".into());
@@ -516,11 +605,14 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
     assert_tool_results(&allowed_events, &[("first", Some(preview()), succeeded())]);
     assert!(matches!(allowed_journal.as_slice(), [
         JournalEntry::TurnStarted { .. }, JournalEntry::ToolCallProposed { .. },
-        JournalEntry::ApprovalRequested { request },
+        JournalEntry::ToolCallPrepared { item_id: prepared, preview, .. },
+        JournalEntry::ApprovalRequested { turn_id, item_id: requested, approval_id: requested_id },
         JournalEntry::ApprovalResolved { approval_id, decision: ApprovalDecision::AllowOnce, .. },
         JournalEntry::ToolExecutionStarted { .. },
         JournalEntry::ToolExecutionFinished { outcome, .. }, JournalEntry::TurnFinished { .. }
-    ] if request == &allow_request && approval_id == &request.approval_id && outcome == &succeeded()));
+    ] if turn_id == &allow_request.turn_id && prepared == &allow_request.item_id && requested == prepared
+        && preview == &allow_request.preview && requested_id == &allow_request.approval_id
+        && approval_id == requested_id && outcome == &succeeded()));
 
     let denied_outcome = ToolCallOutcome::Denied {
         reason: reason.clone(),
@@ -531,11 +623,14 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
     );
     assert!(matches!(denied_journal.as_slice(), [
         JournalEntry::TurnStarted { .. }, JournalEntry::ToolCallProposed { .. },
-        JournalEntry::ApprovalRequested { request },
+        JournalEntry::ToolCallPrepared { item_id: prepared, preview, .. },
+        JournalEntry::ApprovalRequested { turn_id, item_id: requested, approval_id: requested_id },
         JournalEntry::ApprovalResolved { approval_id, decision: ApprovalDecision::Deny { reason: recorded }, .. },
         JournalEntry::ToolExecutionFinished { outcome, .. }, JournalEntry::TurnFinished { .. }
-    ] if request == &deny_request && approval_id == &request.approval_id && recorded == &reason && outcome == &denied_outcome));
-    assert_eq!(deny.store.batches.lock().unwrap()[3], denied_journal[3..5]);
+    ] if turn_id == &deny_request.turn_id && prepared == &deny_request.item_id && requested == prepared
+        && preview == &deny_request.preview && requested_id == &deny_request.approval_id
+        && approval_id == requested_id && recorded == &reason && outcome == &denied_outcome));
+    assert_eq!(deny.store.batches.lock().unwrap()[3], denied_journal[4..6]);
     assert!(
         matches!(deny.provider.requests.lock().unwrap()[1].messages.last(),
         Some(ChatMessage::ToolResult { tool_call_id, outcome, .. })
@@ -546,7 +641,7 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
 #[tokio::test]
 async fn preparing_cancellation_never_requests_a_model_stream() {
     let fixture = Fixture::new("session", []).await;
-    let runner = Arc::new(fixture.runner(TestTool::immediate(false), Arc::new(YoloApproveGate)));
+    let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let events = fixture
@@ -578,12 +673,12 @@ async fn preparing_cancellation_never_requests_a_model_stream() {
 
 #[tokio::test]
 async fn streaming_cancellation_discards_partial_text_and_tool_proposals() {
-    let (tx, rx) = mpsc::channel(2);
-    tx.try_send(Ok(proposal("first"))).unwrap();
-    tx.try_send(Ok(ModelEvent::TextDelta("partial".into())))
+    let (model_event_tx, model_event_rx) = mpsc::channel(2);
+    model_event_tx.try_send(Ok(proposal("first"))).unwrap();
+    model_event_tx.try_send(Ok(ModelEvent::TextDelta("partial".into())))
         .unwrap();
-    let fixture = Fixture::new("session", [rx]).await;
-    let runner = Arc::new(fixture.runner(TestTool::immediate(false), Arc::new(YoloApproveGate)));
+    let fixture = Fixture::new("session", [model_event_rx]).await;
+    let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
     let cancel = CancellationToken::new();
     let mut turn = fixture.start(runner, "turn", cancel.clone());
     assert!(
@@ -593,7 +688,12 @@ async fn streaming_cancellation_discards_partial_text_and_tool_proposals() {
     cancel.cancel();
     let events = turn.complete(TurnOutcome::Cancelled).await;
     assert_cancelled(&events);
-    assert!(tx.is_closed());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::AssistantMessageCommitted { .. }))
+    );
+    assert!(model_event_tx.is_closed());
     let journal = fixture.assert_closed("turn", TurnOutcome::Cancelled).await;
     assert!(matches!(
         journal.as_slice(),
@@ -602,6 +702,74 @@ async fn streaming_cancellation_discards_partial_text_and_tool_proposals() {
             JournalEntry::TurnFinished { .. }
         ]
     ));
+}
+
+#[tokio::test]
+async fn streaming_cancellation_preserves_the_previous_model_step() {
+    let (model_event_tx, model_event_rx) = mpsc::channel(3);
+    model_event_tx.try_send(Ok(proposal("second"))).unwrap();
+    for delta in ["partial", " draft"] {
+        model_event_tx.try_send(Ok(ModelEvent::TextDelta(delta.into())))
+            .unwrap();
+    }
+    let fixture = Fixture::new(
+        "session",
+        [
+            model_stream(
+                [ModelEvent::TextDelta("checking".into()), proposal("first")],
+                StopReason::ToolUse,
+            ),
+            model_event_rx,
+        ],
+    )
+    .await;
+    let turn_id = TurnId::from("turn");
+    let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
+    let cancel = CancellationToken::new();
+    let mut turn = fixture.start(runner, turn_id.as_str(), cancel.clone());
+    turn.until(|event| matches!(event, Event::TextDelta { delta, .. } if delta == " draft"))
+        .await;
+
+    let mut projector = SnapshotProjector::new(&fixture.session);
+    for event in &turn.events {
+        projector.apply_event(Some(&turn_id), event);
+    }
+    assert_eq!(
+        projector.snapshot().assistant_draft,
+        Some(AssistantDraft {
+            item_id: "turn:item-4".into(),
+            text: "partial draft".into(),
+        })
+    );
+    let retained_items = projector.snapshot().items.clone();
+    assert!(
+        matches!(&retained_items[1], Item::AssistantMessage { id, text, .. }
+        if id.as_str() == "turn:item-2" && text == "checking")
+    );
+    assert_eq!(retained_items.len(), 3);
+    let consumed = turn.events.len();
+    cancel.cancel();
+    let events = turn.complete(TurnOutcome::Cancelled).await;
+    assert_cancelled(&events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, Event::AssistantMessageCommitted { .. }))
+            .count(),
+        1
+    );
+    for event in &events[consumed..] {
+        projector.apply_event(Some(&turn_id), event);
+    }
+    assert_eq!(projector.snapshot().assistant_draft, None);
+    assert_eq!(projector.snapshot().items, retained_items);
+    assert_eq!(
+        projector.into_snapshot(),
+        project_snapshot(&fixture.session, &fixture.records().await).unwrap()
+    );
+    fixture
+        .assert_closed(turn_id.as_str(), TurnOutcome::Cancelled)
+        .await;
 }
 
 #[tokio::test]
@@ -641,6 +809,7 @@ async fn prepare_cancellation_awaits_cleanup_and_preserves_real_errors() {
             &journal,
             &[first_outcome, ToolCallOutcome::CancelledBeforeExecution],
             None,
+            None,
         );
     }
 }
@@ -649,13 +818,21 @@ async fn prepare_cancellation_awaits_cleanup_and_preserves_real_errors() {
 async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch() {
     let fixture = Fixture::new("session", [tools(&["first", "second", "third"])]).await;
     let gate = Arc::new(InteractiveApprovalGate::new());
-    let runner = Arc::new(fixture.runner(TestTool::immediate(true), gate.clone()));
+    let runner = Arc::new(fixture.runner(
+        TestTool::immediate(ToolAction::Shell {
+            cwd: "/workspace".into(),
+            command: "pwd".into(),
+        }),
+        gate.clone(),
+    ));
     let cancel = CancellationToken::new();
     let mut turn = fixture.start(runner, "turn", cancel.clone());
     let request = turn.approval().await;
     assert_eq!(gate.pending_count(), 1);
     assert_eq!(
-        project_snapshot(&fixture.session, &fixture.records().await).pending_approval,
+        project_snapshot(&fixture.session, &fixture.records().await)
+            .unwrap()
+            .pending_approval,
         Some(request.clone())
     );
     cancel.cancel();
@@ -676,6 +853,7 @@ async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch()
         &journal,
         &[before.clone(), before.clone(), before.clone()],
         None,
+        None,
     );
     assert_tool_results(
         &events,
@@ -691,7 +869,7 @@ async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch()
 async fn cancellation_during_denial_write_preserves_the_denial() {
     let fixture = Fixture::new("session", [tools(&["first", "second"])]).await;
     let gate = Arc::new(InteractiveApprovalGate::new());
-    let runner = Arc::new(fixture.runner(TestTool::immediate(true), gate.clone()));
+    let runner = Arc::new(fixture.runner(TestTool::modify(), gate.clone()));
     let cancel = CancellationToken::new();
     let cancel_on_write = cancel.clone();
     *fixture.store.check_append.lock().unwrap() = Some(Box::new(move |entries| {
@@ -724,9 +902,9 @@ async fn cancellation_during_denial_write_preserves_the_denial() {
     let before = ToolCallOutcome::CancelledBeforeExecution;
     assert_eq!(
         &batches[3..],
-        &[journal[4..6].to_vec(), journal[6..].to_vec()]
+        &[journal[5..7].to_vec(), journal[7..].to_vec()]
     );
-    assert!(matches!(&journal[4..], [
+    assert!(matches!(&journal[5..], [
         JournalEntry::ApprovalResolved { item_id, .. },
         JournalEntry::ToolExecutionFinished { item_id: denied_id, outcome: denied_outcome, .. },
         JournalEntry::ToolExecutionFinished { outcome: ToolCallOutcome::CancelledBeforeExecution, .. },
@@ -851,6 +1029,7 @@ async fn running_tool_cancellation_preserves_cooperative_exit_or_completed_outpu
             &journal,
             &[expected.clone(), before.clone(), before.clone()],
             None,
+            None,
         );
         assert_tool_results(
             &events,
@@ -894,11 +1073,53 @@ impl ApprovalGate for BrokenGate {
     }
 }
 
+struct CancellingGate(CancellationToken);
+
+impl ApprovalGate for CancellingGate {
+    fn request(&self, _: ApprovalRequest) -> Result<PendingApproval, CoreError> {
+        self.0.cancel();
+        Err(CoreError::Cancelled)
+    }
+}
+
+#[tokio::test]
+async fn cancellation_before_intent_commits_the_prepared_preview_with_the_result() {
+    let fixture = Fixture::new("session", [tools(&["first", "second"])]).await;
+    let cancel = CancellationToken::new();
+    let gate = Arc::new(CancellingGate(cancel.clone()));
+    let runner = Arc::new(fixture.runner(TestTool::modify(), gate));
+    let events = fixture
+        .start(runner, "turn", cancel)
+        .complete(TurnOutcome::Cancelled)
+        .await;
+    assert_cancelled(&events);
+    let journal = fixture.assert_closed("turn", TurnOutcome::Cancelled).await;
+    let before = ToolCallOutcome::CancelledBeforeExecution;
+    assert_final_batch(
+        &fixture,
+        &journal,
+        &[before.clone(), before.clone()],
+        None,
+        Some(preview()),
+    );
+    assert_tool_results(
+        &events,
+        &[
+            ("first", Some(preview()), before.clone()),
+            ("second", None, before),
+        ],
+    );
+    assert!(!journal.iter().any(|entry| matches!(
+        entry,
+        JournalEntry::ApprovalRequested { .. } | JournalEntry::ToolExecutionStarted { .. }
+    )));
+}
+
 #[tokio::test]
 async fn invalid_history_finishes_the_started_turn_as_failed() {
     let fixture = Fixture::new("session", []).await;
     let runner = Arc::new(fixture.runner_with_context(
-        TestTool::immediate(false),
+        TestTool::read(),
         Arc::new(YoloApproveGate),
         Arc::new(InvalidHistory),
     ));
@@ -907,7 +1128,7 @@ async fn invalid_history_finishes_the_started_turn_as_failed() {
         .complete(TurnOutcome::Failed)
         .await;
     let journal = fixture.assert_closed("turn", TurnOutcome::Failed).await;
-    assert_final_batch(&fixture, &journal, &[], Some("invalid_history"));
+    assert_final_batch(&fixture, &journal, &[], Some("invalid_history"), None);
     assert!(matches!(events.as_slice(), [
         Event::TurnStarted { .. }, Event::ErrorRaised { error, .. }, Event::TurnFinished { .. }
     ] if error.code == "invalid_history"));
@@ -916,12 +1137,24 @@ async fn invalid_history_finishes_the_started_turn_as_failed() {
 
 #[tokio::test]
 async fn approval_registration_failure_pairs_proposals_before_publishing_failure() {
-    let fixture = Fixture::new("session", [tools(&["first", "second"])]).await;
-    let runner = Arc::new(fixture.runner(TestTool::immediate(true), Arc::new(BrokenGate)));
+    let fixture = Fixture::new(
+        "session",
+        [model_stream(
+            [
+                ModelEvent::TextDelta("checking".into()),
+                proposal("first"),
+                proposal("second"),
+            ],
+            StopReason::ToolUse,
+        )],
+    )
+    .await;
+    let runner = Arc::new(fixture.runner(TestTool::modify(), Arc::new(BrokenGate)));
     let events = fixture
         .start(runner, "turn", CancellationToken::new())
         .complete(TurnOutcome::Failed)
         .await;
+    fixture.assert_projection(&"turn".into(), &events).await;
     let journal = fixture.assert_closed("turn", TurnOutcome::Failed).await;
     let before = ToolCallOutcome::CancelledBeforeExecution;
     assert_final_batch(
@@ -929,6 +1162,7 @@ async fn approval_registration_failure_pairs_proposals_before_publishing_failure
         &journal,
         &[before.clone(), before.clone()],
         Some("approval"),
+        Some(preview()),
     );
     assert_tool_results(
         &events,
@@ -955,19 +1189,25 @@ async fn failed_approval_write_unregisters_without_publishing_uncommitted_events
     let gate = Arc::new(InteractiveApprovalGate::new());
     let gate_check = gate.clone();
     *fixture.store.check_append.lock().unwrap() = Some(Box::new(move |entries| {
-        if matches!(entries, [JournalEntry::ApprovalRequested { .. }]) {
+        if matches!(
+            entries,
+            [
+                JournalEntry::ToolCallPrepared { .. },
+                JournalEntry::ApprovalRequested { .. }
+            ]
+        ) {
             assert_eq!(gate_check.pending_count(), 1);
             return Err(CoreError::Store("injected write error".into()));
         }
         Ok(())
     }));
-    let runner = Arc::new(fixture.runner(TestTool::immediate(true), gate.clone()));
+    let runner = Arc::new(fixture.runner(TestTool::modify(), gate.clone()));
     let mut turn = fixture.start(runner, "turn", CancellationToken::new());
     assert!(
         matches!(turn.task.await.unwrap(), Err(CoreError::Store(message)) if message == "injected write error")
     );
     assert_eq!(gate.pending_count(), 0);
-    while let Some(event) = turn.rx.recv().await {
+    while let Some(event) = turn.event_rx.recv().await {
         assert!(!matches!(
             event,
             Event::ApprovalRequested { .. }
@@ -982,4 +1222,47 @@ async fn failed_approval_write_unregisters_without_publishing_uncommitted_events
         ));
     }
     assert_eq!(fixture.records().await.len(), 2);
+}
+
+#[tokio::test]
+async fn failed_model_batch_write_does_not_publish_the_assistant_commit() {
+    for stop_reason in [StopReason::EndTurn, StopReason::ToolUse] {
+        let mut events = vec![ModelEvent::TextDelta("draft".into())];
+        if stop_reason == StopReason::ToolUse {
+            events.push(proposal("first"));
+        }
+        let fixture = Fixture::new("session", [model_stream(events, stop_reason)]).await;
+        *fixture.store.check_append.lock().unwrap() = Some(Box::new(|entries| {
+            if matches!(
+                entries.first(),
+                Some(JournalEntry::AssistantMessageCommitted { .. })
+            ) {
+                return Err(CoreError::Store("injected model batch write error".into()));
+            }
+            Ok(())
+        }));
+        let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
+        let mut turn = fixture.start(runner, "turn", CancellationToken::new());
+        assert!(
+            matches!(turn.task.await.unwrap(), Err(CoreError::Store(message))
+            if message == "injected model batch write error")
+        );
+        let mut events = Vec::new();
+        while let Some(event) = turn.event_rx.recv().await {
+            events.push(event);
+        }
+        assert!(matches!(events.as_slice(), [
+            Event::TurnStarted { .. },
+            Event::TurnPhaseChanged { phase: TurnPhase::Streaming },
+            Event::TextDelta { delta, .. }
+        ] if delta == "draft"));
+        let records = fixture.records().await;
+        assert!(matches!(
+            records.as_slice(),
+            [JournalRecord {
+                entry: JournalEntry::TurnStarted { .. },
+                ..
+            }]
+        ));
+    }
 }

@@ -211,6 +211,10 @@ fn every_event_roundtrips_in_an_envelope() {
         json!({"type": "turn_phase_changed", "phase": "streaming"}),
         json!({"type": "text_delta", "item_id": "i1", "delta": "你好"}),
         json!({
+            "type": "assistant_message_committed", "item_id": "i1", "text": "你好",
+            "opaque_blocks": [opaque_block_json()]
+        }),
+        json!({
             "type": "tool_call_updated", "item_id": "i2", "tool_call_id": "tc1",
             "tool_name": "replace_text", "preview": null, "status": {"type": "running"}
         }),
@@ -274,6 +278,7 @@ fn session_items_and_full_snapshot_roundtrip() {
         "active_turn": {"id": "t1", "phase": "awaiting_approval"},
         "last_turn": {"id": "t0", "outcome": "completed"},
         "items": items,
-        "pending_approval": request
+        "pending_approval": request,
+        "assistant_draft": {"item_id": "i5", "text": "Continuing…"}
     }));
 }

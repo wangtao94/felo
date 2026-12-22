@@ -11,7 +11,7 @@ mod types;
 pub use command::{ApprovalDecision, Command};
 pub use event::{Event, EventEnvelope};
 pub use ids::{ApprovalId, CommandId, ItemId, SessionId, ToolCallId, TurnId};
-pub use snapshot::{Item, SessionSnapshot};
+pub use snapshot::{AssistantDraft, Item, SessionSnapshot};
 pub use types::{
     ActiveTurn, ApprovalRequest, ErrorInfo, FinishedTurn, OpaqueBlock, TokenUsage, ToolCallOutcome,
     ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,

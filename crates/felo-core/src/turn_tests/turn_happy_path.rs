@@ -4,20 +4,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use async_trait::async_trait;
-use felo_core::{
+use crate::{
     ApprovalGate, ChatMessage, CoreError, FullHistoryContextBuilder, InMemorySessionStore,
     JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     PendingApproval, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
-    StaticToolProvider, StopReason, Tool, ToolContext, ToolError, ToolSpec, TurnRunner,
-    YoloApproveGate,
+    SnapshotProjector, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
+    ToolSpec, YoloApproveGate,
+    approval::PermissionEvaluator,
     felo_protocol::{
-        ApprovalDecision, ApprovalRequest, ErrorInfo, Event, FinishedTurn, Item, OpaqueBlock,
-        SessionId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview,
-        TurnOutcome, TurnPhase,
+        ApprovalDecision, ApprovalRequest, AssistantDraft, ErrorInfo, Event, FinishedTurn, Item,
+        OpaqueBlock, SessionId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+        ToolPreview, TurnId, TurnOutcome, TurnPhase,
     },
     project_snapshot,
+    turn::TurnRunner,
 };
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -58,7 +60,7 @@ impl ModelProvider for FakeProvider {
 
 struct FakeTool {
     name: &'static str,
-    needs_approval: bool,
+    action: ToolAction,
     store: Arc<RecordingStore>,
 }
 
@@ -86,7 +88,7 @@ impl Tool for FakeTool {
         let store = self.store.clone();
         Ok(PreparedToolCall::new(
             preview(self.name),
-            self.needs_approval,
+            self.action.clone(),
             move |_| async move {
                 let records = store.load_journal(&"session".into()).await.unwrap();
                 let JournalEntry::ToolExecutionStarted { turn_id, item_id } =
@@ -205,12 +207,30 @@ impl Fixture {
         }
     }
 
-    fn tool(&self, name: &'static str, needs_approval: bool) -> Arc<dyn Tool> {
+    fn tool(&self, name: &'static str, action: ToolAction) -> Arc<dyn Tool> {
         Arc::new(FakeTool {
             name,
-            needs_approval,
+            action,
             store: self.store.clone(),
         })
+    }
+
+    fn read_tool(&self, name: &'static str) -> Arc<dyn Tool> {
+        self.tool(
+            name,
+            ToolAction::Read {
+                path: "/workspace/file".into(),
+            },
+        )
+    }
+
+    fn modify_tool(&self, name: &'static str) -> Arc<dyn Tool> {
+        self.tool(
+            name,
+            ToolAction::Modify {
+                path: "/workspace/file".into(),
+            },
+        )
     }
 
     fn runner(&self, tools: Vec<Arc<dyn Tool>>) -> TurnRunner {
@@ -246,7 +266,7 @@ impl Fixture {
                 &self.session.id,
                 "turn".into(),
                 "hello".into(),
-                &event_tx,
+                &|event| event_tx.send(event).unwrap(),
                 CancellationToken::new(),
             )
             .await
@@ -257,7 +277,35 @@ impl Fixture {
             events.push(event);
         }
         let records = self.store.load_journal(&self.session.id).await.unwrap();
-        let snapshot = project_snapshot(&self.session, &records);
+        let snapshot = project_snapshot(&self.session, &records).unwrap();
+        let turn_id = TurnId::from("turn");
+        let mut projector = SnapshotProjector::new(&self.session);
+        for event in &events {
+            projector.apply_event(Some(&turn_id), event);
+            if let Event::ApprovalRequested { request } = event {
+                let index = records.iter().position(|record| matches!(&record.entry,
+                    JournalEntry::ApprovalRequested { approval_id, .. } if approval_id == &request.approval_id
+                )).expect("expected committed approval request");
+                let awaiting = project_snapshot(&self.session, &records[..=index]).unwrap();
+                assert_eq!(awaiting.pending_approval.as_ref(), Some(request));
+                assert_eq!(projector.snapshot(), &awaiting);
+            }
+        }
+        assert_eq!(projector.into_snapshot(), snapshot);
+        for item in &snapshot.items {
+            if let Item::ToolCall { id, preview, .. } = item {
+                assert_eq!(
+                    records
+                        .iter()
+                        .filter(|record| matches!(&record.entry,
+                            JournalEntry::ToolCallPrepared { item_id, .. } if item_id == id
+                        ))
+                        .count(),
+                    usize::from(preview.is_some()),
+                    "{id}"
+                );
+            }
+        }
         assert_eq!(snapshot.active_turn, None);
         assert_eq!(snapshot.pending_approval, None);
         assert_eq!(
@@ -286,6 +334,14 @@ fn delta(id: &str, text: &str) -> Event {
     }
 }
 
+fn committed(item: &str, text: &str, opaque_blocks: Vec<OpaqueBlock>) -> Event {
+    Event::AssistantMessageCommitted {
+        item_id: item.into(),
+        text: text.into(),
+        opaque_blocks,
+    }
+}
+
 #[tokio::test]
 async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
     let usage = TokenUsage {
@@ -305,6 +361,22 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
     let (outcome, events, journal) = fixture.run(fixture.runner(vec![])).await;
     assert_eq!(outcome, TurnOutcome::Completed);
     fixture.assert_batches(&[&journal[..1], &journal[1..2], &journal[2..]]);
+    let mut projector = SnapshotProjector::new(&fixture.session);
+    let turn_id = TurnId::from("turn");
+    for event in &events[..2] {
+        projector.apply_event(Some(&turn_id), event);
+    }
+    for (event, text) in events[2..4].iter().zip(["one", "one two"]) {
+        projector.apply_event(Some(&turn_id), event);
+        assert_eq!(
+            projector.snapshot().assistant_draft,
+            Some(AssistantDraft {
+                item_id: "turn:item-2".into(),
+                text: text.into(),
+            })
+        );
+        assert_eq!(projector.snapshot().items.len(), 1);
+    }
     assert_eq!(
         events,
         [
@@ -318,6 +390,7 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
             Event::UsageUpdated {
                 usage: usage.clone()
             },
+            committed("turn:item-2", "one two", vec![]),
             Event::TurnFinished { outcome },
         ]
     );
@@ -351,6 +424,7 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
 async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
     let read = call("read-1", "z-read");
     let write = call("write-1", "a-write");
+    let denied = call("denied", "a-write");
     let opaque = OpaqueBlock {
         provider: "fake".into(),
         schema_version: 1,
@@ -367,34 +441,43 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
             StopReason::ToolUse,
         ),
         response(
+            [
+                ModelEvent::OpaqueBlock(opaque.clone()),
+                ModelEvent::ToolCallComplete(denied.clone()),
+            ],
+            StopReason::ToolUse,
+        ),
+        response(
             [ModelEvent::TextDelta("all done".into())],
             StopReason::EndTurn,
         ),
     ])
     .await;
-    let read_tool = fixture.tool("z-read", false);
-    let write_tool = fixture.tool("a-write", true);
+    let read_tool = fixture.read_tool("z-read");
+    let write_tool = fixture.modify_tool("a-write");
     let expected_specs = [write_tool.spec(), read_tool.spec()];
     let runner = fixture
-        .runner(vec![read_tool, write_tool])
+        .runner_with_gate(vec![read_tool, write_tool], Arc::new(DenyGate("denied")))
         .with_system_prompt("test prompt");
     let (outcome, events, journal) = fixture.run(runner).await;
     assert_eq!(outcome, TurnOutcome::Completed);
     fixture.assert_batches(&[
         &journal[..1],
         &journal[1..4],
-        &journal[4..5],
-        &journal[5..6],
+        &journal[4..6],
         &journal[6..7],
         &journal[7..9],
-        &journal[9..10],
-        &journal[10..],
+        &journal[9..11],
+        &journal[11..12],
+        &journal[12..14],
+        &journal[14..16],
+        &journal[16..18],
+        &journal[18..],
     ]);
-    let JournalEntry::ApprovalRequested { request } = &journal[6] else {
+    let JournalEntry::ApprovalRequested { approval_id, .. } = &journal[8] else {
         panic!("expected approval request");
     };
-    let sequence = request
-        .approval_id
+    let sequence = approval_id
         .as_str()
         .strip_prefix("session:turn:approval-")
         .unwrap()
@@ -402,13 +485,23 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
         .unwrap();
     assert!(sequence > 0);
     let approval = ApprovalRequest {
-        approval_id: request.approval_id.clone(),
+        approval_id: approval_id.clone(),
         turn_id: "turn".into(),
         item_id: "turn:item-4".into(),
         tool_call_id: write.id.clone(),
         tool_name: write.name.clone(),
         preview: preview(&write.name),
     };
+    let JournalEntry::ApprovalRequested { approval_id, .. } = &journal[15] else {
+        panic!("expected second approval request");
+    };
+    let denied_approval = ApprovalRequest {
+        approval_id: approval_id.clone(),
+        item_id: "turn:item-6".into(),
+        tool_call_id: denied.id.clone(),
+        ..approval.clone()
+    };
+    let denied_result = ToolCallOutcome::Denied { reason: None };
     let read_result = ToolCallOutcome::Succeeded {
         output: output("read-1"),
     };
@@ -418,22 +511,40 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
     assert!(matches!(journal.as_slice(), [
         JournalEntry::TurnStarted { .. },
         JournalEntry::AssistantMessageCommitted { .. },
-        JournalEntry::ToolCallProposed { item_id: read_item, tool_call_id: read_proposed, preview: None, .. },
-        JournalEntry::ToolCallProposed { item_id: write_item, tool_call_id: write_proposed, preview: None, .. },
+        JournalEntry::ToolCallProposed { item_id: read_item, tool_call_id: read_proposed, .. },
+        JournalEntry::ToolCallProposed { item_id: write_item, tool_call_id: write_proposed, .. },
+        JournalEntry::ToolCallPrepared { item_id: read_prepared, preview: read_preview, .. },
         JournalEntry::ToolExecutionStarted { item_id: read_start, .. },
         JournalEntry::ToolExecutionFinished { item_id: read_finish, outcome: first_result, .. },
-        JournalEntry::ApprovalRequested { request },
+        JournalEntry::ToolCallPrepared { item_id: write_prepared, preview: write_preview, .. },
+        JournalEntry::ApprovalRequested { item_id: requested, approval_id: requested_id, .. },
         JournalEntry::ApprovalResolved { approval_id, item_id: resolved, decision: ApprovalDecision::AllowOnce, .. },
         JournalEntry::ToolExecutionStarted { item_id: write_start, .. },
         JournalEntry::ToolExecutionFinished { item_id: write_finish, outcome: second_result, .. },
+        JournalEntry::AssistantMessageCommitted { item_id: opaque_item, text: opaque_text, opaque_blocks, .. },
+        JournalEntry::ToolCallProposed { item_id: denied_item, tool_call_id: denied_id, .. },
+        JournalEntry::ToolCallPrepared { item_id: denied_prepared, preview: denied_preview, .. },
+        JournalEntry::ApprovalRequested { item_id: denied_requested, approval_id: denied_request_id, .. },
+        JournalEntry::ApprovalResolved { item_id: denied_resolved, approval_id: denied_resolution_id, decision: ApprovalDecision::Deny { reason: None }, .. },
+        JournalEntry::ToolExecutionFinished { item_id: denied_finished, outcome: third_result, .. },
         JournalEntry::AssistantMessageCommitted { item_id, text, .. },
         JournalEntry::TurnFinished { outcome: TurnOutcome::Completed, .. }
     ] if read_item.as_str() == "turn:item-3" && write_item.as_str() == "turn:item-4"
         && read_proposed == &read.id && read_start == read_item && read_finish == read_item
         && write_proposed == &write.id && write_start == write_item && write_finish == write_item
-        && request == &approval && approval_id == &approval.approval_id && resolved == write_item
+        && read_prepared == read_item && read_preview == &preview(&read.name)
+        && write_prepared == write_item && write_preview == &approval.preview
+        && requested == write_item && requested_id == &approval.approval_id
+        && approval_id == &approval.approval_id && resolved == write_item
         && first_result == &read_result && second_result == &write_result
-        && item_id.as_str() == "turn:item-5" && text == "all done"));
+        && opaque_item.as_str() == "turn:item-5" && opaque_text.is_empty()
+        && opaque_blocks == std::slice::from_ref(&opaque)
+        && denied_item == &denied_approval.item_id && denied_id == &denied.id
+        && denied_prepared == denied_item && denied_preview == &denied_approval.preview
+        && denied_requested == denied_item && denied_request_id == &denied_approval.approval_id
+        && denied_resolved == denied_item && denied_resolution_id == denied_request_id
+        && denied_finished == denied_item && third_result == &denied_result
+        && item_id.as_str() == "turn:item-7" && text == "all done"));
     let update = |item_id: &str, call: &ProposedToolCall, preview, status| Event::ToolCallUpdated {
         item_id: item_id.into(),
         tool_call_id: call.id.clone(),
@@ -452,6 +563,7 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
             },
             phase(TurnPhase::Streaming),
             delta("turn:item-2", "checking"),
+            committed("turn:item-2", "checking", vec![opaque.clone()]),
             update(read_item, &read, None, ToolCallStatus::Pending),
             update(write_item, &write, None, ToolCallStatus::Pending),
             phase(TurnPhase::RunningTool),
@@ -494,12 +606,35 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
             ),
             phase(TurnPhase::Preparing),
             phase(TurnPhase::Streaming),
-            delta("turn:item-5", "all done"),
+            committed("turn:item-5", "", vec![opaque.clone()]),
+            update("turn:item-6", &denied, None, ToolCallStatus::Pending),
+            phase(TurnPhase::AwaitingApproval),
+            update(
+                "turn:item-6",
+                &denied,
+                Some(preview(&denied.name)),
+                ToolCallStatus::AwaitingApproval
+            ),
+            Event::ApprovalRequested {
+                request: denied_approval
+            },
+            update(
+                "turn:item-6",
+                &denied,
+                Some(preview(&denied.name)),
+                ToolCallStatus::Finished {
+                    outcome: denied_result.clone()
+                }
+            ),
+            phase(TurnPhase::Preparing),
+            phase(TurnPhase::Streaming),
+            delta("turn:item-7", "all done"),
+            committed("turn:item-7", "all done", vec![]),
             Event::TurnFinished { outcome },
         ]
     );
     let requests = fixture.provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for request in requests.iter() {
         assert_eq!(request.model, "fake-model");
         assert_eq!(request.system_prompt.as_deref(), Some("test prompt"));
@@ -514,7 +649,7 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
             ChatMessage::Assistant {
                 text: "checking".into(),
                 tool_calls: vec![read.clone(), write.clone()],
-                opaque_blocks: vec![opaque]
+                opaque_blocks: vec![opaque.clone()]
             },
             ChatMessage::ToolResult {
                 tool_call_id: read.id,
@@ -525,6 +660,22 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
                 tool_call_id: write.id,
                 tool_name: write.name,
                 outcome: write_result
+            },
+        ]
+    );
+    assert_eq!(requests[2].messages[..4], requests[1].messages);
+    assert_eq!(
+        requests[2].messages[4..],
+        [
+            ChatMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![denied.clone()],
+                opaque_blocks: vec![opaque],
+            },
+            ChatMessage::ToolResult {
+                tool_call_id: denied.id,
+                tool_name: denied.name,
+                outcome: denied_result,
             },
         ]
     );
@@ -551,7 +702,7 @@ async fn model_receives_tool_errors_and_can_complete_the_turn() {
     ])
     .await;
     let (outcome, events, journal) = fixture
-        .run(fixture.runner(vec![fixture.tool("echo", false)]))
+        .run(fixture.runner(vec![fixture.read_tool("echo")]))
         .await;
     assert_eq!(outcome, TurnOutcome::Completed);
     let requests = fixture.provider.requests.lock().unwrap();
@@ -631,7 +782,7 @@ async fn model_receives_tool_errors_and_can_complete_the_turn() {
 async fn assert_model_failure(script: Script, error: ErrorInfo, partial: bool) {
     let fixture = Fixture::new([script]).await;
     let (outcome, events, journal) = fixture
-        .run(fixture.runner(vec![fixture.tool("echo", false)]))
+        .run(fixture.runner(vec![fixture.read_tool("echo")]))
         .await;
     assert_eq!(outcome, TurnOutcome::Failed);
     let item_id = Some(
@@ -768,13 +919,16 @@ async fn invalid_tool_call_ids_discard_the_entire_batch() {
     }
 }
 
-struct DenyGate;
+struct DenyGate(&'static str);
 
 impl ApprovalGate for DenyGate {
-    fn request(&self, _: ApprovalRequest) -> Result<PendingApproval, CoreError> {
-        Ok(PendingApproval::immediate(ApprovalDecision::Deny {
-            reason: None,
-        }))
+    fn request(&self, request: ApprovalRequest) -> Result<PendingApproval, CoreError> {
+        let decision = if request.tool_call_id.as_str() == self.0 {
+            ApprovalDecision::Deny { reason: None }
+        } else {
+            ApprovalDecision::AllowOnce
+        };
+        Ok(PendingApproval::immediate(decision))
     }
 }
 
@@ -788,23 +942,27 @@ async fn approval_denial_commits_the_decision_and_result_together() {
         response([], StopReason::EndTurn),
     ])
     .await;
-    let runner = fixture.runner_with_gate(vec![fixture.tool("echo", true)], Arc::new(DenyGate));
+    let runner = fixture.runner_with_gate(
+        vec![fixture.modify_tool("echo")],
+        Arc::new(DenyGate("gated")),
+    );
     let (outcome, events, journal) = fixture.run(runner).await;
     assert_eq!(outcome, TurnOutcome::Completed);
     assert!(matches!(journal.as_slice(), [
         JournalEntry::TurnStarted { .. },
         JournalEntry::ToolCallProposed { item_id, .. },
-        JournalEntry::ApprovalRequested { request },
+        JournalEntry::ToolCallPrepared { item_id: prepared, preview: prepared_preview, .. },
+        JournalEntry::ApprovalRequested { item_id: requested, approval_id: requested_id, .. },
         JournalEntry::ApprovalResolved { item_id: resolved, approval_id, decision: ApprovalDecision::Deny { reason: None }, .. },
         JournalEntry::ToolExecutionFinished { item_id: finished, outcome: ToolCallOutcome::Denied { reason: None }, .. },
         JournalEntry::TurnFinished { outcome: TurnOutcome::Completed, .. },
-    ] if item_id == &request.item_id && resolved == item_id && finished == item_id && approval_id == &request.approval_id));
+    ] if prepared == item_id && prepared_preview == &preview("echo") && requested == item_id && resolved == item_id && finished == item_id && approval_id == requested_id));
     fixture.assert_batches(&[
         &journal[..1],
         &journal[1..2],
-        &journal[2..3],
-        &journal[3..5],
-        &journal[5..],
+        &journal[2..4],
+        &journal[4..6],
+        &journal[6..],
     ]);
     assert!(events.iter().any(|event| matches!(
         event,
@@ -820,6 +978,79 @@ async fn approval_denial_commits_the_decision_and_result_together() {
         Some(ChatMessage::ToolResult { tool_call_id, outcome: ToolCallOutcome::Denied { reason: None }, .. })
             if tool_call_id.as_str() == "gated")
     );
+}
+
+struct UnexpectedApprovalGate;
+
+impl ApprovalGate for UnexpectedApprovalGate {
+    fn request(&self, _: ApprovalRequest) -> Result<PendingApproval, CoreError> {
+        panic!("unexpected approval request");
+    }
+}
+
+async fn assert_policy_denial(gate: Arc<dyn ApprovalGate>) {
+    let proposed = call("gated", "write");
+    let fixture = Fixture::new([
+        response(
+            [ModelEvent::ToolCallComplete(proposed.clone())],
+            StopReason::ToolUse,
+        ),
+        response([], StopReason::EndTurn),
+    ])
+    .await;
+    let reason = "protected file";
+    let runner = fixture
+        .runner_with_gate(vec![fixture.modify_tool("write")], gate)
+        .with_permission_evaluator(PermissionEvaluator::deny_all(reason));
+    let (outcome, events, journal) = fixture.run(runner).await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+
+    let expected = ToolCallOutcome::Denied {
+        reason: Some(reason.into()),
+    };
+    let expected_preview = preview("write");
+    assert!(matches!(journal.as_slice(), [
+        JournalEntry::TurnStarted { .. },
+        JournalEntry::ToolCallProposed { item_id, .. },
+        JournalEntry::ToolCallPrepared { item_id: prepared, preview, .. },
+        JournalEntry::ToolExecutionFinished { item_id: finished, outcome, .. },
+        JournalEntry::TurnFinished { outcome: TurnOutcome::Completed, .. },
+    ] if item_id == prepared && item_id == finished && preview == &expected_preview && outcome == &expected));
+    fixture.assert_batches(&[&journal[..1], &journal[1..2], &journal[2..4], &journal[4..]]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ApprovalRequested { .. }))
+    );
+    assert!(events.contains(&Event::ToolCallUpdated {
+        item_id: "turn:item-2".into(),
+        tool_call_id: proposed.id.clone(),
+        tool_name: proposed.name.clone(),
+        preview: Some(expected_preview),
+        status: ToolCallStatus::Finished {
+            outcome: expected.clone(),
+        },
+    }));
+    let requests = fixture.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].messages.last(),
+        Some(&ChatMessage::ToolResult {
+            tool_call_id: proposed.id,
+            tool_name: proposed.name,
+            outcome: expected,
+        })
+    );
+}
+
+#[tokio::test]
+async fn policy_denial_commits_preview_and_result_without_requesting_approval() {
+    assert_policy_denial(Arc::new(UnexpectedApprovalGate)).await;
+}
+
+#[tokio::test]
+async fn yolo_gate_does_not_override_policy_denial() {
+    assert_policy_denial(Arc::new(YoloApproveGate)).await;
 }
 
 #[tokio::test]
@@ -841,8 +1072,8 @@ async fn reused_provider_call_id_keeps_each_steps_card_and_context_result() {
     .await;
     let (outcome, _, _) = fixture
         .run(fixture.runner(vec![
-            fixture.tool("read", true),
-            fixture.tool("write", true),
+            fixture.modify_tool("read"),
+            fixture.modify_tool("write"),
         ]))
         .await;
     assert_eq!(outcome, TurnOutcome::Completed);
@@ -858,7 +1089,7 @@ async fn reused_provider_call_id_keeps_each_steps_card_and_context_result() {
         .load_journal(&fixture.session.id)
         .await
         .unwrap();
-    let snapshot = project_snapshot(&fixture.session, &records);
+    let snapshot = project_snapshot(&fixture.session, &records).unwrap();
     assert_eq!(snapshot.items.len(), 3);
     let requests = fixture.provider.requests.lock().unwrap();
     let messages = &requests[2].messages;
@@ -910,7 +1141,10 @@ async fn step_limit_finishes_after_the_last_tool_result() {
     let (outcome, events, journal) = fixture
         .run(
             fixture
-                .runner(vec![fixture.tool("echo", false)])
+                .runner_with_gate(
+                    vec![fixture.read_tool("echo")],
+                    Arc::new(UnexpectedApprovalGate),
+                )
                 .with_max_steps(2),
         )
         .await;
@@ -925,15 +1159,17 @@ async fn step_limit_finishes_after_the_last_tool_result() {
     assert!(matches!(journal.as_slice(), [
         JournalEntry::TurnStarted { .. },
         JournalEntry::ToolCallProposed { item_id: first_proposed, tool_call_id: first_id, .. },
+        JournalEntry::ToolCallPrepared { item_id: first_prepared, .. },
         JournalEntry::ToolExecutionStarted { item_id: first_started, .. },
         JournalEntry::ToolExecutionFinished { item_id: first_finished, outcome: ToolCallOutcome::Succeeded { .. }, .. },
         JournalEntry::ToolCallProposed { item_id: second_proposed, tool_call_id: second_id, .. },
+        JournalEntry::ToolCallPrepared { item_id: second_prepared, .. },
         JournalEntry::ToolExecutionStarted { item_id: second_started, .. },
         JournalEntry::ToolExecutionFinished { item_id: second_finished, outcome: ToolCallOutcome::Succeeded { .. }, .. },
         JournalEntry::ErrorRecorded { item_id: Some(item_id), error: actual_error, .. },
         JournalEntry::TurnFinished { outcome: TurnOutcome::Failed, .. },
-    ] if first_id.as_str() == "first" && first_started == first_proposed && first_finished == first_proposed
-        && second_id.as_str() == "second" && second_started == second_proposed && second_finished == second_proposed
+    ] if first_id.as_str() == "first" && first_prepared == first_proposed && first_started == first_proposed && first_finished == first_proposed
+        && second_id.as_str() == "second" && second_prepared == second_proposed && second_started == second_proposed && second_finished == second_proposed
         && item_id.as_str() == "turn:item-4" && actual_error == &error));
     assert_eq!(
         events[events.len() - 3..],
@@ -959,7 +1195,7 @@ async fn unknown_session_returns_core_error_without_events() {
             &missing,
             "turn".into(),
             "hello".into(),
-            &event_tx,
+            &|event| event_tx.send(event).unwrap(),
             CancellationToken::new(),
         )
         .await;

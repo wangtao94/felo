@@ -29,8 +29,8 @@ felo/
 | 抽象边界 | 最小职责 | V1 实现 | V2 渐进演进方式 |
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；内部封装协议续传块 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | 新增 `OpenAiResponsesProvider`，Loop 零改动 |
-| `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、只读/需审批标记、有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | 6 个内置工具（含写入 sha256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点 |
-| `ApprovalGate` | 接收待执行工具的确定参数快照与预览，异步等待审批决定 | `InteractiveGate`（最简 `Allow / Deny`）+ `YoloApproveGate`（开发期开关） | 替换为带会话级窄范围记忆与 `DenyReason` 的策略实现 |
+| `Tool` / `ShellExecutor` | 声明 JSON Schema、参数/路径校验、动作意图（`ToolAction`）、预览与有界截断输出；`ShellExecutor` 隔离平台 Shell 与进程树清理 | 6 个内置工具（含写入 sha256 乐观锁）+ Unix/Windows `ShellExecutor` | 扩展 `apply_patch`、文件检查点 |
+| `ApprovalGate` | 接收权限裁决判为 `Ask` 的工具预览请求，异步等待人工审批决定（权限裁决由 `felo-core` 内部 `PermissionEvaluator` 消费 `PermissionInput { tool_name, action, workspace_root }` 输出 `PermissionVerdict::{Allow, Ask, Deny}`，严禁接触原始 JSON `Value`） | `InteractiveGate`（最简 `Allow / Deny`）+ `YoloApproveGate`（仅处理 `Ask`，不覆盖策略 `Deny`） | M3 按四段一维管线演进（硬安全约束/`plan` → 显式规则与会话窄授权 → 模式默认策略 → `dont_ask` 收敛），`ApprovalGate` 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、事件顺序追加、事务原子落盘与崩溃恢复 | `SqliteSessionStore`（基于共享底层 `SqliteDb` WAL 连接） | 未来新增其他持久域可共用 `SqliteDb` 但各自暴露独立小 Trait；配置类数据归 `Config` 文件不入库 |
 | `ContextBuilder` | 组装发给模型的输入（系统提示、项目根 `AGENTS.md`/`CLAUDE.md`、历史与本轮工具结果） | `FullHistoryContextBuilder`（+ 基础 token 统计） | 内部加入 `Compaction` 摘要与截断边界 |
 
@@ -40,8 +40,8 @@ felo/
 
 - **`Harness`（内部字段私有，启动即移交）**：多会话总运行时，持有 `SessionStore`、`ModelProvider`、`Tool` 注册表等资源。通过 **`Harness::builder()...spawn(rt) -> HarnessHandle`** 将自身所有权 `move` 进后台 Tokio 任务，外界永久无法直接访问或绕过它修改状态。
 - **组合根与渐进式 DI**：仅在宿主入口（M0–M1 为 `main.rs` 显式 Builder 构造注入，M2–M3 演进为读取 `config.toml` 的独立 `bootstrap` 模块）装配 5 个 Trait 实现并调用 `spawn()`；不引入运行时反射 DI 容器。
-- **`HarnessHandle`**：对外暴露的轻量 `Clone + Send + Sync` 控制句柄，是 CLI、未来 UI 前端（进程内直连或通过 `felo-server` 跨进程桥接）访问内核的唯一入口（`send(Command)` / `subscribe(session_id)`）。
-- **`TurnRunner`**：负责单次 Turn 的状态机推进。每个 Session 同时仅允许 **1 个活动 Turn**，V1 串行执行工具调用：
+- **`HarnessHandle`**：对外暴露的轻量 `Clone + Send + Sync` 控制句柄，是 CLI、未来 UI 前端（进程内直连或通过 `felo-server` 跨进程桥接）访问内核的唯一入口，提供会话管理（`create_session` / `list_sessions`）、命令受理（`send(Command)`）、带水位订阅（`subscribe(session_id)`）与优雅关闭（`shutdown`）。
+- **`TurnRunner`（内核私有 `pub(crate)`）**：负责单次 Turn 的状态机推进，不直接暴露给宿主；每个 Session 同时仅允许 **1 个活动 Turn**（由 `Harness` Actor 独占槽位统一保证互斥与任务监督），V1 串行执行工具调用：
 
 ```text
 [Session 空闲: active_turn = None]
@@ -52,29 +52,31 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
                 │
            (组装出完整工具调用)
                 ↓
-       参数校验 & ApprovalGate
-        ├─(只读/Allow)──→ RunningTool ──(落盘结果)──→ Preparing
-        ├─(需审批)──────→ AwaitingApproval ──(Allow)──→ RunningTool
-        └─(Deny)────────→ 落盘拒绝结果 ──────────────→ Preparing
+       参数校验 & PermissionEvaluator::evaluate(&PermissionInput)
+        ├─(Allow)────────→ RunningTool ──(落盘结果)──→ Preparing
+        ├─(Ask)──────────→ AwaitingApproval (ApprovalGate)
+        │                   ├─(Allow)──→ RunningTool
+        │                   └─(Deny)───→ 落盘拒绝结果 ──→ Preparing
+        └─(Deny)─────────→ 落盘拒绝结果（无审批事件）──→ Preparing
 
 任意活动阶段 ──(收到 Cancel)──→ Cancelling ──(清理流/审批/子进程)──→ TurnFinished(Cancelled) ──→ [Session 空闲]
 任意活动阶段 ──(不可恢复错误)─→ 清理并落盘 ───────────────────────→ TurnFinished(Failed)    ──→ [Session 空闲]
 ```
 
-- **对象归属分离**：会话是否空闲由 `SessionSnapshot.active_turn: Option<ActiveTurn>` 表达（同时保留 `last_turn: Option<FinishedTurn>` 与独立平铺的 `pending_approval: Option<ApprovalRequest>`）；活动中的 `TurnPhase`（5 个运行阶段）与已终结的 `TurnOutcome`（`Completed / Cancelled / Failed`）严格分离，编译期禁止非法组合。
+- **对象归属分离**：会话是否空闲由 `SessionSnapshot.active_turn: Option<ActiveTurn>` 表达（同时保留 `last_turn: Option<FinishedTurn>`、独立平铺的 `pending_approval: Option<ApprovalRequest>` 与当前模型步未提交正文草稿 `assistant_draft: Option<AssistantDraft>`）；活动中的 `TurnPhase`（5 个运行阶段）与已终结的 `TurnOutcome`（`Completed / Cancelled / Failed`）严格分离，已提交历史（`items`）与未提交草稿（`assistant_draft`）严格分离（回合取消/失败时仅丢弃草稿，不误删前序已提交正文），编译期禁止非法组合。
 
 - 模型流解码器必须组装出**完整的工具调用与合法 JSON 参数**后才触发校验与审批，半截分片不得触发执行。
 - 模型步仅在 `EndTurn` 无工具或 `ToolUse` 有工具时提交。工具批次内 Provider 调用 ID 必须非空且唯一。截断、异常终止原因与调用 ID 校验失败均终结当前回合，舍弃本步暂存的正文与提案。
-- 工具提案、审批与执行记录通过 `ItemId` 关联。Provider 的 `ToolCallId` 用于模型请求与结果的协议配对，可跨模型步复用。上下文投影校验提案与结果一一配对，并将不完整或重复的配对报告为账本错误。
+- 工具提案、准备、审批与执行记录通过 `ItemId` 关联。Provider 的 `ToolCallId` 用于模型请求与结果的协议配对，可跨模型步复用。账本中的审批请求仅记录审批标识及所属回合、工具项标识，完整 `ApprovalRequest` 由提案、准备与审批请求事实重建。上下文投影校验提案与结果一一配对，快照投影校验审批/执行前的前置事实完整性，均将不完整或重复记录报告为账本错误。
 - 若单次模型响应包含多个工具调用且中途发生 Cancel/Failed，后端必须为已纳入历史的调用补齐合法终结结果或舍弃未提交的半截响应，确保下次请求无断裂配对。协议层区分三类非正常工具中断结果：执行前取消（`CancelledBeforeExecution`）、执行中主动协作取消（`CancelledDuringExecution`，不得粗暴 drop 执行中 Future）与崩溃恢复后的结果未知（`InterruptedUnknown`）。
-- 交互审批采用两阶段防竞态顺序：先以全局唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者，再落盘并发出 `Event::ApprovalRequested`，最后异步等待决定或取消（退出时自动注销等待者）。
+- 交互审批采用两阶段防竞态顺序：先以全局唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者，再落盘并发出 `Event::ApprovalRequested`，最后异步等待决定或取消（退出时自动注销等待者）。策略直接拒绝（`PermissionVerdict::Deny`）不创建 `ApprovalId`、不触发 `ApprovalGate`，与 `ToolCallPrepared` 同批落盘 `ToolExecutionFinished(Denied)` 并发布 `ToolCallUpdated` 终态事件；`YoloApproveGate` 仅处理 `Ask`，不得绕过策略 `Deny`。
 
 ### 3.2 纯数据强类型 `protocol::Command` / `Event`（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 
-- **UI → Core（`protocol::Command`）**：`Submit { command_id, session_id, text }`、`Cancel { command_id, session_id, turn_id }`、`ResolveApproval { command_id, approval_id, decision }`、`OpenSession { command_id, session_id }`。
-- **Core → UI（`protocol::Event`）**：携带 `session_id`、`turn_id`、必要的 `item_id`、`stream_epoch` 和单调递增 `event_seq`，区分 `TurnStarted`、`TurnPhaseChanged`、`TextDelta`、`ToolCallUpdated`、`ApprovalRequested`、`UsageUpdated`、`ErrorRaised`、`TurnFinished`。
-- **带水位快照订阅**：UI 订阅会话时先获取当前权威状态快照 `SessionSnapshot`（附 `last_event_seq`），随后只消费 `event_seq > last_event_seq` 的增量事件；迟到审批或旧 `turn_id` / `stream_epoch` 事件直接丢弃。
-- **纯可序列化契约纪律（面向未来跨进程 / TS 前端扩展）**：`Command`、`Event` 与 `SessionSnapshot` 必须仅包含 JSON 友好的纯数据并派生 `Serialize + Deserialize`，禁止夹带回调闭包、`Arc`、文件句柄或 `oneshot::Sender`（审批回复一律通过 `approval_id` 关联 `Command::ResolveApproval`）。任何宿主仅通过 `HarnessHandle` 的 `send(cmd)` 与 `subscribe(session_id)` 交互。
+- **UI → Core（`protocol::Command`）**：`Submit { command_id, session_id, text }`、`Cancel { command_id, session_id, turn_id }`、`ResolveApproval { command_id, approval_id, decision }`、`OpenSession { command_id, session_id }`。`HarnessHandle::send(Command)` 返回命令受理结果（如 `SessionBusy` / `SessionNotFound` / `HarnessClosed`），不等待 Turn 执行完成；运行期故障通过 `ErrorRaised` + `TurnFinished(Failed)` 异步通知；过期/重复的 `Cancel` 与迟到/重复的 `ResolveApproval` 幂等丢弃并返回 `Ok(())`。
+- **Core → UI（`protocol::Event`）**：携带 `session_id`、`turn_id`、必要的 `item_id`、`stream_epoch` 和单调递增 `event_seq`，区分 `TurnStarted`、`TurnPhaseChanged`、`TextDelta`、`AssistantMessageCommitted`、`ToolCallUpdated`、`ApprovalRequested`、`UsageUpdated`、`ErrorRaised`、`TurnFinished`。
+- **带水位快照订阅与代次语义**：`Harness` Actor 为已挂载会话在内存中增量维护投影（含实时 `TurnPhase` 与 `assistant_draft`），在单点串行循环内统一完成事件定序与原子 `(SessionSnapshot, EventReceiver)` 订阅构建（无需暂停 `TurnRunner`）。消费端先取附带 `last_event_seq` 与 `stream_epoch` 的权威快照，随后只应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的增量事件；旧 `turn_id` / 旧 `stream_epoch` 事件直接丢弃。`stream_epoch` 表达会话级事件流连续代次，仅在会话运行时首次挂载或卸载/故障销毁后重建时递增（重复 `OpenSession`、新增订阅或启动新 Turn 均不换代）。空闲（无活动 Turn）且无活跃订阅者（`receiver_count() == 0`）的会话运行时按惰性上限淘汰以保证内存有界，下次访问时从 `SessionStore` 重建投影并分配新 `stream_epoch`。
+- **纯可序列化契约纪律（面向未来跨进程 / TS 前端扩展）**：`Command`、`Event` 与 `SessionSnapshot` 必须仅包含 JSON 友好的纯数据并派生 `Serialize + Deserialize`，禁止夹带回调闭包、`Arc`、文件句柄或 `oneshot::Sender`（审批回复一律通过 `approval_id` 关联 `Command::ResolveApproval`；内核 Actor 内部私有请求信封可使用 `oneshot`，但绝不泄漏进 `felo-protocol`）。任何宿主仅通过 `HarnessHandle` 与内核交互（会话管理采用显式请求-响应方法，Turn 执行与交互控制采用纯数据 `Command`，视图同步采用带水位快照与增量事件流）。
 
 ## 4. 前后端事件桥接（`EventBridge`）与背压（UI 技术栈无关）
 
@@ -101,8 +103,8 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 - **配置与事务数据分离**：用户设置、端点与偏好属于 **`Config`**（本地配置文件 / 环境变量，不入库）；会话与事件流由底层共享的 **`SqliteDb`**（`rusqlite` bundled + WAL 模式）承载，对外暴露细粒度的领域接口 **`SessionStore`**（未来若有新持久域可共用同一 `SqliteDb` 文件，各自实现独立小 Trait）。
 - **极简表结构（表名与映射结构体严格对齐）**：
   - `sessions(id, workspace_path, provider, model, created_at, updated_at)` ↔ `Session`：会话元数据与当前 Provider/模型偏好（允许未来切换模型）。
-  - `journal_records(session_id, record_seq, schema_version, entry_type, payload_json, created_at)` ↔ `JournalRecord`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、审批决定、执行意图、有界结果、回合终态），作为持久事实唯一来源（`ModelRequest` 由此投影计算；`SessionSnapshot` 由账本事实投影并叠加运行时实时阶段如 `Streaming` / `Cancelling` 共同构成）。连续流式 delta 留在内存，不落盘。
-- **原子追加与意图先落盘（Intent-First）**：同一同步跃迁的事实使用 `SessionStore::append_entries` 原子追加，分配连续序号，提交后才发布对应事件。正文与完成终态或整批工具提案、审批决定与拒绝结果或执行意图、错误与失败终态各自同批提交。`TurnStarted`、用量与审批请求独立提交。任何工具执行前须提交执行意图，实际执行结束后独立提交结果。
+  - `journal_records(session_id, record_seq, schema_version, entry_type, payload_json, created_at)` ↔ `JournalRecord`：以 `(session_id, record_seq)` 唯一递增存储全部确定事实（`JournalEntry`：消息、完整工具调用、工具预览、审批请求、审批决定、执行意图、有界结果、回合终态），作为持久事实唯一来源（`ModelRequest` 由此投影计算；`SessionSnapshot` 由账本事实投影并叠加运行时实时阶段如 `Streaming` / `Cancelling` 共同构成）。连续流式 delta 留在内存，不落盘。
+- **原子追加与意图先落盘（Intent-First）**：同一同步跃迁的事实使用 `SessionStore::append_entries` 原子追加，分配连续序号，提交后才发布对应事件。正文与完成终态或整批工具提案、审批决定与拒绝结果或执行意图、错误与失败终态各自同批提交。`TurnStarted` 与用量独立提交。工具预览仅由 `ToolCallPrepared` 持久化，每个工具调用至多记录一次，与该调用首次提交的审批请求、执行意图或提前终结结果同批原子追加，不单独提交；审批请求事务与后续审批决定事务分离。任何工具执行前须提交执行意图，实际执行结束后独立提交结果。
 - **恢复不变量**：
   1. 依托 SQLite WAL 事务原子性，天然避免半行撕裂尾；启动加载校验 `schema_version` 与 `record_seq` 连续性。
   2. 扫描到存在 `ToolExecutionStarted` 但缺少 `ToolExecutionFinished` 的调用，自动补写 `Interrupted(Unknown)` 配对结果并关闭未终结 Turn，**严禁自动重放副作用**。

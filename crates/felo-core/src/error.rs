@@ -81,6 +81,10 @@ pub enum CoreError {
     SessionNotFound(SessionId),
     #[error("session already exists: {0}")]
     SessionAlreadyExists(SessionId),
+    #[error("session busy: {0}")]
+    SessionBusy(SessionId),
+    #[error("harness closed")]
+    HarnessClosed,
     #[error("session store: {0}")]
     Store(String),
     #[error("invalid journal history: {0}")]

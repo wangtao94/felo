@@ -1,5 +1,10 @@
 //! 以统一的请求与事件流隔离具体模型协议。
 
+pub mod openai_chat;
+mod sse;
+
+pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
+
 use async_trait::async_trait;
 use felo_protocol::{OpaqueBlock, TokenUsage, ToolCallId, ToolCallOutcome};
 use serde_json::Value;

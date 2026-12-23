@@ -21,7 +21,8 @@ pub use error::{CoreError, ProviderError, ToolError};
 pub use felo_protocol;
 pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder, HarnessHandle};
 pub use provider::{
-    ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, ProposedToolCall, StopReason,
+    ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, OpenAiChatConfig,
+    OpenAiChatProvider, ProposedToolCall, StopReason,
 };
 pub use snapshot::{SnapshotProjector, project_snapshot};
 pub use store::{

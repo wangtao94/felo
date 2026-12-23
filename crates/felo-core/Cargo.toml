@@ -12,8 +12,9 @@ async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+reqwest.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "net", "io-util"] }

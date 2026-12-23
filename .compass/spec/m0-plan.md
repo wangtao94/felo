@@ -2,14 +2,13 @@
 
 > 当前里程碑的滚动拆解（遵循 [workflow.md](../workflow.md) 原子小步、近细远粗原则；宏观 DoD 见 [roadmap.md](roadmap.md)）。M0 完结后本文件归档或移除，不长期滞留 `spec/`。
 
-- **当前进展**：已完成 `M0.1–M0.7`（协议、内核状态机、并发 Actor、权限裁决与全部 6 个内置工具），下一步推进 **`M0.8`**。
+- **当前进展**：已完成 `M0.1–M0.8`（协议、内核状态机、并发 Actor、权限裁决、全部 6 个内置工具与 `OpenAiChatProvider`），下一步推进 **`M0.9`**。
 - **范围守卫**：M0 仅用 `InMemorySessionStore`；SQLite、`AnthropicProvider` 与项目指令留 M1，受管后台 Shell 留 M1.5。
 
 ## 待推进步骤
 
 | 步骤 | 状态 | 核心概念（1~2 个） | 主要范围 | 验收出口 |
 | :--- | :--- | :--- | :--- | :--- |
-| **M0.8** | 待规划 | `OpenAiChatProvider` SSE 流式解码与工具参数组装 | `felo-core::provider::openai_chat` | 自定义 `base_url`、半截 JSON 不触发工具、错误映射与 Cancel 断流（本地 mock SSE 单测） |
 | **M0.9** | 待规划 | 极薄组合根 + CLI 交互与 M0 DoD 验收 | `felo-cli` | 真实 Rust 项目跑通“定位 → diff 审批 → 修改 → `cargo test` → 汇报”，覆盖 Deny / 乐观锁 / Cancel |
 
 ## 已完成归档
@@ -30,3 +29,4 @@
 | **M0.6b** | `.gitignore` 感知只读检索（`glob` / `grep`）与协作取消 | `6379a74` |
 | **M0.6c** | `hashline` + SHA-256 乐观锁 + 有界 Diff（`edit` / `write`） | `db7c4c1` |
 | **M0.7** | `ShellExecutor` 纯值抽象 + 前景 `shell`（Unix 进程组零 `unsafe` 清理） | `39482fe` |
+| **M0.8** | `SseDecoder` 字节级解码与 `OpenAiChatProvider` 流式工具组装及断流 | `e572ec3` |

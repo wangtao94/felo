@@ -12,9 +12,9 @@
 
 | 文档 | 何时读取 |
 | :--- | :--- |
-| [spec/product.md](spec/product.md) | 讨论需求、判断 V1/V2 边界、设计交互与验收场景前 |
+| [spec/product.md](spec/product.md) | 讨论需求、判断范围与非目标边界、设计交互预期前 |
 | [spec/architecture.md](spec/architecture.md) | 设计模块边界，或修改 Loop、事件契约、工具、持久化与事件桥接前 |
-| [spec/roadmap.md](spec/roadmap.md) | 规划阶段任务、切换里程碑或评估 V2 候选功能前 |
+| [spec/roadmap.md](spec/roadmap.md) | 规划阶段任务、切换里程碑、查看验收标准（DoD）或评估按需候选功能前 |
 
 ### 架构决策记录（`adr/`）
 

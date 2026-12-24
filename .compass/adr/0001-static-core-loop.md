@@ -14,7 +14,7 @@
 
 ## 决策
 
-`felo-core` 采用**静态装配的内置核心循环**，在 5 个关键边界（`ModelProvider`、`Tool`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）定义薄 Rust Trait，由宿主（`felo-cli` / `felo-ui`）直接组合注入，不引入动态插件框架或依赖注入容器。
+`felo-core` 采用**静态装配的内置核心循环**，在 5 个关键边界（`ModelProvider`、`Tool`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）定义薄 Rust Trait，由宿主（`felo-cli` / `felo-app`）直接组合注入，不引入动态插件框架或依赖注入容器。
 
 ## 备选方案与取舍
 

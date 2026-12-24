@@ -2,9 +2,9 @@
 
 # felo
 
-**极简、可嵌入、前端无关的 Rust Coding Agent Harness 内核。**
+**极简、可嵌入、前端无关的 Rust Agent Harness 内核。**
 
-*读作 `/ˈfɛloʊ/` — 源自 **fellow**（伙伴），一个克制、透明、完全由你掌控的编码伙伴。*
+*读作 `/ˈfɛloʊ/` — 源自 **fellow**（伙伴），一个克制、透明、完全由你掌控的智能伙伴。*
 
 [![CI](https://github.com/wangtao94/felo/actions/workflows/ci.yml/badge.svg)](https://github.com/wangtao94/felo/actions/workflows/ci.yml)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
@@ -23,11 +23,11 @@
 
 ## 为什么做 `felo`？
 
-现有的成熟 Coding Agent 往往体积庞大、黑盒重重且与特定 CLI/IDE 深度绑定——小团队很难彻底掌控其源码，也难以把它的 Agent Loop 干净地嵌入到自己的产品中。
+现有的成熟 Agent 应用往往体积庞大、黑盒重重且与特定 CLI/IDE 深度绑定——小团队很难彻底掌控其源码，也难以把它的 Agent Loop 干净地嵌入到自己的产品中。
 
 `felo` 选择相反的路线：
 
-- **克制、可读、完全可控**：只保留现代 Coding Agent 真正依赖的核心闭环与关键不变量，拒绝插件框架、反射 DI 和边角料。
+- **克制、可读、完全可控**：只保留现代 Agent 真正依赖的核心闭环与关键不变量，拒绝插件框架、反射 DI 和边角料。
 - **可嵌入底座优先**：通过极薄门面 crate `felo` 直接嵌入你自己的服务端、TUI 或桌面端应用，完全无需依赖 CLI。
 - **前端无关的纯数据协议**：`Command`、`Event` 与 `SessionSnapshot` 均为纯 JSON 可序列化结构，内核与 UI 彻底解耦。
 - **全仓零 `unsafe`**：所有 crate 强制启用 `#![forbid(unsafe_code)]`，包括 Unix 进程组隔离与清理。
@@ -61,7 +61,7 @@ felo/
 | **`felo-protocol`** | 零运行时依赖、纯 JSON 友好消息契约，隔离引擎状态与任何前端或传输壳。 |
 | **`felo-core`** | 多会话 `Harness` Actor（`HarnessHandle`）、单会话活动 Turn 状态机，以及 5 类薄能力边界（`ModelProvider`、`ToolProvider`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）。 |
 | **`felo-tools`** | 内置 `read`、`glob`、`grep`、`edit`、`write` 与前景 `shell`，通过依赖倒置与内核隔离。 |
-| **`felo-cli`** | 约百行胶水代码的最小终端参考壳，既是开箱体验入口，也是外部嵌入的装配范例。 |
+| **`felo-cli`** | 极薄终端参考壳，既是开箱体验入口，也是外部嵌入的装配范例。 |
 
 ## 核心工程亮点
 
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await?;
 
     while let Ok(envelope) = events.recv().await {
-        match envelope.event {
+        match envelope.payload {
             Event::TextDelta { delta, .. } => print!("{delta}"),
             Event::TurnFinished { .. } => break,
             _ => {}

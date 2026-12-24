@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-24
+
+### Added
+- **5-crate Rust Workspace (`#![forbid(unsafe_code)]`)**:
+  - `felo`: thin embeddable facade crate re-exporting `protocol`, `core`, and optional `tools`.
+  - `felo-protocol`: pure JSON-serializable `Command`, `Event`, `EventEnvelope`, `SessionSnapshot`, and `OpaqueBlock` contracts.
+  - `felo-core`: Harness actor runtime, single-active-turn state machine, watermarked snapshot subscriptions with `stream_epoch` generation, two-phase race-free approval gate, three-phase cooperative cancellation, and OpenAI Chat Completions SSE streaming provider.
+  - `felo-tools`: 6 built-in tools (`read`, `glob`, `grep`, `edit`, `write`, foreground `shell`) with canonical workspace path boundaries, hashline + SHA-256 optimistic conflict detection, bounded diff previews, and zero-`unsafe` Unix process-group cleanup.
+  - `felo-cli`: thin reference composition root and interactive/one-shot terminal runner (`felo` binary).
+- **Open-Source Infrastructure**: MITNC-1.0 license (`LICENSE`), bilingual documentation (`README.md` / `README.zh-CN.md`), and GitHub Actions CI/Release workflows.

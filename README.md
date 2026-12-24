@@ -2,9 +2,9 @@
 
 # felo
 
-**A minimal, embeddable, UI-agnostic Coding Agent Harness in Rust.**
+**A minimal, embeddable, UI-agnostic Agent Harness in Rust.**
 
-*Pronounced `/ˈfɛloʊ/` — from **fellow**, a calm, transparent coding companion you actually own.*
+*Pronounced `/ˈfɛloʊ/` — from **fellow**, a calm, transparent agent companion you actually own.*
 
 [![CI](https://github.com/wangtao94/felo/actions/workflows/ci.yml/badge.svg)](https://github.com/wangtao94/felo/actions/workflows/ci.yml)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
@@ -23,11 +23,11 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Why `felo`?
 
-Most mature coding agents are large, opaque, and tightly coupled to a specific CLI or IDE—making it difficult for small teams to understand every line of code or embed the agent loop into their own products.
+Most mature AI agents are large, opaque, and tightly coupled to a specific CLI or IDE—making it difficult for small teams to understand every line of code or embed the agent loop into their own products.
 
 `felo` takes the opposite approach:
 
-- **Minimal & Readable**: Only the core loop, tools, and invariants that modern coding agents actually rely on—no plugin frameworks, reflection DI, or bloat.
+- **Minimal & Readable**: Only the core loop, tools, and invariants that modern agents actually rely on—no plugin frameworks, reflection DI, or bloat.
 - **Embeddable First**: Use `felo` directly as a Rust library (`crates/felo`) inside your own server, TUI, or desktop app, without touching CLI code.
 - **UI-Agnostic Protocol**: Pure JSON-serializable `Command`, `Event`, and `SessionSnapshot` contracts decouple the engine from any frontend.
 - **Zero `unsafe` Everywhere**: Every crate in the workspace enforces `#![forbid(unsafe_code)]`, including Unix process-group lifecycle management.
@@ -61,7 +61,7 @@ felo/
 | **`felo-protocol`** | Zero-runtime-dependency, JSON-friendly messages separating UI/transport from engine state. |
 | **`felo-core`** | Multi-session `Harness` actor (`HarnessHandle`), single-active-turn state machine, 5 thin capability traits (`ModelProvider`, `ToolProvider`, `ApprovalGate`, `SessionStore`, `ContextBuilder`). |
 | **`felo-tools`** | `read`, `glob`, `grep`, `edit`, `write`, and foreground `shell` isolated via dependency inversion. |
-| **`felo-cli`** | Minimal terminal client demonstrating how to wire `felo` in ~100 lines of glue code. |
+| **`felo-cli`** | Thin reference terminal client demonstrating how to wire and drive `felo`. |
 
 ## Engineering Highlights
 
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await?;
 
     while let Ok(envelope) = events.recv().await {
-        match envelope.event {
+        match envelope.payload {
             Event::TextDelta { delta, .. } => print!("{delta}"),
             Event::TurnFinished { .. } => break,
             _ => {}

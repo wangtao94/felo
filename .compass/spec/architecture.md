@@ -24,7 +24,7 @@ felo/
 
 核心 Loop 面向 5 类薄 Trait 编程，在组合根静态装配，不引入动态插件框架或反射 DI（见 [ADR-0001](../adr/0001-static-core-loop.md)）：
 
-| 能力边界 | 最小职责 | V1 实现 | 演进方向 |
+| 能力边界 | 最小职责 | 核心实现 | 演进方向 |
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；封装 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | `OpenAiResponsesProvider` |
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell、多文件 patch、文件检查点 |
@@ -38,7 +38,7 @@ felo/
 
 - **`Harness`**：多会话 Actor 独占运行时，持有全部后端资源，经 `Harness::builder()...spawn(rt) -> HarnessHandle` 移交后台 Tokio 任务。
 - **`HarnessHandle`**：对外唯一控制入口（`Clone + Send + Sync`），提供会话管理（`create_session` / `list_sessions`）、`send(Command)`、带水位 `subscribe(session_id)` 与 `shutdown`。
-- **`TurnRunner`（`pub(crate)`）**：推进单次 Turn 状态机；单 Session 同时仅允许 **1 个活动 Turn**，V1 串行执行批内工具调用：
+- **`TurnRunner`（`pub(crate)`）**：推进单次 Turn 状态机；单 Session 同时仅允许 **1 个活动 Turn**，当前串行执行批内工具调用（M4 扩展只读工具并行）：
 
 ```text
 [Session 空闲: active_turn = None]
@@ -90,17 +90,17 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 | **路径规范化与工作区边界** | 文件工具将路径规范化为真实绝对路径（消解 `..` 与 symlink）写入 `ToolAction`（工作区内预览用相对路径，工作区外用完整真实路径）；`prepare` 可读取预览所需信息。`PermissionEvaluator` 统一裁决：工作区内 `Read` 自动 `Allow`，工作区外 `Read` 及全部 `Create` / `Modify` / `Shell` 进 `Ask`。 |
 | **编辑与乐观冲突检测** | `read` 输出带行号与短行哈希（`grep` 命中行附 `hashline`）；`edit` 基于 `hashline` 原子应用多处修改，落盘前通过文件级 SHA-256 校验检测外部修改，冲突时拒绝覆盖并交模型重读；`write` 排他新建，禁止覆盖已有文件；后端基于 `before / after` 生成有界 diff。 |
 | **只读检索边界** | `glob` / `grep` 默认遵循 `.gitignore`、不跟 symlink、硬排除 `.git`、跳过二进制，受命中数、输出字节与超时约束，禁止透传任意 CLI flags。 |
-| **前景 `shell` 与 `ShellExecutor`** | V1 为一次性前景非交互 `shell`（关闭 `stdin`），经 `ShellExecutor` 纯值接口隔离平台执行（不泄漏进程句柄），支持可配默认/最大超时。并发 drain `stdout` / `stderr`，按原始字节预算保留头尾并设总展示上限防非 UTF-8 膨胀，附截断元信息。非零退出与外部信号终止返回 `Ok(ToolOutput)` 供模型自愈；超时返回 `Err(ToolError::Timeout)`（附有界摘要）；取消返回 `Err(ToolError::Cancelled)`。 |
-| **进程清理与能力边界** | Unix（M0.7）使用零 `unsafe` 独立进程组管理；超时或取消时在回收直接子进程前完成进程组优雅终止、宽限升级强杀及有限收尾 drain。明确边界：不兜底主动 `setsid()` 或关管道逃逸的后台后代，也不覆盖宿主遭 `SIGKILL` 骤停。Windows 进程树清理（Job Object）归 M4。 |
+| **前景 `shell` 与 `ShellExecutor`** | 当前为一次性前景非交互 `shell`（关闭 `stdin`），经 `ShellExecutor` 纯值接口隔离平台执行（不泄漏进程句柄），支持可配默认/最大超时。并发 drain `stdout` / `stderr`，按原始字节预算保留头尾并设总展示上限防非 UTF-8 膨胀，附截断元信息。非零退出与外部信号终止返回 `Ok(ToolOutput)` 供模型自愈；超时返回 `Err(ToolError::Timeout)`（附有界摘要）；取消返回 `Err(ToolError::Cancelled)`。 |
+| **进程清理与能力边界** | Unix 使用零 `unsafe` 独立进程组管理；超时或取消时在回收直接子进程前完成进程组优雅终止、宽限升级强杀及有限收尾 drain。明确边界：不兜底主动 `setsid()` 或关管道逃逸的后台后代，也不覆盖宿主遭 `SIGKILL` 骤停。Windows 进程树清理（Job Object）归 M5。 |
 
-### 5.1 V2 受管后台 Shell 演进约束（M1.5 / M3）
+### 5.1 受管后台 Shell 演进约束（M2 / M4）
 
 未来演进须严守 4 条不变量（具体 Schema、队列与表结构留待对应里程碑细化）：
 
 1. **会话归属与非阻塞**：归属 Session 且不占活动 Turn 槽位，运行期间可继续对话；首版仅支持显式后台启动，不自动超时转后台。
 2. **启动与终态分离记账**：工具调用仅结算启动结果与任务标识，后台终态独立记录，禁止对同一工具项重复写入 `ToolExecutionFinished`。
 3. **独立控制、统一定序与禁重放**：状态变更与完成通知经 `Harness` Actor 会话级路径统一定序，独立停止绕过 Turn 锁；应用退出统一回收受管进程组；崩溃重启后禁止凭旧 PID/PGID 发信号或自动重放。
-4. **有界日志与受控续接**：输出流式写入会话隔离的有界受管日志（写满时不得反压卡死子进程）；M3 自动续接须分离终态与唤醒资格，具备跨 Turn 递归上限与 Cancel/Stop 抑制。
+4. **有界日志与受控续接**：输出流式写入会话隔离的有界受管日志（写满时不得反压卡死子进程）；M4 自动续接须分离终态与唤醒资格，具备跨 Turn 递归上限与 Cancel/Stop 抑制。
 
 ## 6. SQLite 持久化与配置边界（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
@@ -111,6 +111,6 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 ## 7. Provider 协议适配器隔离
 
-- **V1 实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider`（`/v1/messages`）。
+- **核心实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider`（`/v1/messages`）。
 - **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与 `provider` 标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 按当前 `provider` 过滤回传，`TurnRunner` 与 UI 不解析其内部结构。
 - **三层错误隔离**：区分回传模型自愈的 `ToolError`、终止当前回合的 `ProviderError` 与内核控制/账本错误 `CoreError`。

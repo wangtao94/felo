@@ -172,12 +172,30 @@ async fn previews_canonical_directories_and_executes_with_clamped_timeout() {
         assert_eq!(preview.detail.as_deref(), Some(" pwd "));
         assert_eq!(
             preview.summary,
-            format!("Run shell command in {display} (timeout 5s; executes directly on host)")
+            format!("Run `pwd` in {display} (timeout 5s; executes directly on host)")
         );
         assert!(matches!(
             prepared.execute(CancellationToken::new()).await,
             Err(ToolError::Cancelled)
         ));
+    }
+}
+
+#[tokio::test]
+async fn summarizes_multiline_commands_without_changing_approval_detail() {
+    let root = tempfile::tempdir().unwrap();
+    for (count, abbreviated) in [(55, "界".repeat(55)), (56, format!("{}…", "界".repeat(54)))] {
+        let command = format!("\ttrue  \r\n{}  ", "界".repeat(count));
+        let prepared = prepare(&ShellTool::new(), root.path(), json!({"command": command}))
+            .await
+            .unwrap();
+        let preview = prepared.preview();
+        assert!(
+            preview
+                .summary
+                .starts_with(&format!("Run `true {abbreviated}` in "))
+        );
+        assert_eq!(preview.detail.as_deref(), Some(command.as_str()));
     }
 }
 

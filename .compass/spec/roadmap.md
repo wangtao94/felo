@@ -1,19 +1,19 @@
 # `felo` 开发路线（Roadmap）
 
-本文档定义阶段交付范围与出口验收标准（DoD）。当前里程碑的滚动拆解见 [m0-plan.md](m0-plan.md)。
+本文档定义阶段交付范围与出口验收标准（DoD）。各里程碑启动时按需在 `spec/` 建立滚动拆解，完结后移除。
 
 ## 1. 路线边界
 
 - **V1 / V2** 表示产品能力分层（V1 边界见 [product.md](product.md)）；**M0–M4** 表示工程交付节奏与发布节点。
 - 优先跑通 V1 最小闭环；高价值 V2 能力在前置成熟时可提前纳入里程碑，未纳入当前里程碑的能力不提前实现。
 
-**当前阶段**：**M0 · 内核最小闭环（`v0.1`）**
+**当前阶段**：**M1 · 韧性与双协议验证（`v0.2`）**
 
 ## 2. 里程碑总览
 
 | 里程碑 | 阶段目标 | 核心交付范围 | 出口验收标准（DoD） |
 | :--- | :--- | :--- | :--- |
-| **M0 · 内核最小闭环**（`v0.1`）（[拆解](m0-plan.md)） | 跑通 Harness 骨架与状态机（纯 CLI，零 UI） | Cargo Workspace（`felo-protocol` / `felo-core` / `felo-tools` / `felo-cli`）；Turn 状态机与纯数据 `Command`/`Event`；6 个核心工具（`read`/`glob`/`grep`/`edit`/`write`/前景 `shell`）；最简 `Allow / Deny` 与 `YoloApproveGate`；首个 Provider：`OpenAI Chat Completions`（支持自定义 `base_url`）；基础 Cancel 清理 | CLI 在真实 Rust 项目跑通“定位 → diff 审批 → 修改 → `cargo test` → 汇报”，覆盖拒绝、乐观锁冲突与取消 |
+| **M0 · 内核最小闭环**（`v0.1` · 已完成） | 跑通 Harness 骨架与状态机（纯 CLI，零 UI） | Cargo Workspace（`felo-protocol` / `felo-core` / `felo-tools` / `felo-cli`）；Turn 状态机与纯数据 `Command`/`Event`；6 个核心工具（`read`/`glob`/`grep`/`edit`/`write`/前景 `shell`）；最简 `Allow / Deny` 与 `YoloApproveGate`；首个 Provider：`OpenAI Chat Completions`（支持自定义 `base_url`）；基础 Cancel 清理 | CLI 在真实 Rust 项目跑通“定位 → diff 审批 → 修改 → `cargo test` → 汇报”，覆盖拒绝、乐观锁冲突与取消 |
 | **M1 · 韧性与双协议验证**（`v0.2`） | 补齐持久化与恢复不变量，验证双协议解耦（纯 CLI） | `SqliteSessionStore`（SQLite WAL、事务原子提交、意图先落盘、`InterruptedUnknown` 禁重放）；第 2 个 Provider：`Anthropic Messages`（含 `OpaqueBlock` 续传）；加载项目根 `AGENTS.md`（回退 `CLAUDE.md`）；基础 token 统计 | 故障注入单测全绿（执行中崩溃不重放）；两套 Provider 均通过多轮工具调用与中断测试 |
 | **M1.5 · 受管后台任务**（CLI） | 支持长时运行命令且不阻塞对话（提前落地高价值 V2 能力） | 显式后台 Shell、会话隔离、独立 supervisor、有界受管日志、独立停止、会话级完成主动通知、应用退出回收与崩溃禁重放 | 长时任务运行期间用户可自由继续对话；完成后主动通知并可按需读日志；支持随时独立停止及崩溃后不重放 |
 | **M2 · 交互前端闭环**（`v0.3`） | 确定 UI 选型并接入协议与事件桥接 | `felo-ui` 单窗口/单屏：工作区与会话切换、消息流（底随 + 上滚锁定）、可折叠工具卡、内联审批与停止、后台任务状态与日志查看；接入带水位订阅、delta 合批与失步重同步 | 选定前端完成端到端编码与后台任务场景；高频流式输出不卡顿、不阻塞审批与停止，切换会话不影响后台任务 |

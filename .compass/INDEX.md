@@ -15,7 +15,6 @@
 | [spec/product.md](spec/product.md) | 讨论需求、判断 V1/V2 边界、设计交互与验收场景前 |
 | [spec/architecture.md](spec/architecture.md) | 设计模块边界，或修改 Loop、事件契约、工具、持久化与事件桥接前 |
 | [spec/roadmap.md](spec/roadmap.md) | 规划阶段任务、切换里程碑或评估 V2 候选功能前 |
-| [spec/m0-plan.md](spec/m0-plan.md) | 查看或滚动更新当前 M0 子步拆解与落盘 Commit |
 
 ### 架构决策记录（`adr/`）
 

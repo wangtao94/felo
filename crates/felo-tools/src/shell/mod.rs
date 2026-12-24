@@ -24,6 +24,7 @@ pub use unix::UnixShellExecutor;
 use unix::UnixShellExecutor as PlatformShellExecutor;
 
 const PREVIEW_BYTES: usize = 4 * 1024;
+const COMMAND_SUMMARY_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputBudget {
@@ -215,9 +216,10 @@ impl Tool for ShellTool {
                 .floor_char_boundary(PREVIEW_BYTES - marker.len());
             format!("{}{marker}", &args.command[..end])
         };
+        let command_summary = command_summary(&args.command);
         let preview = ToolPreview {
             summary: format!(
-                "Run shell command in {} (timeout {}s; executes directly on host)",
+                "Run `{command_summary}` in {} (timeout {}s; executes directly on host)",
                 resolved.display(),
                 timeout.as_secs_f64()
             ),
@@ -255,6 +257,16 @@ impl Tool for ShellTool {
             },
         ))
     }
+}
+
+fn command_summary(command: &str) -> String {
+    let mut summary = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = summary.char_indices();
+    if let (Some((end, _)), Some(_)) = (chars.nth(COMMAND_SUMMARY_CHARS - 1), chars.next()) {
+        summary.truncate(end);
+        summary.push('…');
+    }
+    summary
 }
 
 fn format_execution(

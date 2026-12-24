@@ -41,7 +41,7 @@ impl SseDecoder {
     }
 
     fn read_line(&mut self) -> Result<Option<String>, ProviderError> {
-        // 只在整行就绪后解码，HTTP 分片可能落在一个字符的中间。
+        // Decode complete lines because HTTP chunks can split a UTF-8 character.
         let line = std::str::from_utf8(&self.line)
             .map_err(|_| ProviderError::StreamBroken("invalid UTF-8 in SSE line".into()))?;
         let line = line.strip_suffix('\r').unwrap_or(line);

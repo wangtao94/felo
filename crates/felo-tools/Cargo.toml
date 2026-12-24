@@ -1,8 +1,13 @@
 [package]
 name = "felo-tools"
+description = "Built-in file, search, and shell tools for the felo agent harness"
 edition.workspace = true
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 felo-core.workspace = true

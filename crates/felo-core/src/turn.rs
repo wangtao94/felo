@@ -1,4 +1,4 @@
-//! 推进单回合的模型流与串行工具调用。
+//! Drives a single turn's model streams and serial tool calls.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -27,7 +27,8 @@ pub const DEFAULT_MAX_STEPS: usize = 32;
 
 static NEXT_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// 以会话账本为事实源，协调单回合的模型、审批与工具。调用方负责同会话互斥。
+/// Coordinates model requests, approvals, and tools using the session journal as
+/// the source of truth. The caller enforces one active turn per session.
 pub(crate) struct TurnRunner {
     provider: Arc<dyn ModelProvider>,
     store: Arc<dyn SessionStore>,
@@ -202,7 +203,7 @@ impl TurnRunner {
         check_cancel(cancel)?;
         let mut stream = stream.map_err(|error| TurnStop::Failed(error.to_error_info()))?;
         turn.phase(TurnPhase::Streaming);
-        // 正文和工具调用先暂存，待回合校验终止原因后一起提交。
+        // Buffer text and tool calls until the finish reason is validated, then commit them together.
         let mut assistant_item_id = None;
         let mut text = String::new();
         let mut opaque_blocks = Vec::new();
@@ -337,7 +338,7 @@ impl TurnRunner {
         }
         check_cancel(cancel)?;
 
-        // 有执行意图而无结果时，恢复流程才能识别未知副作用并防止重放。
+        // Persist the intent first so recovery can identify unknown outcomes and avoid replaying side effects.
         entries.extend(pending.prepared_entry(&turn.id));
         entries.push(JournalEntry::ToolExecutionStarted {
             turn_id: turn.id.clone(),
@@ -530,7 +531,8 @@ impl TurnExecution<'_> {
         tool_calls: Vec<ProposedToolCall>,
         cancel: &CancellationToken,
     ) -> Result<VecDeque<PendingToolCall>, TurnStop> {
-        // 上下文投影在第一条工具结果处收拢助手消息，所有提案必须先入账。
+        // Context projection assembles the assistant message at the first tool result,
+        // so every proposal must already be in the journal.
         let mut entries = Vec::with_capacity(tool_calls.len() + usize::from(assistant.is_some()));
         entries.extend(assistant);
         let mut proposed = VecDeque::with_capacity(tool_calls.len());
@@ -566,7 +568,7 @@ impl TurnExecution<'_> {
 
     async fn record_batch(&self, entries: Vec<JournalEntry>) -> Result<(), CoreError> {
         let records = self.store.append_entries(self.session_id, entries).await?;
-        // 正文与同批提案或完成终态一起提交，先于它们的事件发布。
+        // Commit the text in the same batch as the proposals or completed turn before publishing events.
         for record in records {
             if let JournalEntry::AssistantMessageCommitted {
                 item_id,
@@ -600,7 +602,7 @@ impl TurnExecution<'_> {
         }
     }
 
-    /// 取消触发时先通知 `Cancelling`，仍不 drop 原 Future，等待工具完成协作清理。
+    /// Reports `Cancelling` immediately and keeps polling the future until the tool finishes cleanup.
     async fn await_cooperative<F: Future>(
         &mut self,
         cancel: &CancellationToken,
@@ -650,7 +652,7 @@ impl TurnExecution<'_> {
         self.record_batch(entries)
             .await
             .map_err(TurnStop::from_store)?;
-        // 终态事件只能携带已落盘的预览，保持两种投影一致。
+        // Final events carry only persisted previews so the live and journal projections agree.
         tool.mark_preview_recorded();
         self.tool_updated(tool, ToolCallStatus::Finished { outcome });
         Ok(())
@@ -679,7 +681,7 @@ impl TurnExecution<'_> {
             Err(TurnStop::Store(error)) => return Err(error),
         };
 
-        // 未结算的提案必须与终态同批关闭，下次投影才能读到完整配对。
+        // Close pending proposals in the same batch as the turn so the next projection sees complete pairs.
         let tool_results: Vec<_> = pending
             .into_iter()
             .map(|tool| {

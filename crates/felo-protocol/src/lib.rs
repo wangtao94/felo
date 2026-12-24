@@ -1,6 +1,6 @@
-//! `felo` 进程内与未来跨进程共享的纯数据协议契约。
+//! Data-only contracts for in-process clients and future cross-process clients.
 //!
-//! 本 crate 仅允许依赖 `serde` 与 `serde_json`，物理禁止引入 `tokio`、回调闭包或 Channel。
+//! Dependencies are limited to Serde and its JSON support to keep the protocol transport-independent.
 
 #![forbid(unsafe_code)]
 

@@ -1,4 +1,4 @@
-//! 为文件写入审批生成有界预览，保留完整的增删计数。
+//! Builds bounded approval previews with full counts of added and removed lines.
 
 use std::fmt::{self, Write as _};
 
@@ -33,7 +33,7 @@ fn preview(old_path: &str, display_path: &str, before: &str, after: &str) -> Dif
         }
     }
 
-    // 格式化到有界缓冲区，避免为审批物化整份 diff。
+    // Format into a bounded buffer to avoid materializing the entire diff for approval.
     let mut buffer = PreviewBuffer::default();
     let truncated = write!(
         buffer,

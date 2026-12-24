@@ -1,4 +1,4 @@
-//! 协议层共享值对象与领域状态定义（被 Command、Event 与 SessionSnapshot 共同复用）。
+//! Value types shared by commands, events, and session snapshots.
 
 use std::collections::BTreeMap;
 
@@ -37,7 +37,8 @@ pub struct FinishedTurn {
     pub outcome: TurnOutcome,
 }
 
-/// 面向 UI/CLI 审批与工具卡片展示的动作预览（乐观锁指纹等执行凭证由工具准备闭包持有，不经协议对外暴露）。
+/// Action details for approval prompts and tool cards. The prepared tool's closure
+/// keeps execution credentials such as optimistic-lock fingerprints private.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPreview {
     pub summary: String,
@@ -101,7 +102,7 @@ pub struct ErrorInfo {
     pub code: String,
     pub message: String,
     pub recoverable: bool,
-    /// 供前端按 `code` 做本地化插值的结构化变量；为空时序列化省略。
+    /// Structured values for message localization by `code`. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
 }

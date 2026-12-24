@@ -1,4 +1,5 @@
-//! 区分模型可自愈的工具错误、终止回合的 Provider 错误和内核错误。
+//! Distinguishes tool errors the model can recover from, provider errors that end
+//! the turn, and harness runtime errors.
 
 use felo_protocol::{ErrorInfo, SessionId, ToolCallOutcome};
 use thiserror::Error;
@@ -55,7 +56,7 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub fn to_error_info(&self) -> ErrorInfo {
-        // 当前回合统一终止；暂时性故障仍允许调用方发起新的回合。
+        // Provider errors end the current turn. Callers can start a new turn after transient failures.
         let (code, recoverable) = match self {
             Self::Auth(_) => ("auth", false),
             Self::RateLimited(_) => ("rate_limited", true),

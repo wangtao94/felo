@@ -1,4 +1,4 @@
-//! 按 glob 模式列出搜索根目录下的文件。
+//! Lists files under a search root that match a glob pattern.
 
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use crate::{
 
 const DEFAULT_LIMIT: usize = 200;
 
-/// 准备目录读取动作，并在获准后执行有界文件匹配。
+/// Prepares a directory read action and runs a bounded glob search after approval.
 pub struct GlobTool {
     timeout: Duration,
 }
@@ -121,7 +121,7 @@ impl Tool for GlobTool {
                     let relative = path
                         .strip_prefix(target.resolved.absolute())
                         .expect("entry is below search root");
-                    // globset 在匹配 Path 时会将平台路径分隔符转换为 '/'。
+                    // `globset` normalizes platform separators to '/' when matching a path.
                     Ok(!matcher.is_match(relative)
                         || output.push(format_display_path(&target.workspace, path), false))
                 })?;

@@ -1,4 +1,4 @@
-//! 将参数校验、审批预览与工具执行划分为两个阶段。
+//! Separates argument validation and approval previews from tool execution.
 
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -21,7 +21,7 @@ pub struct ToolContext {
     pub workspace_root: PathBuf,
 }
 
-/// 供内核裁决权限的动作意图，独立于展示用预览。
+/// Action intent used for permission checks, independent of the displayed preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolAction {
     Read { path: PathBuf },
@@ -33,8 +33,9 @@ pub enum ToolAction {
 type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send>>;
 type ToolExecutor = Box<dyn FnOnce(CancellationToken) -> ToolFuture + Send>;
 
-/// 执行入口仅存在于准备产物上，`FnOnce` 消费产物以防重复执行。
-/// 写入时的 SHA-256 乐观锁等内部凭证由闭包持有，协议只传递展示用预览。
+/// Only a prepared call can execute. Its `FnOnce` closure prevents repeated execution.
+/// Execution credentials such as SHA-256 fingerprints stay in the closure.
+/// The protocol carries only the display preview.
 pub struct PreparedToolCall {
     preview: ToolPreview,
     action: ToolAction,
@@ -67,7 +68,7 @@ impl PreparedToolCall {
     }
 }
 
-/// 声明工具契约，并将校验通过的参数绑定到一次性执行产物。
+/// Defines a tool and binds validated arguments to a single-use prepared call.
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
@@ -79,7 +80,7 @@ pub trait Tool: Send + Sync {
     ) -> Result<PreparedToolCall, ToolError>;
 }
 
-/// 向回合提供可调用工具和模型所需的工具定义。
+/// Supplies callable tools for the turn and their definitions for the model.
 pub trait ToolProvider: Send + Sync {
     fn get(&self, name: &str) -> Option<Arc<dyn Tool>>;
     fn specs(&self) -> Vec<ToolSpec>;

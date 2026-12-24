@@ -1,5 +1,5 @@
-//! 外围工具适配器层，遵循依赖倒置实现 `felo_core::Tool`。
-//! 将文件 I/O、检索依赖与平台进程控制隔离在 `felo-core` 之外。
+//! Built-in tools that implement `felo_core::Tool`.
+//! Keeps file I/O, search dependencies, and platform process control outside `felo-core`.
 
 #![forbid(unsafe_code)]
 

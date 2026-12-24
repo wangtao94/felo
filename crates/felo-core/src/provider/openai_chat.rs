@@ -1,4 +1,4 @@
-//! 将 OpenAI Chat Completions 流适配为内核的模型事件。
+//! Adapts OpenAI Chat Completions streams into runtime model events.
 
 use std::{collections::BTreeMap, error::Error, fmt, time::Duration};
 
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::ProviderError;
 
-/// 配置兼容端点、认证与连接及读取超时。
+/// Endpoint, authentication, and timeouts for connecting and reading.
 #[derive(Clone)]
 pub struct OpenAiChatConfig {
     pub api_key: Option<String>,
@@ -49,7 +49,7 @@ impl fmt::Debug for OpenAiChatConfig {
     }
 }
 
-/// 通过 HTTP 消费兼容 OpenAI Chat Completions 的 SSE 响应。
+/// Consumes OpenAI Chat Completions-compatible SSE responses over HTTP.
 pub struct OpenAiChatProvider {
     config: OpenAiChatConfig,
     endpoint: Url,
@@ -279,7 +279,8 @@ fn redact(message: String, key: Option<&str>) -> String {
 fn reqwest_error_message(context: &str, err: reqwest::Error, key: Option<&str>) -> String {
     let err = err.without_url();
     let mut message = format!("{context}: {err}");
-    // reqwest 的 Display 只报告错误类别，连接或读取失败的原因在错误链中。
+    // `reqwest`'s display text gives the error category. The source chain explains
+    // why the connection or read failed.
     let mut source = err.source();
     while let Some(cause) = source {
         message.push_str(": ");
@@ -353,7 +354,7 @@ async fn read_stream(
         }
     }
     .await;
-    // 终止事件可能受背压，先释放响应才能立即断流。
+    // Drop the response first so backpressure on the terminal event cannot keep the stream open.
     drop(response);
     match result {
         Ok(events) => {
@@ -487,7 +488,7 @@ impl ChatStreamAssembler {
                         "missing completed tool calls".into(),
                     ));
                 }
-                // 整组校验成功后才交给调用方，避免暴露可被提前执行的部分结果。
+                // Validate the whole batch before yielding calls so none can run prematurely.
                 for pending in self.tools.into_values() {
                     if pending.id.trim().is_empty() || pending.name.trim().is_empty() {
                         return Err(ProviderError::Protocol(

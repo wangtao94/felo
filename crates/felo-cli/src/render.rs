@@ -1,11 +1,11 @@
-//! 管理终端符号、换行、正文去重与 TTY 原地更新。
+//! Renders terminal output, deduplicates text, and updates TTY lines in place.
 
 use std::{
     collections::HashMap,
     io::{self, Write},
 };
 
-use felo_protocol::{
+use felo::protocol::{
     ApprovalRequest, ErrorInfo, ItemId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolPreview,
     TurnOutcome,
 };
@@ -78,7 +78,7 @@ impl<'a> TerminalView<'a> {
     }
 
     pub(crate) fn restore_text(&mut self, item_id: ItemId, text: &str) -> io::Result<()> {
-        // 增量和快照共享同一正文，只补打订阅丢失的 UTF-8 后缀。
+        // Deltas and snapshots share the same text. Print only the UTF-8 suffix missed by the subscriber.
         let seen = self.printed.get(&item_id).copied().unwrap_or_default();
         let suffix = text.get(seen..).unwrap_or("");
         if !suffix.is_empty() {

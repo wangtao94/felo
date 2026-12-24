@@ -1,4 +1,4 @@
-//! 解析启动参数并校验工作区。
+//! Parses startup arguments and validates the workspace.
 
 use std::{fs, path::PathBuf};
 
@@ -12,13 +12,13 @@ The default base URL is https://api.openai.com/v1.
 --yolo automatically approves tools that require confirmation.
 Omit --prompt for interactive mode (/exit or /quit to leave).";
 
-/// 参数解析的启动动作。
+/// Action selected by the command-line arguments.
 pub enum Launch {
     Run(CliConfig),
     Help(&'static str),
 }
 
-/// 组合根所需的启动选项。
+/// Startup options used to assemble the CLI.
 pub struct CliConfig {
     pub workspace: PathBuf,
     pub model: String,
@@ -29,7 +29,7 @@ pub struct CliConfig {
 }
 
 impl CliConfig {
-    /// 参数迭代器不含程序名。帮助请求无需读取环境或校验工作区。
+    /// Pass arguments without the program name. Help skips environment and workspace checks.
     pub fn parse(
         args: impl IntoIterator<Item = String>,
         env: impl Fn(&str) -> Option<String>,

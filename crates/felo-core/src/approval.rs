@@ -1,4 +1,4 @@
-//! 区分同步权限裁决与异步交互审批。
+//! Separates synchronous permission checks from asynchronous interactive approval.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -84,12 +84,12 @@ fn resolve_for_comparison(path: &Path) -> Option<PathBuf> {
     for ancestor in path.ancestors() {
         match fs::canonicalize(ancestor) {
             Ok(canonical) => {
-                // 先解析真实祖先，再消解缺失路径中的 `..`，保留符号链接的实际指向。
+                // Resolve the existing ancestor first so symlinks retain their effect on `..`.
                 let suffix = path.strip_prefix(ancestor).expect("path ancestor");
                 return normalize_absolute(&canonical.join(suffix));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                // 只有确实缺失才回退，悬空链接和权限错误均交给审批。
+                // Fall back only for a missing path. Dangling symlinks and permission errors require approval.
                 if !matches!(fs::symlink_metadata(ancestor), Err(error) if error.kind() == ErrorKind::NotFound)
                 {
                     return None;
@@ -121,18 +121,18 @@ fn normalize_absolute(path: &Path) -> Option<PathBuf> {
 type ApprovalFuture =
     Pin<Box<dyn Future<Output = Result<ApprovalDecision, CoreError>> + Send + 'static>>;
 
-/// 发起审批请求。同步返回即表示已就绪接收决定（交互实现须在此完成等待者注册），
-/// 确保外部收到审批事件后可立即提交决定。
+/// Interactive gates must register the waiter before returning from `request` so
+/// clients can submit a decision as soon as the approval event arrives.
 pub trait ApprovalGate: Send + Sync {
     fn request(&self, request: ApprovalRequest) -> Result<PendingApproval, CoreError>;
 
-    /// 向挂起的交互审批投递决定；无挂起实现默认返回 `false`。
+    /// Delivers a decision to a pending approval. The default returns `false`.
     fn resolve(&self, _approval_id: &ApprovalId, _decision: ApprovalDecision) -> bool {
         false
     }
 }
 
-/// 持有审批决定的 Future，并统一处理等待期间的取消。
+/// Holds the decision future and handles cancellation while waiting.
 pub struct PendingApproval {
     decision: ApprovalFuture,
 }
@@ -185,7 +185,7 @@ impl PendingGuard {
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         let mut pending = self.pending.lock().unwrap();
-        // 在锁内关闭接收端，避免已解决的等待者误删随后注册的同 ID 请求。
+        // Close under the lock so cleanup cannot remove a newer waiter for the same ID.
         self.rx.close();
         if pending
             .get(&self.id)

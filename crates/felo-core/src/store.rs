@@ -1,4 +1,4 @@
-//! 定义会话事实账本与内存存储。
+//! Session journal and its in-memory implementation.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -64,8 +64,9 @@ pub enum JournalEntry {
         tool_name: String,
         arguments: Value,
     },
-    /// 工作区准备确定预览后，须与首条审批请求、执行意图或提前终结结果同批提交。
-    /// 此账本事实不引入协议事件或运行阶段。
+    /// Commit the prepared preview with the first approval request, execution intent,
+    /// or early result.
+    /// This journal entry leaves protocol events and turn phases unchanged.
     ToolCallPrepared {
         turn_id: TurnId,
         item_id: ItemId,
@@ -82,7 +83,8 @@ pub enum JournalEntry {
         item_id: ItemId,
         decision: ApprovalDecision,
     },
-    /// 副作用前须先提交执行意图，恢复时才能识别结果未知的调用并避免重放。
+    /// Commit execution intent before side effects so recovery can identify calls
+    /// with unknown outcomes and avoid replaying them.
     ToolExecutionStarted {
         turn_id: TurnId,
         item_id: ItemId,
@@ -107,7 +109,7 @@ pub enum JournalEntry {
     },
 }
 
-/// 管理会话元数据，并按会话顺序追加与读取事实记录。
+/// Manages session metadata and reads and appends journal records in session order.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: Session) -> Result<(), CoreError>;
@@ -125,7 +127,8 @@ pub trait SessionStore: Send + Sync {
             .map_err(|_| CoreError::Store("single append must return exactly one record".into()))?;
         Ok(record)
     }
-    /// 原子追加同次跃迁的事实，按输入顺序返回序号连续的记录。空批次仍须验证会话存在。
+    /// Atomically appends a transition and returns consecutively numbered records
+    /// in input order. An empty batch still requires an existing session.
     async fn append_entries(
         &self,
         session_id: &SessionId,
@@ -189,7 +192,7 @@ impl SessionStore for InMemorySessionStore {
             return Ok(Vec::new());
         }
         let created_at_ms = now_ms()?;
-        // 序号分配、追加和元数据更新时间共用写锁，避免并发追加时交错。
+        // One write lock keeps sequence allocation, appends, and timestamp updates from interleaving.
         let first_seq = records.len() as u64 + 1;
         let appended: Vec<_> = entries
             .into_iter()

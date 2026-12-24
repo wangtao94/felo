@@ -1,8 +1,13 @@
 [package]
 name = "felo-core"
+description = "Agent harness runtime for model streaming, approvals, and tool execution"
 edition.workspace = true
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 felo-protocol.workspace = true

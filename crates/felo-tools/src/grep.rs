@@ -1,4 +1,4 @@
-//! 搜索文本文件并为每条命中生成可供编辑使用的行锚点。
+//! Searches text files and gives each match a line anchor for edits.
 
 use std::{
     fs::File,
@@ -26,7 +26,7 @@ use crate::{
 
 const DEFAULT_LIMIT: usize = 100;
 
-/// 准备文件或目录读取动作，并在获准后执行有界正则检索。
+/// Prepares a file or directory read action and runs a bounded regex search after approval.
 pub struct GrepTool {
     timeout: Duration,
 }
@@ -143,7 +143,7 @@ impl Tool for GrepTool {
                 let mut searcher = SearcherBuilder::new()
                     .binary_detection(BinaryDetection::quit(b'\x00'))
                     .line_number(true)
-                    // 转码或剥离 BOM 会使行哈希与 read 看到的原始内容不一致。
+                    // Transcoding or stripping a BOM would change line hashes relative to the read tool.
                     .bom_sniffing(false)
                     .build();
 
@@ -180,7 +180,7 @@ struct SearchReader<'a> {
 
 impl Read for SearchReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // 没有命中的文件也可能很大，此时 Sink 不会收到回调。
+        // Files with no matches can still be large, and the sink gets no callbacks for them.
         self.control.check().map_err(io::Error::other)?;
         self.file.read(buf)
     }

@@ -1,4 +1,4 @@
-//! 静态装配 Harness，并通过命令和事件驱动终端。
+//! Assembles the harness and drives the terminal through commands and events.
 
 #![forbid(unsafe_code)]
 
@@ -12,16 +12,16 @@ use std::{
     time::Duration,
 };
 
-use felo_core::{
+use felo::core::{
     ApprovalGate, CoreError, EventReceiver, EventRecvError, Harness, HarnessHandle,
     InMemorySessionStore, InteractiveApprovalGate, ModelProvider, StaticToolProvider, Tool,
     ToolProvider, YoloApproveGate,
 };
-use felo_protocol::{
+use felo::protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope, Item,
     SessionId, TokenUsage, ToolCallStatus, TurnId, TurnOutcome,
 };
-use felo_tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
+use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use tokio::{
     runtime::Handle,
     sync::mpsc,
@@ -45,7 +45,7 @@ impl ApprovalPrompt {
     }
 }
 
-/// 注册 CLI 自带的六个工具。
+/// Registers the six built-in tools used by the CLI.
 pub fn default_tool_provider() -> Arc<dyn ToolProvider> {
     let tools: [Arc<dyn Tool>; 6] = [
         Arc::new(ReadTool),
@@ -58,7 +58,6 @@ pub fn default_tool_provider() -> Arc<dyn ToolProvider> {
     Arc::new(StaticToolProvider::from_tools(tools))
 }
 
-/// 为当前工作区声明最小协作约定。
 pub fn default_system_prompt(workspace: &Path) -> String {
     format!(
         "工作区：{}。先定位相关代码，再做最小修改并运行适当的验证。尊重用户拒绝，说明结果。",
@@ -66,7 +65,7 @@ pub fn default_system_prompt(workspace: &Path) -> String {
     )
 }
 
-/// 装配 CLI 的进程内 Harness。
+/// Assembles the in-process harness used by the CLI.
 pub fn build_harness(
     provider: Arc<dyn ModelProvider>,
     workspace: &Path,
@@ -91,7 +90,7 @@ fn command_id() -> CommandId {
     CommandId::new(format!("cmd-{seq}"))
 }
 
-/// 通过可注入的终端通道驱动单个会话。
+/// Drives one session through injectable terminal channels.
 pub struct CliApp<'a> {
     pub handle: &'a HarnessHandle,
     pub input: mpsc::UnboundedReceiver<String>,
@@ -103,7 +102,7 @@ pub struct CliApp<'a> {
 }
 
 impl CliApp<'_> {
-    /// 有启动提示词时运行一轮，否则循环读取提示词。
+    /// Runs a single turn with a startup prompt, or reads prompts interactively.
     pub async fn run(
         mut self,
         workspace: &Path,
@@ -236,7 +235,7 @@ impl TurnLoop<'_> {
     }
 
     async fn send_cancel_if_needed(&mut self) -> AppResult<()> {
-        // 取消请求可能早于 TurnStarted，拿到回合 ID 后才能发送。
+        // Cancellation can arrive before `TurnStarted`. Wait for the turn ID before sending it.
         if self.cancel_requested
             && !self.cancelling
             && let Some(turn_id) = &self.active
@@ -398,7 +397,7 @@ impl TurnLoop<'_> {
             }
             Event::ApprovalRequested { request } if !self.yolo && !self.cancel_requested => {
                 self.view.prepare_approval()?;
-                // 审批提示出现前排队的输入属于上一执行阶段。
+                // Input queued before the approval prompt belongs to the previous execution phase.
                 discard_input(self.input);
                 self.view.show_approval(&request)?;
                 self.approval = Some(ApprovalPrompt::Decision(request));

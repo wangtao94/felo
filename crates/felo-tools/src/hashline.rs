@@ -1,9 +1,9 @@
-//! 编码读取结果中的行哈希，并解析供编辑使用的行锚点。
+//! Formats line hashes for read results and parses line anchors for edits.
 
 use felo_core::ToolError;
 use sha2::{Digest, Sha256};
 
-/// 从 1 开始的行号与三个十六进制字符组成的内容锚点。
+/// Content anchor made from a one-based line number and three hexadecimal digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineAnchor {
     pub line: usize,
@@ -60,7 +60,7 @@ pub(crate) fn format_display_line(line_no: usize, clean: &str, max_bytes: usize)
         return (format_line(line_no, clean), false);
     }
     let end = clean.floor_char_boundary(max_bytes);
-    // 行锚点始终对应原始内容，展示截断不影响后续编辑的校验。
+    // Hash the original line so display truncation leaves edit validation intact.
     let hash = line_hash(clean.as_bytes());
     (
         format!("{line_no}:{hash}|{} [...truncated]", &clean[..end]),

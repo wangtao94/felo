@@ -1,4 +1,4 @@
-//! 审批后排他新建文件，目标出现时保留原有内容。
+//! Creates a file exclusively after approval, preserving any existing target.
 
 use std::{
     fs,
@@ -149,7 +149,7 @@ fn write_file(
 
     let parent = target.parent().expect("create target has a parent");
     let (ancestor, missing) = existing_ancestor(parent)?;
-    // 创建目录前校验已有祖先，避免 mkdir 沿审批后出现的链接写到其他位置。
+    // Validate existing ancestors before creating directories so a link added after approval cannot redirect the write.
     verify_directory(ancestor)?;
     check_cancel(cancel)?;
     if missing > 0 {

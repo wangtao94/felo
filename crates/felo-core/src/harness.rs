@@ -1,4 +1,4 @@
-//! 管理多会话命令受理、带水位订阅与回合任务监督。
+//! Accepts commands across sessions, manages snapshot-based subscriptions, and supervises turn tasks.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -23,7 +23,7 @@ const REQUEST_CAPACITY: usize = 32;
 const EVENT_CAPACITY: usize = 64;
 const MAX_IDLE_RUNTIMES: usize = 16;
 
-/// 独占会话回合槽位的后台 Actor。
+/// Background actor with exclusive ownership of session turn slots.
 pub struct Harness {
     provider: Arc<dyn ModelProvider>,
     store: Arc<dyn SessionStore>,
@@ -38,7 +38,7 @@ pub struct Harness {
     shutdown_done_tx: watch::Sender<bool>,
 }
 
-/// 装配 Harness 的必需依赖与可选策略。
+/// Required dependencies and optional policies for assembling the harness.
 pub struct HarnessBuilder {
     provider: Arc<dyn ModelProvider>,
     store: Arc<dyn SessionStore>,
@@ -49,14 +49,14 @@ pub struct HarnessBuilder {
     max_steps: usize,
 }
 
-/// 宿主向后台 Actor 提交会话请求和命令的可克隆句柄。
+/// Cloneable handle for submitting session requests and commands to the background actor.
 #[derive(Clone)]
 pub struct HarnessHandle {
     request_tx: mpsc::Sender<ActorRequest>,
     shutdown_done_rx: watch::Receiver<bool>,
 }
 
-/// 接收快照水位之后的事件。落后时可重新订阅取得最新快照。
+/// Receives events after the snapshot's watermark. Resubscribe for a fresh snapshot if the receiver lags.
 pub type EventReceiver = broadcast::Receiver<EventEnvelope>;
 
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
@@ -213,7 +213,7 @@ impl HarnessHandle {
         self.request(ActorRequest::ListSessions).await
     }
 
-    /// 原子获取会话快照和同一代次后续事件的接收端。
+    /// Atomically obtains a session snapshot and a receiver for later events in the same epoch.
     pub async fn subscribe(
         &self,
         session_id: &SessionId,
@@ -222,13 +222,13 @@ impl HarnessHandle {
             .await
     }
 
-    /// 等待 Actor 确认命令受理。
+    /// Waits for the actor to acknowledge command acceptance.
     pub async fn send(&self, command: Command) -> Result<(), CoreError> {
         self.request(|reply_tx| ActorRequest::Command(command, reply_tx))
             .await
     }
 
-    /// 停止受理并等待所有后台回合完成清理。
+    /// Stops accepting requests and waits for all background turns to finish cleanup.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _ = self.request_tx.send(ActorRequest::Shutdown).await;
         let mut shutdown_done_rx = self.shutdown_done_rx.clone();
@@ -278,12 +278,12 @@ impl Harness {
                 Event(EventEnvelope),
             }
             tokio::select! {
-                // 优先回收已结束的任务，后续 Submit 才能看到已释放的槽位。
+                // Reap finished tasks first so the next submission sees the freed slot.
                 biased;
                 Some(joined) = self.turn_tasks.join_next_with_id() => {
                     let (task_id, failed) = match joined {
                         Ok((task_id, Ok(()))) => {
-                            // 正常返回时该任务的全部事件已入队，先折叠再释放槽位。
+                            // A successful task has queued all its events. Apply them before freeing its slot.
                             for _ in 0..turn_event_rx.len() {
                                 self.publish(turn_event_rx.try_recv().expect("事件只有 Actor 消费"));
                             }
@@ -324,7 +324,8 @@ impl Harness {
                 },
             }
         }
-        // 请求队列关闭后仍可能有人调用 shutdown，统一等到排空与任务回收完成。
+        // A shutdown caller can still arrive after the request queue closes. Wait for
+        // queued requests and turn tasks to finish before acknowledging shutdown.
         self.sessions.clear();
         let _ = self.shutdown_done_tx.send(true);
     }
@@ -439,7 +440,7 @@ impl Harness {
     fn evict_idle(&mut self, limit: usize) {
         let mut idle = 0;
         self.sessions.retain(|id, runtime| {
-            // 账本投影可能包含未终结的回合，只有任务槽能说明当前有任务在执行。
+            // The journal can contain unfinished turns. Only the task slot tracks a live turn.
             if self.running_turns.contains_key(id)
                 || runtime.event_broadcast_tx.receiver_count() > 0
             {
@@ -488,7 +489,7 @@ impl Harness {
                 .map(|_| ())
         });
         let task_id = task.id();
-        // 同步登记双向索引，即使任务先结束，Actor 也会在登记后才处理回收。
+        // The actor records both mappings before it can reap the task, even if the task finishes first.
         self.task_sessions.insert(task_id, session_id.clone());
         self.running_turns.insert(
             session_id,
@@ -501,7 +502,7 @@ impl Harness {
     }
 
     fn remove_turn(&mut self, task_id: Id, failed: bool) {
-        // panic 没有任务返回值，仍可通过 JoinError 的任务 ID 同步回收两个条目。
+        // After a panic, the join error still carries the task ID needed to remove both mappings.
         let session_id = self.task_sessions.remove(&task_id).expect("任务已登记会话");
         let running = self
             .running_turns

@@ -1,18 +1,23 @@
 [workspace]
 resolver = "3"
-members = ["crates/felo-protocol", "crates/felo-core", "crates/felo-tools", "crates/felo-cli"]
+members = ["crates/felo", "crates/felo-protocol", "crates/felo-core", "crates/felo-tools", "crates/felo-cli"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
+repository = "https://github.com/wangtao94/felo"
+readme = "README.md"
+keywords = ["agent", "ai", "llm", "harness", "coding-agent"]
+categories = ["development-tools", "asynchronous"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-felo-protocol = { path = "crates/felo-protocol" }
-felo-core = { path = "crates/felo-core" }
-felo-tools = { path = "crates/felo-tools" }
+felo = { version = "0.1.0", path = "crates/felo" }
+felo-protocol = { version = "0.1.0", path = "crates/felo-protocol" }
+felo-core = { version = "0.1.0", path = "crates/felo-core" }
+felo-tools = { version = "0.1.0", path = "crates/felo-tools" }
 async-trait = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "rt", "macros"] }

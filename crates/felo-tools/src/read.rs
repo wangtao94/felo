@@ -1,4 +1,4 @@
-//! 以带行哈希的分页结果读取 UTF-8 文本文件。
+//! Reads pages of UTF-8 text with line hashes.
 
 use std::{
     fs::File,
@@ -23,7 +23,7 @@ const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_SINGLE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
-/// 准备审批所需的路径和预览，获准后在阻塞线程读取文件。
+/// Prepares the approval path and preview, then reads the file on a blocking thread after approval.
 pub struct ReadTool;
 
 #[derive(Deserialize)]
@@ -158,7 +158,8 @@ fn read_file_blocking(
         let (formatted, line_truncated) =
             format_display_line(line_no, strip_line_ending(line), MAX_LINE_DISPLAY_BYTES);
         let has_more = !reader.fill_buf().map_err(io_error)?.is_empty();
-        // 按纳入本行后可能出现的最长页头估算预算，确保后续因字节上限早停时总输出不超预算。
+        // Allow for the longest header after adding this line so the page still fits
+        // if it hits the byte cap.
         let worst_stop = if !has_more {
             PageStop::Eof
         } else if emitted + 1 == limit {
@@ -214,7 +215,7 @@ fn read_bounded_line(
     display: &str,
 ) -> Result<bool, ToolError> {
     buf.clear();
-    // 限制单行读取上限，防止 8 KiB 之后出现超长无换行内容导致内存膨胀。
+    // Cap each line so a long run without newlines beyond the 8 KiB binary check cannot exhaust memory.
     let read = reader
         .by_ref()
         .take(MAX_SINGLE_LINE_BYTES as u64 + 1)

@@ -1,4 +1,4 @@
-//! 以统一的请求与事件流隔离具体模型协议。
+//! Adapts model-specific protocols to a common request and event stream.
 
 pub mod openai_chat;
 mod sse;
@@ -64,7 +64,7 @@ pub enum ModelEvent {
 
 pub type ModelStream = mpsc::Receiver<Result<ModelEvent, ProviderError>>;
 
-/// 将模型响应解码为内核可消费的统一事件流。
+/// Turns model responses into a common event stream for the runtime.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn provider_name(&self) -> &str;

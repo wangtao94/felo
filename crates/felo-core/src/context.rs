@@ -1,4 +1,4 @@
-//! 从事实账本生成当前模型所需的历史上下文。
+//! Builds model context from the session journal.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -18,7 +18,7 @@ pub struct ContextInput<'a> {
     pub system_prompt: Option<&'a str>,
 }
 
-/// 将会话账本和当前工具定义投影为模型请求。
+/// Projects the session journal and current tool definitions into a model request.
 pub trait ContextBuilder: Send + Sync {
     fn build(&self, input: ContextInput<'_>) -> Result<ModelRequest, CoreError>;
 }
@@ -83,7 +83,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
                 } => {
                     let message = assistant.get_or_insert_with(AssistantMessage::default);
                     message.text.push_str(text);
-                    // 续传块只由原 Provider 解释，跨 Provider 回传会混入对方无法识别的私有数据。
+                    // Only the originating provider can interpret its opaque continuation data.
                     message.opaque_blocks.extend(
                         opaque_blocks
                             .iter()

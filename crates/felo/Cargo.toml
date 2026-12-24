@@ -1,0 +1,19 @@
+[package]
+name = "felo"
+description = "Embeddable agent harness with a data protocol and optional built-in tools"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["tools"]
+tools = ["dep:felo-tools"]
+
+[dependencies]
+felo-protocol.workspace = true
+felo-core.workspace = true
+felo-tools = { workspace = true, optional = true }

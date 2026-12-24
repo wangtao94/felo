@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
+use felo::core::{OpenAiChatConfig, OpenAiChatProvider};
 use felo_cli::{
     app::{CliApp, build_harness},
     config::{CliConfig, Launch},
 };
-use felo_core::{OpenAiChatConfig, OpenAiChatProvider};
 use std::{
     env,
     io::{self, IsTerminal},

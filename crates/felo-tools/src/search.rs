@@ -1,4 +1,4 @@
-//! 统一只读检索的路径、遍历和输出预算。
+//! Shares path, traversal, and output limits across read-only searches.
 
 use std::{
     fs, io,
@@ -123,7 +123,7 @@ impl SearchTarget {
             return Err(search_error(root, "search target changed type"));
         }
 
-        // 遍历器总会纳入显式根路径，需单独排除直接指定的 .git 内部路径。
+        // Walkers always include the explicit root, so reject roots inside `.git` here.
         if root.components().any(|part| part.as_os_str() == ".git") {
             return Ok(());
         }
@@ -243,7 +243,7 @@ impl<'a> SearchOutput<'a> {
     }
 
     pub(crate) fn finish(mut self, empty_message: impl FnOnce() -> String) -> ToolOutput {
-        // 仅在确实有遗漏时为截断提示腾出空间，并始终保留首条命中。
+        // Make room for the truncation notice only when matches were omitted, and always retain the first match.
         while self.lines.len() > 1
             && self.header(self.lines.len(), self.stop).len() + self.line_bytes > MAX_OUTPUT_BYTES
         {

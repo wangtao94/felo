@@ -11,12 +11,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use felo_cli::app::{CliApp, build_harness};
-use felo_core::{
+use felo::core::{
     ChatMessage, HarnessHandle, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     ProposedToolCall, ProviderError, StopReason,
 };
-use felo_protocol::{TokenUsage, ToolCallOutcome, TurnPhase};
+use felo::protocol::{TokenUsage, ToolCallOutcome, TurnPhase};
+use felo_cli::app::{CliApp, build_harness};
 use serde_json::{Value, json};
 use tokio::{
     runtime::Handle,

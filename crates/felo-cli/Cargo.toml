@@ -1,13 +1,21 @@
 [package]
 name = "felo-cli"
+description = "Terminal client for the felo agent harness"
 edition.workspace = true
 version.workspace = true
-license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "felo"
+path = "src/main.rs"
+doc = false
 
 [dependencies]
-felo-core.workspace = true
-felo-protocol.workspace = true
-felo-tools.workspace = true
+felo.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]

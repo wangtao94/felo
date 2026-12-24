@@ -1,4 +1,4 @@
-//! 将工具路径解析为真实路径与审批预览所用的展示路径。
+//! Resolves tool targets to real paths and display paths for approval previews.
 
 use std::{
     fs,
@@ -8,7 +8,7 @@ use std::{
 
 use felo_core::ToolError;
 
-/// 文件系统操作与工具预览使用的同一目标。
+/// A single target shared by filesystem operations and tool previews.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPath {
     absolute: PathBuf,
@@ -57,7 +57,7 @@ pub fn resolve_for_create(workspace_root: &Path, raw: &str) -> Result<ResolvedPa
     let CandidatePath { root, target } = CandidatePath::prepare(workspace_root, raw)?;
     require_missing(&target)?;
 
-    // `..` 的实际指向取决于已有祖先中的符号链接。
+    // Symlinks in existing ancestors determine where `..` resolves.
     for ancestor in target.ancestors().skip(1) {
         match fs::symlink_metadata(ancestor) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,

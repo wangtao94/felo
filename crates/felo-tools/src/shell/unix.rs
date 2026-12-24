@@ -24,7 +24,7 @@ use super::{
     CapturedStream, OutputBudget, ShellExecution, ShellExecutor, ShellExitStatus, ShellRequest,
 };
 
-/// 使用独立进程组执行命令，在超时或取消时清理同组后代。
+/// Runs commands in a dedicated process group so timeout or cancellation can clean up descendants.
 pub struct UnixShellExecutor {
     grace_period: Duration,
     drain_timeout: Duration,
@@ -49,7 +49,8 @@ impl UnixShellExecutor {
     }
 
     async fn terminate_group(&self, child: &mut Child, pgid: Pid) -> Result<(), ToolError> {
-        // 两次组信号之间不能回收组长，否则 PID 可能被复用。管道 EOF 也不代表组内进程已退出。
+        // Keep the group leader unreaped between signals to prevent PID reuse.
+        // Pipe EOF can arrive while group members are still running.
         let term = signal_group(pgid, Signal::TERM);
         sleep(self.grace_period).await;
         let kill = signal_group(pgid, Signal::KILL);
@@ -96,7 +97,7 @@ impl ShellExecutor for UnixShellExecutor {
 
         let drain_stop = CancellationToken::new();
         let _stop_on_drop = drain_stop.clone().drop_guard();
-        // 两条管道都可能先写满，独立读取可避免子进程等待无人读取的管道。
+        // Drain both pipes independently so the child cannot block on whichever fills first.
         let stdout_task = tokio::spawn(drain(
             child.stdout.take().expect("piped stdout"),
             request.output_budget,

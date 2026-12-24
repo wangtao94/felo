@@ -1,4 +1,4 @@
-//! 将行锚点绑定到审批时的文件快照，并在执行时原子替换。
+//! Binds line anchors to the file snapshot used for approval, then replaces the file atomically.
 
 use std::{
     fs::{self, File},
@@ -246,7 +246,7 @@ fn prepare_edit(
         verify_anchor(resolved.display(), &lines, anchor)?;
     }
     edits.sort_unstable_by_key(|edit| (edit.start.line, edit.position));
-    // 按原始行号及行内位置排序后，区间重叠和共享插入间隙必然出现在相邻项。
+    // Sorting by original line and offset puts overlaps and shared insertion points next to each other.
     for pair in edits.windows(2) {
         if pair[0].conflicts_with_next(&pair[1]) {
             return Err(ToolError::InvalidArguments(format!(
@@ -326,7 +326,7 @@ fn apply_edits(before: &str, lines: &[&str], edits: &[Edit]) -> String {
         Some((first, _)) if first.ends_with('\r') => "\r\n",
         _ => "\n",
     };
-    // 从底部拼接未改动的片段，原始索引不受插入或删除影响。
+    // Work backward so insertions and deletions leave earlier offsets valid.
     let mut reversed = Vec::new();
     let mut cursor = lines.len();
     for edit in edits.iter().rev() {

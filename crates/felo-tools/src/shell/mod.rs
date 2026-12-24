@@ -1,4 +1,4 @@
-//! 准备前景 Shell 的审批动作，并通过纯值接口执行命令。
+//! Prepares foreground shell commands for approval and executes them through a value-only interface.
 
 mod buffer;
 #[cfg(unix)]
@@ -79,7 +79,7 @@ pub enum ShellExecution {
     Cancelled,
 }
 
-/// 隔离平台进程管理，调用方只交换命令与捕获结果。
+/// Isolates platform process control behind command inputs and captured results.
 #[async_trait]
 pub trait ShellExecutor: Send + Sync {
     async fn execute(
@@ -111,7 +111,7 @@ impl Default for ShellConfig {
     }
 }
 
-/// 将审批所见的命令与工作目录绑定到一次前景执行。
+/// Binds the command and working directory shown for approval to a single foreground run.
 pub struct ShellTool {
     executor: Arc<dyn ShellExecutor>,
     config: ShellConfig,
@@ -248,7 +248,7 @@ impl Tool for ShellTool {
             action,
             move |cancel| async move {
                 check_cancel(&cancel)?;
-                // 审批期间目录可能被删除或替换，执行前复核真实路径。
+                // Recheck the resolved directory before execution because it can disappear or be replaced during approval.
                 tokio::task::spawn_blocking(move || verify_directory(resolved.absolute()))
                     .await
                     .map_err(|error| ToolError::ExecutionFailed(error.to_string()))??;
@@ -304,7 +304,7 @@ fn format_execution(
     }
     buffer::append_stream(&mut content, "stdout", &stdout);
     buffer::append_stream(&mut content, "stderr", &stderr);
-    // 非 UTF-8 字节替换为 U+FFFD 后可能膨胀，展示上限按解码后的字节数计算。
+    // Replacement characters can expand invalid UTF-8, so apply the display limit to decoded bytes.
     let display_truncated = content.len() > max_display_bytes;
     if display_truncated {
         let marker = "\n[output truncated at display limit]";

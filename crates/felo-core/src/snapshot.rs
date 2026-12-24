@@ -1,4 +1,4 @@
-//! 将事实账本与实时事件投影为面向前端的会话快照。
+//! Projects journal records and live events into session snapshots for clients.
 
 use std::collections::HashMap;
 
@@ -12,7 +12,7 @@ use crate::{
     store::{JournalEntry, JournalRecord, Session},
 };
 
-/// 按账本顺序重建快照，事件流的水位由运行时另行设置。
+/// Rebuilds a snapshot in journal order. The runtime sets the event watermark separately.
 pub fn project_snapshot(
     session: &Session,
     records: &[JournalRecord],
@@ -20,7 +20,7 @@ pub fn project_snapshot(
     SnapshotProjector::from_records(session, records).map(SnapshotProjector::into_snapshot)
 }
 
-/// 在同一快照上折叠持久事实或有序的实时事件。
+/// Applies persisted records or ordered live events to the same snapshot.
 pub struct SnapshotProjector {
     snapshot: SessionSnapshot,
     folded_items: HashMap<ItemId, usize>,
@@ -210,7 +210,7 @@ impl SnapshotProjector {
         Ok(())
     }
 
-    /// 消费同一会话的有序事件，由调用方管理事件水位和代次。
+    /// Applies ordered events from one session. The caller tracks the watermark and stream epoch.
     pub fn apply_event(&mut self, turn_id: Option<&TurnId>, event: &Event) {
         match event {
             Event::TurnStarted { user_item_id, text } => {
@@ -321,7 +321,7 @@ impl SnapshotProjector {
     fn set_turn_phase(&mut self, phase: TurnPhase) {
         if let Some(active) = self.snapshot.active_turn.as_mut() {
             active.phase = phase;
-            // 平铺的审批只在当前回合等待审批时有效。
+            // The top-level approval is valid only while the active turn awaits approval.
             if phase != TurnPhase::AwaitingApproval {
                 self.snapshot.pending_approval = None;
             }

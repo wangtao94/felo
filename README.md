@@ -4,6 +4,8 @@
 
 **A minimal, embeddable, UI-agnostic Coding Agent Harness in Rust.**
 
+*Pronounced `/ˈfɛloʊ/` — from **fellow**, a calm, transparent coding companion you actually own.*
+
 [![CI](https://github.com/wangtao94/felo/actions/workflows/ci.yml/badge.svg)](https://github.com/wangtao94/felo/actions/workflows/ci.yml)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](./crates/felo/src/lib.rs)
@@ -32,6 +34,14 @@ Most mature coding agents are large, opaque, and tightly coupled to a specific C
 - **Architecture as Documentation**: Specs and ADRs live in [`.compass/`](./.compass/INDEX.md), making every trade-off explicit and auditable.
 
 ## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/architecture-light.svg" />
+    <img src="./assets/architecture-light.svg" alt="felo architecture diagram" width="900" />
+  </picture>
+</p>
 
 `felo` is structured as a unidirectional Cargo workspace:
 

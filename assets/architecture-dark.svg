@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-label="felo architecture diagram">
+  <defs>
+    <marker id="arrow-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#60A5FA"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <style>
+      .bg { fill: #0D1117; }
+      .frame { fill: #161B22; stroke: #30363D; stroke-width: 1.5; }
+      .card { fill: #161B22; stroke: #30363D; stroke-width: 1.5; }
+      .card-dashed { fill: #131820; stroke: #484F58; stroke-width: 1.5; stroke-dasharray: 6 4; }
+      .card-proto { fill: #122033; stroke: #3B82F6; stroke-width: 1.5; }
+      .card-core { fill: #261910; stroke: #F97316; stroke-width: 1.5; }
+      .card-trait { fill: #0D1117; stroke: #30363D; stroke-width: 1.5; }
+      .card-inner { fill: #0D1117; stroke: #484F58; stroke-width: 1.2; }
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #F0F6FC; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 500; fill: #9CA3AF; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 600; fill: #F0F6FC; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #9CA3AF; }
+      .badge { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #FDBA74; }
+      .badge-bg { fill: #3B1F0F; stroke: #F97316; stroke-width: 1; }
+      .section-label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; fill: #8B949E; }
+      .flow-blue { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #60A5FA; }
+      .flow-green { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #34D399; }
+      .flow-muted { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect class="bg" x="0" y="0" width="960" height="560" rx="12"/>
+
+  <!-- Layer 1: Pluggable Frontends / Embedders -->
+  <text class="section-label" x="32" y="34">CLIENTS &amp; EMBEDDERS (UI-AGNOSTIC)</text>
+
+  <rect class="card" x="32" y="46" width="276" height="70" rx="10"/>
+  <text class="title" x="170" y="75" text-anchor="middle">Your Rust Application</text>
+  <text class="subtitle" x="170" y="97" text-anchor="middle">Custom Server / Domain Agent / IDE</text>
+
+  <rect class="card" x="342" y="46" width="276" height="70" rx="10"/>
+  <text class="title" x="480" y="75" text-anchor="middle">felo-cli</text>
+  <text class="subtitle" x="480" y="97" text-anchor="middle">Reference Composition Root (felo bin)</text>
+
+  <rect class="card-dashed" x="652" y="46" width="276" height="70" rx="10"/>
+  <text class="title" x="790" y="75" text-anchor="middle">felo-app (Planned · M3)</text>
+  <text class="subtitle" x="790" y="97" text-anchor="middle">Interactive TUI / Desktop Client</text>
+
+  <!-- Arrows between Clients and Facade -->
+  <line x1="170" y1="116" x2="170" y2="162" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrow-accent)"/>
+  <line x1="468" y1="116" x2="468" y2="162" stroke="#60A5FA" stroke-width="1.8" marker-end="url(#arrow-accent)"/>
+  <line x1="492" y1="162" x2="492" y2="116" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrow-emerald)"/>
+  <line x1="790" y1="116" x2="790" y2="162" stroke="#6E7681" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#arrow-primary)"/>
+
+  <text class="flow-blue" x="456" y="144" text-anchor="end">Command (Submit / Cancel / Approve)</text>
+  <text class="flow-green" x="504" y="144" text-anchor="start">EventEnvelope + SessionSnapshot</text>
+
+  <!-- Layer 2: felo Facade Box -->
+  <rect class="frame" x="32" y="166" width="896" height="196" rx="12"/>
+  <text class="section-label" x="52" y="190">felo (PUBLIC FACADE CRATE)</text>
+
+  <rect class="badge-bg" x="744" y="176" width="164" height="22" rx="11"/>
+  <text class="badge" x="826" y="191" text-anchor="middle">#![forbid(unsafe_code)]</text>
+
+  <!-- felo-protocol -->
+  <rect class="card-proto" x="52" y="206" width="268" height="136" rx="10"/>
+  <text class="title" x="186" y="234" text-anchor="middle">felo-protocol</text>
+  <text class="subtitle" x="186" y="255" text-anchor="middle">Pure JSON Data Contracts (serde only)</text>
+  <line x1="72" y1="268" x2="300" y2="268" stroke="#1E3A5F" stroke-width="1"/>
+  <text class="mono-sm" x="74" y="288">• Command / Event / EventEnvelope</text>
+  <text class="mono-sm" x="74" y="307">• SessionSnapshot + stream_epoch</text>
+  <text class="mono-sm" x="74" y="326">• OpaqueBlock (provider-isolated)</text>
+
+  <!-- Bidirectional connector between protocol and core -->
+  <line x1="320" y1="274" x2="358" y2="274" stroke="#94A3B8" stroke-width="1.8" marker-start="url(#arrow-primary)" marker-end="url(#arrow-primary)"/>
+
+  <!-- felo-core -->
+  <rect class="card-core" x="362" y="206" width="546" height="136" rx="10"/>
+  <text class="title" x="635" y="234" text-anchor="middle">felo-core (Harness Engine)</text>
+  <text class="subtitle" x="635" y="255" text-anchor="middle">Tokio Async Actor Runtime · Static Composition</text>
+  <line x1="382" y1="268" x2="888" y2="268" stroke="#4D2A14" stroke-width="1"/>
+
+  <rect class="card-inner" x="382" y="280" width="156" height="48" rx="8"/>
+  <text class="mono" x="460" y="301" text-anchor="middle">Harness Actor</text>
+  <text class="mono-sm" x="460" y="318" text-anchor="middle">Watermark &amp; Sequencing</text>
+
+  <rect class="card-inner" x="556" y="280" width="158" height="48" rx="8"/>
+  <text class="mono" x="635" y="301" text-anchor="middle">TurnRunner</text>
+  <text class="mono-sm" x="635" y="318" text-anchor="middle">State Machine &amp; Cancel</text>
+
+  <rect class="card-inner" x="732" y="280" width="156" height="48" rx="8"/>
+  <text class="mono" x="810" y="301" text-anchor="middle">PermissionEval</text>
+  <text class="mono-sm" x="810" y="318" text-anchor="middle">Allow / Ask / Deny</text>
+
+  <!-- Clean connector between felo-core and Capability Traits frame -->
+  <line x1="480" y1="362" x2="480" y2="398" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow-primary)"/>
+  <text class="flow-muted" x="494" y="384" text-anchor="start">Static Trait Wiring (Dependency Inversion)</text>
+
+  <!-- Layer 3: 5 Thin Capability Traits Frame -->
+  <rect class="frame" x="32" y="402" width="896" height="138" rx="12"/>
+  <text class="section-label" x="52" y="425">5 THIN CAPABILITY BOUNDARIES (SWAP WITHOUT FORKING CORE)</text>
+
+  <rect class="card-trait" x="52" y="438" width="160" height="86" rx="10"/>
+  <text class="mono" x="132" y="462" text-anchor="middle">ModelProvider</text>
+  <text class="subtitle" x="132" y="484" text-anchor="middle">OpenAI Chat SSE</text>
+  <text class="mono-sm" x="132" y="504" text-anchor="middle">Anthropic (M1)</text>
+
+  <rect class="card-trait" x="226" y="438" width="160" height="86" rx="10"/>
+  <text class="mono" x="306" y="462" text-anchor="middle">ToolProvider</text>
+  <text class="subtitle" x="306" y="484" text-anchor="middle">felo-tools (opt-in)</text>
+  <text class="mono-sm" x="306" y="504" text-anchor="middle">6 built-in tools</text>
+
+  <rect class="card-trait" x="400" y="438" width="160" height="86" rx="10"/>
+  <text class="mono" x="480" y="462" text-anchor="middle">ApprovalGate</text>
+  <text class="subtitle" x="480" y="484" text-anchor="middle">Two-Phase Gate</text>
+  <text class="mono-sm" x="480" y="504" text-anchor="middle">Interactive / Yolo</text>
+
+  <rect class="card-trait" x="574" y="438" width="160" height="86" rx="10"/>
+  <text class="mono" x="654" y="462" text-anchor="middle">SessionStore</text>
+  <text class="subtitle" x="654" y="484" text-anchor="middle">InMemory Ledger</text>
+  <text class="mono-sm" x="654" y="504" text-anchor="middle">SQLite WAL (M1)</text>
+
+  <rect class="card-trait" x="748" y="438" width="160" height="86" rx="10"/>
+  <text class="mono" x="828" y="462" text-anchor="middle">ContextBuilder</text>
+  <text class="subtitle" x="828" y="484" text-anchor="middle">Full History</text>
+  <text class="mono-sm" x="828" y="504" text-anchor="middle">Compaction (M4)</text>
+</svg>

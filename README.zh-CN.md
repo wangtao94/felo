@@ -4,6 +4,8 @@
 
 **极简、可嵌入、前端无关的 Rust Coding Agent Harness 内核。**
 
+*读作 `/ˈfɛloʊ/` — 源自 **fellow**（伙伴），一个克制、透明、完全由你掌控的编码伙伴。*
+
 [![CI](https://github.com/wangtao94/felo/actions/workflows/ci.yml/badge.svg)](https://github.com/wangtao94/felo/actions/workflows/ci.yml)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](./crates/felo/src/lib.rs)
@@ -32,6 +34,14 @@
 - **规格与决策透明**：完整产品规格、技术架构与 ADR 保存在 [`.compass/`](./.compass/INDEX.md)，每项关键取舍均有据可查。
 
 ## 架构分层
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/architecture-light.svg" />
+    <img src="./assets/architecture-light.svg" alt="felo 架构图" width="900" />
+  </picture>
+</p>
 
 `felo` 采用单向依赖的 5-crate Cargo Workspace：
 

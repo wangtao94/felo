@@ -1,7 +1,7 @@
 //! Reads pages of UTF-8 text with line hashes.
 
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Seek},
 };
 
@@ -76,14 +76,7 @@ impl Tool for ReadTool {
             ));
         }
         let resolved = resolve_existing(&ctx.workspace_root, &args.path)?;
-        let metadata = std::fs::metadata(resolved.absolute())
-            .map_err(|error| read_error(resolved.display(), error))?;
-        if metadata.is_dir() {
-            return Err(read_error(
-                resolved.display(),
-                "path is a directory; use glob to list files",
-            ));
-        }
+        check_regular_file(&resolved)?;
         let preview = ToolPreview {
             summary: format!(
                 "Read {} from line {offset} (up to {limit} lines)",
@@ -110,6 +103,22 @@ impl Tool for ReadTool {
     }
 }
 
+fn check_regular_file(resolved: &ResolvedPath) -> Result<(), ToolError> {
+    let display = resolved.display();
+    let metadata =
+        fs::symlink_metadata(resolved.absolute()).map_err(|error| read_error(display, error))?;
+    if metadata.is_dir() {
+        return Err(read_error(
+            display,
+            "path is a directory; use glob to list files",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(read_error(display, "expected a regular file"));
+    }
+    Ok(())
+}
+
 fn read_file_blocking(
     resolved: &ResolvedPath,
     offset: usize,
@@ -119,6 +128,7 @@ fn read_file_blocking(
     check_cancel(cancel)?;
     let display = resolved.display();
     let io_error = |error: std::io::Error| read_error(display, error);
+    check_regular_file(resolved)?;
     let mut file = File::open(resolved.absolute()).map_err(io_error)?;
     let file_len = file.metadata().map_err(io_error)?.len();
     let mut output = ToolOutput {

@@ -376,14 +376,18 @@ fn replace_file(
         ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory => conflict(),
         _ => path_error(target, error),
     };
-    let metadata = fs::symlink_metadata(target).map_err(check_error)?;
-    if !metadata.is_file() {
-        return Err(conflict());
-    }
-    let raw = read_bounded(File::open(target).map_err(check_error)?).map_err(check_error)?;
-    if raw.len() > MAX_FILE_BYTES || <[u8; 32]>::from(Sha256::digest(&raw)) != expected_sha256 {
-        return Err(conflict());
-    }
+    let verify_target = || {
+        let metadata = fs::symlink_metadata(target).map_err(check_error)?;
+        if !metadata.is_file() {
+            return Err(conflict());
+        }
+        let raw = read_bounded(File::open(target).map_err(check_error)?).map_err(check_error)?;
+        if raw.len() > MAX_FILE_BYTES || <[u8; 32]>::from(Sha256::digest(&raw)) != expected_sha256 {
+            return Err(conflict());
+        }
+        Ok(metadata)
+    };
+    let metadata = verify_target()?;
     check_cancel(cancel)?;
 
     let io_error = |error| path_error(target, error);
@@ -395,6 +399,7 @@ fn replace_file(
     temp.flush().map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
     verify_directory(parent)?;
+    verify_target()?;
     check_cancel(cancel)?;
     temp.persist(target)
         .map_err(|error| io_error(error.error))?;

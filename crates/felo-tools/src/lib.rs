@@ -1,7 +1,7 @@
 //! Built-in tools that implement `felo_core::Tool`.
 //! Keeps file I/O, search dependencies, and platform process control outside `felo-core`.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod diff;
 pub mod edit;

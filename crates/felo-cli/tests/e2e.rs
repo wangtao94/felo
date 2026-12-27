@@ -1,11 +1,10 @@
-//! 通过 CLI 协议入口验收内核和真实工具的协作闭环。
-#![forbid(unsafe_code)]
-
+//! Exercises the harness and built-in tools through the CLI.
 use std::{
     collections::VecDeque,
     fs,
     io::{self, Write},
     path::Path,
+    process::ExitCode,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -269,7 +268,7 @@ async fn run_app(
         .await
         .expect("shutdown did not finish")
         .unwrap();
-    result.unwrap();
+    let _ = result.unwrap();
     assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     assert!(script.0.lock().unwrap().is_empty(), "unused model steps");
     let output = String::from_utf8(output).unwrap();
@@ -278,6 +277,53 @@ async fn run_app(
         assert!(!output.contains(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c)));
     }
     output
+}
+
+#[tokio::test]
+async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_once() {
+    let workspace = tempfile::tempdir().unwrap();
+    let step: Step = Box::new(|_, _| {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(Err(ProviderError::Network("connection lost".into())))
+            .unwrap();
+        rx
+    });
+    let handle = build_harness(
+        Arc::new(Script(Mutex::new(VecDeque::from([step])))),
+        workspace.path(),
+        false,
+        &Handle::current(),
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit_code = CliApp {
+        handle: &handle,
+        input: mpsc::unbounded_channel().1,
+        cancel: mpsc::unbounded_channel().1,
+        out: &mut out,
+        err: &mut err,
+        yolo: false,
+        tty: false,
+    }
+    .run(workspace.path(), "script-model", Some("try a turn".into()))
+    .await
+    .unwrap();
+    assert_eq!(exit_code, ExitCode::FAILURE);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "[network] connection lost\n"
+    );
+    assert!(String::from_utf8(out).unwrap().contains("[Failed]"));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn closed_session_stream_resubscribes_and_recovers_the_failed_turn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let step: Step = Box::new(|_, _| panic!("injected provider panic"));
+    let output = run(workspace.path(), vec![step], false, None, |_| async {}).await;
+    assert!(output.contains("[resyncing after the session event stream closed]"));
+    assert!(output.contains("[Failed]"));
 }
 
 #[tokio::test]

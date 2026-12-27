@@ -2,6 +2,14 @@
 resolver = "3"
 members = ["crates/felo", "crates/felo-protocol", "crates/felo-core", "crates/felo-tools", "crates/felo-cli"]
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"

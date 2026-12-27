@@ -1,8 +1,13 @@
 //! Accepts commands across sessions, manages snapshot-based subscriptions, and supervises turn tasks.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use felo_protocol::{Command, EventEnvelope, SessionId, SessionSnapshot, TurnId};
+use felo_protocol::{
+    Command, EventEnvelope, SessionId, SessionSnapshot, ToolCallOutcome, TurnId, TurnOutcome,
+};
 pub use tokio::sync::broadcast::error::RecvError as EventRecvError;
 use tokio::{
     runtime::Handle,
@@ -15,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     ApprovalGate, ContextBuilder, CoreError, FullHistoryContextBuilder, InteractiveApprovalGate,
     ModelProvider, Session, SessionStore, SnapshotProjector, StaticToolProvider, ToolProvider,
-    store::now_ms,
+    store::{JournalEntry, JournalRecord, now_ms},
     turn::{DEFAULT_MAX_STEPS, TurnRunner},
 };
 
@@ -232,8 +237,11 @@ impl HarnessHandle {
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _ = self.request_tx.send(ActorRequest::Shutdown).await;
         let mut shutdown_done_rx = self.shutdown_done_rx.clone();
-        let _ = shutdown_done_rx.wait_for(|&done| done).await;
-        Ok(())
+        shutdown_done_rx
+            .wait_for(|&done| done)
+            .await
+            .map(|_| ())
+            .map_err(|_| CoreError::HarnessClosed)
     }
 
     async fn request<T>(
@@ -285,14 +293,11 @@ impl Harness {
                         Ok((task_id, Ok(()))) => {
                             // A successful task has queued all its events. Apply them before freeing its slot.
                             for _ in 0..turn_event_rx.len() {
-                                self.publish(turn_event_rx.try_recv().expect("事件只有 Actor 消费"));
+                                self.publish(turn_event_rx.try_recv().expect("only the actor consumes turn events"));
                             }
                             (task_id, false)
                         }
-                        Ok((task_id, Err(error))) => {
-                            eprintln!("回合任务失败：{error}");
-                            (task_id, true)
-                        }
+                        Ok((task_id, Err(_))) => (task_id, true),
                         Err(error) => (error.id(), true),
                     };
                     self.remove_turn(task_id, failed);
@@ -358,7 +363,7 @@ impl Harness {
             ActorRequest::Command(command, reply_tx) => {
                 let _ = reply_tx.send(self.accept_command(command).await);
             }
-            ActorRequest::Shutdown => unreachable!("关闭请求由 Actor 循环处理"),
+            ActorRequest::Shutdown => unreachable!("the actor loop handles shutdown requests"),
         }
     }
 
@@ -419,8 +424,20 @@ impl Harness {
     async fn mount(&mut self, session_id: &SessionId) -> Result<&SessionRuntime, CoreError> {
         if !self.sessions.contains_key(session_id) {
             let session = self.store.get_session(session_id).await?;
+            let expected = self.provider.provider_name();
+            if session.provider != expected {
+                return Err(CoreError::ProviderMismatch {
+                    session_id: session_id.clone(),
+                    expected: expected.to_owned(),
+                    actual: session.provider,
+                });
+            }
             let records = self.store.load_journal(session_id).await?;
-            let projector = SnapshotProjector::from_records(&session, &records)?;
+            let mut projector = SnapshotProjector::from_records(&session, &records)?;
+            if !self.running_turns.contains_key(session_id) {
+                self.reconcile_unfinished_turn(session_id, &records, &mut projector)
+                    .await?;
+            }
             self.evict_idle(MAX_IDLE_RUNTIMES - 1);
             let stream_epoch = self.stream_epochs.entry(session_id.clone()).or_default();
             *stream_epoch = stream_epoch.checked_add(1).expect("stream_epoch overflow");
@@ -435,6 +452,73 @@ impl Harness {
             );
         }
         Ok(&self.sessions[session_id])
+    }
+
+    async fn reconcile_unfinished_turn(
+        &self,
+        session_id: &SessionId,
+        records: &[JournalRecord],
+        projector: &mut SnapshotProjector,
+    ) -> Result<(), CoreError> {
+        let Some(active) = &projector.snapshot().active_turn else {
+            return Ok(());
+        };
+        let turn_id = &active.id;
+        let start = records
+            .iter()
+            .rposition(|record| matches!(&record.entry, JournalEntry::TurnStarted { .. }))
+            .expect("an active journal turn has a start record");
+        let tail = &records[start + 1..];
+        let mut started = HashSet::new();
+        let mut finished = HashSet::new();
+        for record in tail {
+            match &record.entry {
+                JournalEntry::ToolExecutionStarted {
+                    turn_id: id,
+                    item_id,
+                } if id == turn_id => {
+                    started.insert(item_id);
+                }
+                JournalEntry::ToolExecutionFinished {
+                    turn_id: id,
+                    item_id,
+                    ..
+                } if id == turn_id => {
+                    finished.insert(item_id);
+                }
+                _ => {}
+            }
+        }
+        let mut entries = Vec::new();
+        for record in tail {
+            if let JournalEntry::ToolCallProposed {
+                turn_id: id,
+                item_id,
+                ..
+            } = &record.entry
+                && id == turn_id
+                && !finished.contains(item_id)
+            {
+                let outcome = if started.contains(item_id) {
+                    ToolCallOutcome::InterruptedUnknown
+                } else {
+                    ToolCallOutcome::CancelledBeforeExecution
+                };
+                entries.push(JournalEntry::ToolExecutionFinished {
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    outcome,
+                });
+            }
+        }
+        entries.push(JournalEntry::TurnFinished {
+            turn_id: turn_id.clone(),
+            outcome: TurnOutcome::Failed,
+        });
+        for record in self.store.append_entries(session_id, entries).await? {
+            projector.apply_entry(&record.entry)?;
+        }
+        Ok(())
     }
 
     fn evict_idle(&mut self, limit: usize) {
@@ -503,11 +587,14 @@ impl Harness {
 
     fn remove_turn(&mut self, task_id: Id, failed: bool) {
         // After a panic, the join error still carries the task ID needed to remove both mappings.
-        let session_id = self.task_sessions.remove(&task_id).expect("任务已登记会话");
+        let session_id = self
+            .task_sessions
+            .remove(&task_id)
+            .expect("turn task has a registered session");
         let running = self
             .running_turns
             .remove(&session_id)
-            .expect("会话已登记任务");
+            .expect("session has a registered turn task");
         debug_assert_eq!(running.task_id, task_id);
         if failed {
             self.sessions.remove(&session_id);
@@ -519,6 +606,29 @@ impl Harness {
 mod tests {
     use super::*;
     use felo_protocol::Event;
+
+    #[tokio::test]
+    async fn shutdown_requires_an_acknowledgement_even_after_the_actor_closes() {
+        for done in [false, true] {
+            let (request_tx, request_rx) = mpsc::channel(1);
+            let (shutdown_done_tx, shutdown_done_rx) = watch::channel(done);
+            let handle = HarnessHandle {
+                request_tx,
+                shutdown_done_rx,
+            };
+            drop(request_rx);
+            drop(shutdown_done_tx);
+            if done {
+                handle.shutdown().await.unwrap();
+                handle.shutdown().await.unwrap();
+            } else {
+                assert!(matches!(
+                    handle.shutdown().await,
+                    Err(CoreError::HarnessClosed)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn stale_events_do_not_change_the_runtime_or_reach_subscribers() {

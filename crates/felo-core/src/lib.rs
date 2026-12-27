@@ -1,6 +1,6 @@
 //! UI-independent runtime for the `felo` agent harness.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod approval;
 pub mod context;

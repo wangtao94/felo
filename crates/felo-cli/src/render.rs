@@ -116,7 +116,8 @@ impl<'a> TerminalView<'a> {
         } else {
             self.end_line()?;
         }
-        let summary = preview.map_or("", |preview| preview.summary.as_str());
+        let summary = preview.map_or_else(String::new, |preview| terminal_text(&preview.summary));
+        let tool_name = terminal_text(tool_name);
         match status {
             ToolCallStatus::Pending | ToolCallStatus::Running if self.tty => {
                 let label = if approved {
@@ -187,16 +188,25 @@ impl<'a> TerminalView<'a> {
     pub(crate) fn show_approval(&mut self, request: &ApprovalRequest) -> io::Result<()> {
         self.approved_item = Some(request.item_id.clone());
         let preview = &request.preview;
-        let summary = preview.summary.replace('\n', "\n│ ");
-        writeln!(self.out, "? [{}] {summary}", request.tool_name)?;
+        let summary = terminal_text(&preview.summary).replace('\n', "\n│ ");
+        let tool_name = terminal_text(&request.tool_name).replace('\n', "\n│ ");
+        writeln!(self.out, "? [{tool_name}] {summary}")?;
         if let Some(path) = &preview.file_path {
-            writeln!(self.out, "│ File: {}", path.replace('\n', "\n│ "))?;
+            writeln!(
+                self.out,
+                "│ File: {}",
+                terminal_text(path).replace('\n', "\n│ ")
+            )?;
         }
         if let Some(cwd) = &preview.cwd {
-            writeln!(self.out, "│ Directory: {}", cwd.replace('\n', "\n│ "))?;
+            writeln!(
+                self.out,
+                "│ Directory: {}",
+                terminal_text(cwd).replace('\n', "\n│ ")
+            )?;
         }
         if let Some(detail) = &preview.detail {
-            for line in detail.lines() {
+            for line in terminal_text(detail).lines() {
                 writeln!(self.out, "│ {line}")?;
             }
         }
@@ -226,18 +236,33 @@ impl<'a> TerminalView<'a> {
         self.out.flush()
     }
 
-    pub(crate) fn resyncing(&mut self, skipped: u64, approval_pending: bool) -> io::Result<()> {
+    pub(crate) fn resyncing(
+        &mut self,
+        skipped: Option<u64>,
+        approval_pending: bool,
+    ) -> io::Result<()> {
         self.end_line()?;
         if approval_pending {
             self.close_approval_prompt()?;
         }
-        writeln!(self.out, "[resyncing after {skipped} skipped events]")
+        match skipped {
+            Some(skipped) => writeln!(self.out, "[resyncing after {skipped} skipped events]"),
+            None => writeln!(
+                self.out,
+                "[resyncing after the session event stream closed]"
+            ),
+        }
     }
 
     pub(crate) fn error(&mut self, error: &ErrorInfo) -> io::Result<()> {
         self.end_line()?;
         self.out.flush()?;
-        writeln!(self.err, "[{}] {}", error.code, error.message)
+        writeln!(
+            self.err,
+            "[{}] {}",
+            terminal_text(&error.code),
+            terminal_text(&error.message)
+        )
     }
 
     pub(crate) fn finish_turn(
@@ -262,6 +287,18 @@ impl<'a> TerminalView<'a> {
         }
         Ok(())
     }
+}
+
+fn terminal_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && !matches!(c, '\n' | '\t') {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 fn write_text(out: &mut dyn Write, seen: &mut usize, text: &str) -> io::Result<()> {
@@ -296,10 +333,14 @@ fn render_tool_outcome(outcome: ToolCallOutcome) -> Option<String> {
                 .map(str::trim)
                 .find(|line| !line.is_empty());
             return match result_line {
-                Some(result) if output.truncated && !result.contains("truncated") => {
-                    Some(format!("│ {result} (truncated)"))
+                Some(result) => {
+                    let result = terminal_text(result);
+                    if output.truncated && !result.contains("truncated") {
+                        Some(format!("│ {result} (truncated)"))
+                    } else {
+                        Some(format!("│ {result}"))
+                    }
                 }
-                Some(result) => Some(format!("│ {result}")),
                 None if output.truncated => Some("│ truncated".into()),
                 None => None,
             };
@@ -313,5 +354,81 @@ fn render_tool_outcome(outcome: ToolCallOutcome) -> Option<String> {
         ToolCallOutcome::CancelledDuringExecution => "CancelledDuringExecution".into(),
         ToolCallOutcome::InterruptedUnknown => "InterruptedUnknown".into(),
     };
-    Some(format!("× {}", error_or_state.replace('\n', "\n│ ")))
+    Some(format!(
+        "× {}",
+        terminal_text(&error_or_state).replace('\n', "\n│ ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_escapes_control_characters_in_every_preview_field() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut view = TerminalView::new(&mut out, &mut err, false);
+        let request = ApprovalRequest {
+            approval_id: "approval".into(),
+            turn_id: "turn".into(),
+            item_id: "item".into(),
+            tool_call_id: "call".into(),
+            tool_name: "shell".into(),
+            preview: ToolPreview {
+                summary: "Run\x1b[2J\n\tnext".into(),
+                file_path: Some("file\rname".into()),
+                cwd: Some("dir\u{9b}2K".into()),
+                detail: Some("first\x07\n\tsecond\x7f".into()),
+            },
+        };
+        view.show_approval(&request).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "? [shell] Run\\u{1b}[2J\n│ \tnext\n",
+                "│ File: file\\rname\n",
+                "│ Directory: dir\\u{9b}2K\n",
+                "│ first\\u{7}\n│ \tsecond\\u{7f}\n",
+                "│ Approve? [y/n]: ",
+            )
+        );
+    }
+
+    #[test]
+    fn error_output_escapes_terminal_controls_and_keeps_newlines_and_tabs() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        TerminalView::new(&mut out, &mut err, false)
+            .error(&ErrorInfo {
+                code: "broken\x1b[2K".into(),
+                message: "failed\r\n\twhy\u{85}\x00".into(),
+                recoverable: false,
+                params: Default::default(),
+            })
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "[broken\\u{1b}[2K] failed\\r\n\twhy\\u{85}\\u{0}\n"
+        );
+        assert_eq!(
+            render_tool_outcome(ToolCallOutcome::Failed {
+                code: "timeout".into(),
+                message: "output\x1b[2K\r".into(),
+            })
+            .as_deref(),
+            Some("× Failed: timeout: output\\u{1b}[2K\\r")
+        );
+        assert_eq!(
+            render_tool_outcome(ToolCallOutcome::Succeeded {
+                output: felo::protocol::ToolOutput {
+                    content: "ok\x1b[2J\rmid".into(),
+                    truncated: false,
+                    original_bytes: None,
+                },
+            })
+            .as_deref(),
+            Some("│ ok\\u{1b}[2J\\rmid")
+        );
+    }
 }

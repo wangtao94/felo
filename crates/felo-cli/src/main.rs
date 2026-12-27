@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use felo::core::{OpenAiChatConfig, OpenAiChatProvider};
 use felo_cli::{
     app::{CliApp, build_harness},
@@ -8,18 +6,19 @@ use felo_cli::{
 use std::{
     env,
     io::{self, IsTerminal},
+    process::ExitCode,
     sync::Arc,
     thread,
 };
 use tokio::{runtime::Handle, signal, sync::mpsc};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
     let config = match CliConfig::parse(env::args().skip(1), |key| env::var(key).ok())? {
         Launch::Run(config) => config,
         Launch::Help(help) => {
             println!("{help}");
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     };
     let provider = OpenAiChatProvider::new(OpenAiChatConfig {
@@ -69,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await;
     let shutdown = handle.shutdown().await;
     signals.abort();
-    result?;
-    Ok(shutdown?)
+    let exit_code = result?;
+    shutdown?;
+    Ok(exit_code)
 }

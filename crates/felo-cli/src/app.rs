@@ -1,10 +1,9 @@
 //! Assembles the harness and drives the terminal through commands and events.
 
-#![forbid(unsafe_code)]
-
 use std::{
     io::Write,
     path::Path,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,9 +12,9 @@ use std::{
 };
 
 use felo::core::{
-    ApprovalGate, CoreError, EventReceiver, EventRecvError, Harness, HarnessHandle,
-    InMemorySessionStore, InteractiveApprovalGate, ModelProvider, StaticToolProvider, Tool,
-    ToolProvider, YoloApproveGate,
+    ApprovalGate, EventReceiver, EventRecvError, Harness, HarnessHandle, InMemorySessionStore,
+    InteractiveApprovalGate, ModelProvider, StaticToolProvider, Tool, ToolProvider,
+    YoloApproveGate,
 };
 use felo::protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope, Item,
@@ -108,12 +107,14 @@ impl CliApp<'_> {
         workspace: &Path,
         model: &str,
         prompt: Option<String>,
-    ) -> AppResult<()> {
+    ) -> AppResult<ExitCode> {
         let path = workspace.to_str().ok_or("Workspace path must be UTF-8")?;
         let session = self.handle.create_session(path, model).await?;
         if let Some(prompt) = prompt {
-            self.turn(&session.id, prompt).await?;
-            return Ok(());
+            return Ok(match self.turn(&session.id, prompt).await? {
+                TurnOutcome::Completed => ExitCode::SUCCESS,
+                TurnOutcome::Failed | TurnOutcome::Cancelled => ExitCode::FAILURE,
+            });
         }
         loop {
             TerminalView::new(self.out, self.err, self.tty).prompt()?;
@@ -125,13 +126,15 @@ impl CliApp<'_> {
             match line.as_deref().map(str::trim) {
                 None | Some("/exit" | "/quit") => break,
                 Some("") => {}
-                Some(prompt) => self.turn(&session.id, prompt.into()).await?,
+                Some(prompt) => {
+                    self.turn(&session.id, prompt.into()).await?;
+                }
             }
         }
-        Ok(())
+        Ok(ExitCode::SUCCESS)
     }
 
-    async fn turn(&mut self, session: &SessionId, text: String) -> AppResult<()> {
+    async fn turn(&mut self, session: &SessionId, text: String) -> AppResult<TurnOutcome> {
         let (initial, events) = self.handle.subscribe(session).await?;
         self.handle
             .send(Command::Submit {
@@ -194,7 +197,7 @@ struct TurnLoop<'a> {
 }
 
 impl TurnLoop<'_> {
-    async fn run(mut self) -> AppResult<()> {
+    async fn run(mut self) -> AppResult<TurnOutcome> {
         let outcome = loop {
             self.send_cancel_if_needed().await?;
 
@@ -206,8 +209,12 @@ impl TurnLoop<'_> {
                 }
                 event = self.events.recv() => match event {
                     Ok(envelope) => self.handle_event(envelope)?,
-                    Err(EventRecvError::Lagged(skipped)) => self.resync_after_lag(skipped).await?,
-                    Err(EventRecvError::Closed) => return Err(CoreError::HarnessClosed.into()),
+                    Err(EventRecvError::Lagged(skipped)) => self.resync(Some(skipped)).await?,
+                    Err(EventRecvError::Closed) => {
+                        let outcome = self.resync(None).await?;
+                        // A failed journal append can isolate the session before the turn has a record.
+                        outcome.or_else(|| self.active.is_none().then_some(TurnOutcome::Failed))
+                    }
                 },
                 _ = self.animation.tick(), if self.view.is_spinning() => {
                     self.view.tick()?;
@@ -231,7 +238,7 @@ impl TurnLoop<'_> {
             }
         }
         self.view.finish_turn(outcome, &self.usage, self.lagged)?;
-        Ok(())
+        Ok(outcome)
     }
 
     async fn send_cancel_if_needed(&mut self) -> AppResult<()> {
@@ -253,7 +260,7 @@ impl TurnLoop<'_> {
         Ok(())
     }
 
-    async fn resync_after_lag(&mut self, skipped: u64) -> AppResult<Option<TurnOutcome>> {
+    async fn resync(&mut self, skipped: Option<u64>) -> AppResult<Option<TurnOutcome>> {
         self.lagged = true;
         self.view.resyncing(skipped, self.approval.is_some())?;
         let (snapshot, receiver) = self.handle.subscribe(self.session).await?;

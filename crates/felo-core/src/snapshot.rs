@@ -159,28 +159,26 @@ impl SnapshotProjector {
             JournalEntry::ToolExecutionStarted { turn_id, item_id }
                 if self.is_active(Some(turn_id)) =>
             {
-                let Some(Item::ToolCall {
-                    preview: Some(_),
-                    status,
-                    ..
-                }) = self.tool_item_mut(item_id)
-                else {
+                if !matches!(
+                    self.tool_item_mut(item_id),
+                    Some(Item::ToolCall {
+                        preview: Some(_),
+                        ..
+                    })
+                ) {
                     return Err(CoreError::InvalidHistory(format!(
                         "tool execution without tool preparation for item {item_id}"
                     )));
-                };
-                *status = ToolCallStatus::Running;
-                self.set_turn_phase(TurnPhase::RunningTool);
+                }
+                self.update_tool_item(Some(turn_id), item_id, None, &ToolCallStatus::Running);
             }
             JournalEntry::ToolExecutionFinished {
                 turn_id,
                 item_id,
                 outcome,
             } => {
-                if self.is_active(Some(turn_id)) {
-                    self.set_turn_phase(TurnPhase::Preparing);
-                }
                 self.update_tool_item(
+                    Some(turn_id),
                     item_id,
                     None,
                     &ToolCallStatus::Finished {
@@ -249,26 +247,26 @@ impl SnapshotProjector {
                 preview,
                 status,
             } => {
-                if self.folded_items.contains_key(item_id) {
-                    self.update_tool_item(item_id, preview.as_ref(), status);
-                } else {
+                if !self.folded_items.contains_key(item_id) {
                     self.insert_tool_item(
                         item_id,
                         Item::ToolCall {
                             id: item_id.clone(),
                             tool_call_id: tool_call_id.clone(),
                             tool_name: tool_name.clone(),
-                            preview: preview.clone(),
-                            status: status.clone(),
+                            preview: None,
+                            status: ToolCallStatus::Pending,
                         },
                     );
                 }
+                self.update_tool_item(turn_id, item_id, preview.as_ref(), status);
             }
             Event::ApprovalRequested { request } => {
                 if self.is_active(Some(&request.turn_id)) {
                     self.set_turn_phase(TurnPhase::AwaitingApproval);
                     self.snapshot.pending_approval = Some(request.clone());
                     self.update_tool_item(
+                        Some(&request.turn_id),
                         &request.item_id,
                         Some(&request.preview),
                         &ToolCallStatus::AwaitingApproval,
@@ -363,6 +361,7 @@ impl SnapshotProjector {
 
     fn update_tool_item(
         &mut self,
+        turn_id: Option<&TurnId>,
         item_id: &ItemId,
         new_preview: Option<&ToolPreview>,
         new_status: &ToolCallStatus,
@@ -375,6 +374,28 @@ impl SnapshotProjector {
                 preview.get_or_insert_with(|| incoming.clone());
             }
             *status = new_status.clone();
+        }
+        if !self.is_active(turn_id)
+            || self
+                .snapshot
+                .pending_approval
+                .as_ref()
+                .is_some_and(|request| request.item_id != *item_id)
+            || self
+                .snapshot
+                .active_turn
+                .as_ref()
+                .is_some_and(|turn| turn.phase == TurnPhase::Cancelling)
+        {
+            return;
+        }
+        match new_status {
+            ToolCallStatus::Running => self.set_turn_phase(TurnPhase::RunningTool),
+            ToolCallStatus::Finished { .. } => self.set_turn_phase(TurnPhase::Preparing),
+            ToolCallStatus::Pending if self.snapshot.pending_approval.is_some() => {
+                self.set_turn_phase(TurnPhase::Preparing);
+            }
+            ToolCallStatus::Pending | ToolCallStatus::AwaitingApproval => {}
         }
     }
 }

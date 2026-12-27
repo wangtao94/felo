@@ -237,6 +237,7 @@ dependencies = [
  "felo-core",
  "felo-protocol",
  "felo-tools",
+ "tokio",
 ]
 
 [[package]]

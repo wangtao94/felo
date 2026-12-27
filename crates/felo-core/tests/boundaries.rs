@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeSet,
     future::{Future, pending},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,6 +21,42 @@ use felo_core::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+#[test]
+fn crate_dependencies_follow_workspace_boundaries() {
+    let output = Command::new(env!("CARGO"))
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    let dependencies = |name| {
+        packages
+            .iter()
+            .find(|package| package["name"] == name)
+            .unwrap_or_else(|| panic!("missing package {name}"))["dependencies"]
+            .as_array()
+            .unwrap()
+    };
+    let protocol: BTreeSet<_> = dependencies("felo-protocol")
+        .iter()
+        .filter(|dep| dep["kind"].is_null())
+        .map(|dep| dep["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(protocol, BTreeSet::from(["serde", "serde_json"]));
+    for dep in dependencies("felo-core") {
+        let name = dep["name"].as_str().unwrap();
+        assert!(
+            !matches!(name, "felo-tools" | "felo-cli"),
+            "felo-core must not depend on {name}"
+        );
+    }
+}
 
 #[test]
 fn core_traits_support_shared_trait_objects() {
@@ -285,7 +323,7 @@ impl Tool for ExampleTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "example".into(),
-            description: "返回传入的文本".into(),
+            description: "Return the input text".into(),
             input_schema: json!({"type": "string"}),
         }
     }

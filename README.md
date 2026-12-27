@@ -66,32 +66,33 @@ felo/
 ## Engineering Highlights
 
 - **Watermarked Snapshot Subscriptions (`stream_epoch`)**: `Harness` serializes session projection updates and returns an atomic `(SessionSnapshot, EventReceiver)` pair. Consumers apply only events matching `stream_epoch` with `event_seq > last_event_seq`, enabling lossless resync on lag or eviction.
-- **Hashline + SHA-256 Optimistic Locking**: `read` and `grep` emit line numbers with short line hashes (`hashline`); `edit` applies atomic multi-hunk edits and verifies a file-level SHA-256 checksum before writing, refusing to overwrite external modifications.
+- **Hashline Edits and Optimistic Conflict Detection**: `read` and `grep` emit line numbers with short line hashes (`hashline`). Before atomically replacing the file, `edit` checks its SHA-256 checksum and refuses to write if it detects a change. A concurrent write between the check and the rename can still be overwritten.
 - **Two-Phase Race-Free Approval**: Approval waiters are registered under a unique `ApprovalId` before emitting `Event::ApprovalRequested`, eliminating approval race conditions; policy `Deny` bypasses the gate entirely.
 - **Three-Phase Cooperative Cancellation**: Clean cancellation across streaming responses, pending approvals, and foreground shell executions—completing journaled tool calls with explicit terminal outcomes (`CancelledBeforeExecution` / `CancelledDuringExecution`).
 - **Zero-`unsafe` Unix Process-Group Cleanup**: Foreground `shell` runs in an isolated process group via `rustix`, sending graceful termination with escalation on timeout or cancellation while bounding `stdout`/`stderr` capture.
 
 ## Embed as a Library
 
-Add `felo` to your `Cargo.toml`:
+Add these dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 felo = { git = "https://github.com/wangtao94/felo", tag = "v0.1.0" }
 # Or once published on crates.io:
 # felo = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Wire a custom agent runtime without depending on `felo-cli`:
+This example streams text for a single turn and denies requests that require approval.
 
 ```rust
-use std::sync::Arc;
 use felo::core::{
-    Harness, InMemorySessionStore, InteractiveApprovalGate,
-    OpenAiChatConfig, OpenAiChatProvider, StaticToolProvider, Tool,
+    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, OpenAiChatConfig,
+    OpenAiChatProvider, StaticToolProvider, Tool,
 };
-use felo::protocol::{Command, CommandId, Event};
+use felo::protocol::{ApprovalDecision, Command, CommandId, Event};
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -127,11 +128,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
-    while let Ok(envelope) = events.recv().await {
-        match envelope.payload {
-            Event::TextDelta { delta, .. } => print!("{delta}"),
-            Event::TurnFinished { .. } => break,
-            _ => {}
+    loop {
+        let pending_approval = match events.recv().await {
+            Ok(envelope) => match envelope.payload {
+                Event::TextDelta { delta, .. } => {
+                    print!("{delta}");
+                    None
+                }
+                Event::ApprovalRequested { request } => Some(request),
+                Event::TurnFinished { .. } => break,
+                _ => None,
+            },
+            Err(EventRecvError::Lagged(skipped)) => {
+                eprintln!("Missed {skipped} events. Resubscribing.");
+                let (snapshot, receiver) = handle.subscribe(&session.id).await?;
+                events = receiver;
+                if snapshot.active_turn.is_none() && snapshot.last_turn.is_some() {
+                    break;
+                }
+                snapshot.pending_approval
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        if let Some(request) = pending_approval {
+            handle
+                .send(Command::ResolveApproval {
+                    command_id: CommandId::new(format!("resolve-{}", request.approval_id)),
+                    approval_id: request.approval_id,
+                    decision: ApprovalDecision::Deny { reason: None },
+                })
+                .await?;
         }
     }
 

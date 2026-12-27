@@ -207,6 +207,31 @@ async fn rejects_directories_and_invalid_arguments_during_preparation() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_a_device_during_preparation_and_after_replacing_a_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    fs::write(&path, "content").unwrap();
+    let prepared = prepare(root.path(), json!({"path":"file"})).await.unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink("/dev/null", &path).unwrap();
+
+    for result in [
+        prepare(root.path(), json!({"path":"file"}))
+            .await
+            .map(|_| ()),
+        prepared.execute(CancellationToken::new()).await.map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ToolError::ExecutionFailed(message)) if message.contains("expected a regular file")
+        ));
+    }
+}
+
 #[tokio::test]
 async fn uses_the_absolute_target_for_an_outside_read() {
     let temp = tempfile::tempdir().unwrap();

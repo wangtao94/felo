@@ -200,14 +200,20 @@ async fn summarizes_multiline_commands_without_changing_approval_detail() {
 }
 
 #[tokio::test]
-async fn bounds_preview_at_a_character_boundary_and_keeps_the_full_action() {
+async fn previews_the_full_byte_limit_and_rejects_longer_commands() {
     let root = tempfile::tempdir().unwrap();
-    let command = format!("{}{}", "a".repeat(4092), "界".repeat(20));
+    let command = format!("{}界", "a".repeat(4093));
     let prepared = prepare(&ShellTool::new(), root.path(), json!({"command":command}))
         .await
         .unwrap();
     let detail = prepared.preview().detail.as_deref().unwrap();
-    assert_eq!(detail, format!("{}…", "a".repeat(4092)));
+    assert_eq!(detail, command);
+    let too_long = format!("{command}a");
+    assert!(matches!(
+        prepare(&ShellTool::new(), root.path(), json!({"command": too_long})).await,
+        Err(ToolError::InvalidArguments(message))
+            if message.contains("4097 bytes") && message.contains("4096-byte limit")
+    ));
     assert_eq!(
         prepared.action(),
         &ToolAction::Shell {

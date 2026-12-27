@@ -23,7 +23,7 @@ pub use unix::UnixShellExecutor;
 #[cfg(unix)]
 use unix::UnixShellExecutor as PlatformShellExecutor;
 
-const PREVIEW_BYTES: usize = 4 * 1024;
+const MAX_COMMAND_BYTES: usize = 4096;
 const COMMAND_SUMMARY_CHARS: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +154,11 @@ impl Tool for ShellTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "minLength": 1},
+                    "command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": format!("Maximum command size: {MAX_COMMAND_BYTES} bytes.")
+                    },
                     "cwd": {"type": "string", "default": "."},
                     "timeout_secs": {
                         "type": "integer",
@@ -185,6 +189,12 @@ impl Tool for ShellTool {
         }
         let args: ShellArgs = serde_json::from_value(args)
             .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        if args.command.len() > MAX_COMMAND_BYTES {
+            return Err(ToolError::InvalidArguments(format!(
+                "shell command is {} bytes, exceeding the {MAX_COMMAND_BYTES}-byte limit so the full command can be reviewed before execution; split it into shorter commands or write a script file with `write` and run it",
+                args.command.len()
+            )));
+        }
         if args.command.trim().is_empty() || args.command.contains('\0') {
             return Err(ToolError::InvalidArguments(
                 "command must be nonblank and contain no NUL bytes".into(),
@@ -207,15 +217,6 @@ impl Tool for ShellTool {
             return Err(path_error(resolved.absolute(), "cwd must be a directory"));
         }
 
-        let preview_command = if args.command.len() <= PREVIEW_BYTES {
-            args.command.clone()
-        } else {
-            let marker = "…";
-            let end = args
-                .command
-                .floor_char_boundary(PREVIEW_BYTES - marker.len());
-            format!("{}{marker}", &args.command[..end])
-        };
         let command_summary = command_summary(&args.command);
         let preview = ToolPreview {
             summary: format!(
@@ -223,7 +224,7 @@ impl Tool for ShellTool {
                 resolved.display(),
                 timeout.as_secs_f64()
             ),
-            detail: Some(preview_command),
+            detail: Some(args.command.clone()),
             cwd: Some(resolved.display().to_owned()),
             file_path: None,
         };

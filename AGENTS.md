@@ -15,3 +15,14 @@
 1. **规格先行**：需求或架构发生实质变更时，先更新 `.compass/spec/`（及必要时的 `.compass/adr/`），再修改代码。
 2. **克制范围**：拒绝未经确认的抽象层、插件框架、兼容层与边角料功能。
 3. **以代码与真值为准**：若代码与 `.compass/spec/` 冲突，立即向用户报告冲突点，不得私自绕过。
+4. **对外英文，对内中文**：源码注释、`cargo doc`、Git 提交信息（Conventional Commits）与公开文档（`README.md`、`CHANGELOG.md`）统一使用英文；`.compass/`、本文件与日常协作使用中文。
+5. **GitHub Flow 与写操作审批**：禁止直推 `main`，改动经短命分支与 PR（Squash Merge）合入，保持主干线性常绿；单提交原子可编译；分支、提交、推送、打 tag 与历史改写须经人类批准。
+
+## 标准校验命令
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```

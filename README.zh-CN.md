@@ -66,32 +66,33 @@ felo/
 ## 核心工程亮点
 
 - **带水位原子快照订阅（`stream_epoch`）**：`Harness` 单点串行维护会话投影并原子返回 `(SessionSnapshot, EventReceiver)`；消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件，慢消费者失步或缓存淘汰时可无损重同步。
-- **Hashline + SHA-256 乐观锁编辑**：`read` / `grep` 返回行号与短行哈希（`hashline`）；`edit` 原子应用多处修改并在落盘前校验文件级 SHA-256，检测到外部修改时拒绝覆盖并交由模型重读。
+- **Hashline 编辑与乐观冲突检测**：`read` / `grep` 返回行号与短行哈希（`hashline`）。`edit` 在原子替换文件前校验文件级 SHA-256，检测到外部修改时拒绝覆盖并交由模型重读。校验与重命名之间仍存在并发覆盖窗口。
 - **两阶段防竞态审批**：先以唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者再发出 `Event::ApprovalRequested`，消除竞态；策略 `Deny` 不触达审批通道。
 - **三阶段协作取消**：在流式输出、等待审批与前景 Shell 任意阶段均可干净取消，并为已入账工具调用补齐合法终结结果（`CancelledBeforeExecution` / `CancelledDuringExecution`）。
 - **零 `unsafe` Unix 进程组清理**：前景 `shell` 借助 `rustix` 在独立进程组运行，超时或取消时优雅终止并按宽限升级强杀，同时对 `stdout`/`stderr` 施加有界截断。
 
 ## 作为 Rust 库嵌入
 
-在你的 `Cargo.toml` 中引入 `felo`：
+在 `Cargo.toml` 中加入以下依赖：
 
 ```toml
 [dependencies]
 felo = { git = "https://github.com/wangtao94/felo", tag = "v0.1.0" }
 # 发布至 crates.io 后可直接写：
 # felo = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-无需依赖 `felo-cli`，即可在自有应用中装配并驱动 `Harness`：
+以下示例流式输出单轮回复，并拒绝需要审批的请求。
 
 ```rust
-use std::sync::Arc;
 use felo::core::{
-    Harness, InMemorySessionStore, InteractiveApprovalGate,
-    OpenAiChatConfig, OpenAiChatProvider, StaticToolProvider, Tool,
+    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, OpenAiChatConfig,
+    OpenAiChatProvider, StaticToolProvider, Tool,
 };
-use felo::protocol::{Command, CommandId, Event};
+use felo::protocol::{ApprovalDecision, Command, CommandId, Event};
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
+use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -127,11 +128,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .await?;
 
-    while let Ok(envelope) = events.recv().await {
-        match envelope.payload {
-            Event::TextDelta { delta, .. } => print!("{delta}"),
-            Event::TurnFinished { .. } => break,
-            _ => {}
+    loop {
+        let pending_approval = match events.recv().await {
+            Ok(envelope) => match envelope.payload {
+                Event::TextDelta { delta, .. } => {
+                    print!("{delta}");
+                    None
+                }
+                Event::ApprovalRequested { request } => Some(request),
+                Event::TurnFinished { .. } => break,
+                _ => None,
+            },
+            Err(EventRecvError::Lagged(skipped)) => {
+                eprintln!("错过 {skipped} 个事件，正在重新订阅。");
+                let (snapshot, receiver) = handle.subscribe(&session.id).await?;
+                events = receiver;
+                if snapshot.active_turn.is_none() && snapshot.last_turn.is_some() {
+                    break;
+                }
+                snapshot.pending_approval
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        if let Some(request) = pending_approval {
+            handle
+                .send(Command::ResolveApproval {
+                    command_id: CommandId::new(format!("resolve-{}", request.approval_id)),
+                    approval_id: request.approval_id,
+                    decision: ApprovalDecision::Deny { reason: None },
+                })
+                .await?;
         }
     }
 

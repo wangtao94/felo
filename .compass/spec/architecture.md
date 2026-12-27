@@ -12,10 +12,10 @@ felo/
 └── crates/
     ├── felo/          # 对外极薄门面库（re-export protocol / core / 可选 tools feature），供外部 Rust 项目一行嵌入
     ├── felo-protocol/ # 纯数据契约（仅 serde/serde_json）：Command / Event / SessionSnapshot / OpaqueBlock
-    ├── felo-core/     # 中心内核（Rust + Tokio）：Harness / HarnessHandle / TurnRunner(pub(crate))、边界、审批、上下文、SQLite、Provider
+    ├── felo-core/     # 中心内核（Rust + Tokio）：Harness / HarnessHandle / TurnRunner(pub(crate))、边界、审批、上下文、Provider、SQLite [M1]
     ├── felo-tools/    # 外围工具适配器（反向依赖 felo-core 实现 Tool）：6 个内置工具、路径边界、hashline、乐观锁与 ShellExecutor
     ├── felo-cli/      # 极薄组合根与终端验收入口（经 felo 门面接入，二进制产物名为 felo）
-    └── felo-app/      # 后续前端壳（UI 待定，M3 引入）：仅经 felo / felo-protocol 与 HarnessHandle（或薄跨进程壳）接入
+    └── felo-app/      # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 HarnessHandle（或薄跨进程壳）接入
 ```
 
 - **依赖纪律**：`felo-protocol` 禁止引入 `tokio`、UI 依赖及回调/`Arc`/Channel；`felo-core` 禁止引入 UI crate 与具体工具实现；`felo-tools` 通过依赖倒置隔离文件系统副作用、检索与平台进程控制；`felo` 仅做模块重导出（`tools` 作为默认开启的可选 feature），不含业务逻辑。
@@ -26,10 +26,10 @@ felo/
 
 | 能力边界 | 最小职责 | 核心实现 | 演进方向 |
 | :--- | :--- | :--- | :--- |
-| `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；封装 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` | `OpenAiResponsesProvider` |
-| `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell、多文件 patch、文件检查点 |
+| `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；封装 `OpaqueBlock` | `OpenAiChatProvider` | `AnthropicProvider` [M1]、`OpenAiResponsesProvider`（按需） |
+| `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
 | `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（裁决基于 `PermissionInput { tool_name, action, workspace_root }` 输出 `Allow / Ask / Deny`，不接触原始 JSON） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`，不绕过策略 `Deny`） | 窄范围会话级授权、规则持久化；Gate 保持纯交互通道 |
-| `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore`（M0）→ `SqliteSessionStore`（M1，共用 `SqliteDb` WAL） | 新持久域共用 `SqliteDb` 但各自暴露小 Trait；配置归 `Config` 不入库 |
+| `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
 | `ContextBuilder` | 将会话账本与工具规格投影为模型请求（系统提示、项目指令、历史与工具结果） | `FullHistoryContextBuilder` | 内部接入 `Compaction` 摘要与截断边界 |
 
 ## 3. 核心 Loop 状态机与事件契约
@@ -74,7 +74,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 - **原子快照订阅与换代**：`Harness` Actor 单点串行增量维护已挂载投影、定序并原子构建 `(SessionSnapshot, EventReceiver)`。消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件。`stream_epoch` 在首次挂载或卸载/故障重建时递增；无活动 Turn 且无订阅者的投影按惰性上限淘汰，下次访问重建并换代。
 - **纯可序列化纪律**：`Command`、`Event` 与 `SessionSnapshot` 仅含 JSON 友好纯数据。
 
-## 4. 前后端事件桥接（`EventBridge`）与背压
+## 4. 前后端事件桥接（`EventBridge`）与背压 [M3]
 
 无论未来前端技术栈如何，均遵循同一桥接约束：
 
@@ -88,8 +88,8 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 | :--- | :--- |
 | **内置工具与权限映射** | `felo-tools` 提供 6 个工具：只读 `read` / `glob` / `grep`（`ToolAction::Read`）、写入 `edit` / `write`（`ToolAction::Modify` / `ToolAction::Create`）、命令 `shell`（`ToolAction::Shell`）。 |
 | **路径规范化与工作区边界** | 文件工具将路径规范化为真实绝对路径（消解 `..` 与 symlink）写入 `ToolAction`（工作区内预览用相对路径，工作区外用完整真实路径）；`prepare` 可读取预览所需信息。`PermissionEvaluator` 统一裁决：工作区内 `Read` 自动 `Allow`，工作区外 `Read` 及全部 `Create` / `Modify` / `Shell` 进 `Ask`。 |
-| **编辑与乐观冲突检测** | `read` 输出带行号与短行哈希（`grep` 命中行附 `hashline`）；`edit` 基于 `hashline` 原子应用多处修改，落盘前通过文件级 SHA-256 校验检测外部修改，冲突时拒绝覆盖并交模型重读；`write` 排他新建，禁止覆盖已有文件；后端基于 `before / after` 生成有界 diff。 |
-| **只读检索边界** | `glob` / `grep` 默认遵循 `.gitignore`、不跟 symlink、硬排除 `.git`、跳过二进制，受命中数、输出字节与超时约束，禁止透传任意 CLI flags。 |
+| **编辑与乐观冲突检测** | `read` 输出带行号与短行哈希（`grep` 命中行附 `hashline`）。`edit` 基于 `hashline` 生成多处修改后的内容，落盘前通过文件级 SHA-256 尽力检测冲突，检测到冲突时拒绝覆盖并交模型重读。文件通过原子重命名替换，校验与重命名之间仍存在并发覆盖窗口。`write` 排他新建，禁止覆盖已有文件。后端基于 `before / after` 生成有界 diff。 |
+| **只读检索边界** | `glob` 按路径与 `.gitignore` 过滤，不读取文件内容；`grep` 遵循 `.gitignore` 并跳过二进制文件。两者均不跟随符号链接、硬排除 `.git`，受命中数、输出字节与超时约束，禁止透传任意 CLI 参数。 |
 | **前景 `shell` 与 `ShellExecutor`** | 当前为一次性前景非交互 `shell`（关闭 `stdin`），经 `ShellExecutor` 纯值接口隔离平台执行（不泄漏进程句柄），支持可配默认/最大超时。并发 drain `stdout` / `stderr`，按原始字节预算保留头尾并设总展示上限防非 UTF-8 膨胀，附截断元信息。非零退出与外部信号终止返回 `Ok(ToolOutput)` 供模型自愈；超时返回 `Err(ToolError::Timeout)`（附有界摘要）；取消返回 `Err(ToolError::Cancelled)`。 |
 | **进程清理与能力边界** | Unix 使用零 `unsafe` 独立进程组管理；超时或取消时在回收直接子进程前完成进程组优雅终止、宽限升级强杀及有限收尾 drain。明确边界：不兜底主动 `setsid()` 或关管道逃逸的后台后代，也不覆盖宿主遭 `SIGKILL` 骤停。Windows 进程树清理（Job Object）归 M5。 |
 
@@ -102,7 +102,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 3. **独立控制、统一定序与禁重放**：状态变更与完成通知经 `Harness` Actor 会话级路径统一定序，独立停止绕过 Turn 锁；应用退出统一回收受管进程组；崩溃重启后禁止凭旧 PID/PGID 发信号或自动重放。
 4. **有界日志与受控续接**：输出流式写入会话隔离的有界受管日志（写满时不得反压卡死子进程）；M4 自动续接须分离终态与唤醒资格，具备跨 Turn 递归上限与 Cancel/Stop 抑制。
 
-## 6. SQLite 持久化与配置边界（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
+## 6. SQLite 持久化与配置边界 [M1]（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
 - **配置与事务分离**：端点、密钥与偏好归 `Config`（不入库）；会话与账本由共享 `SqliteDb`（`rusqlite` bundled + WAL）承载，对外暴露 `SessionStore`。
 - **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`）；流式正文 delta 不落盘。
@@ -111,6 +111,6 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 ## 7. Provider 协议适配器隔离
 
-- **核心实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider`（`/v1/messages`）。
+- **核心实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider` [M1]（`/v1/messages`）。
 - **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与 `provider` 标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 按当前 `provider` 过滤回传，`TurnRunner` 与 UI 不解析其内部结构。
 - **三层错误隔离**：区分回传模型自愈的 `ToolError`、终止当前回合的 `ProviderError` 与内核控制/账本错误 `CoreError`。

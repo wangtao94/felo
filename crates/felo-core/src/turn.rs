@@ -18,9 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ApprovalGate, ContextBuilder, ContextInput, CoreError, JournalEntry, ModelEvent, ModelProvider,
-    PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, StopReason,
-    ToolContext, ToolError, ToolProvider,
+    PreparedToolCall, ProjectInstruction, ProposedToolCall, ProviderError, Session, SessionStore,
+    StopReason, ToolAction, ToolContext, ToolError, ToolProvider,
     approval::{PermissionEvaluator, PermissionInput, PermissionVerdict},
+    instructions::{self, DEFAULT_MAX_SCOPED_INSTRUCTION_BYTES},
 };
 
 pub const DEFAULT_MAX_STEPS: usize = 32;
@@ -75,6 +76,7 @@ impl TurnRunner {
         user_text: String,
         publish: &(dyn Fn(Event) + Sync),
         cancel: CancellationToken,
+        base_instructions: Arc<[ProjectInstruction]>,
     ) -> Result<TurnOutcome, CoreError> {
         let session = self.store.get_session(session_id).await?;
         let mut turn = TurnExecution {
@@ -84,6 +86,9 @@ impl TurnRunner {
             publish,
             items: 0,
             cancelling_emitted: false,
+            base_instructions,
+            scoped_ignored: HashSet::new(),
+            scoped_remaining: DEFAULT_MAX_SCOPED_INSTRUCTION_BYTES,
         };
         let user_item_id = turn.next_item();
         turn.record(JournalEntry::TurnStarted {
@@ -183,12 +188,14 @@ impl TurnRunner {
             .load_journal(turn.session_id)
             .await
             .map_err(TurnStop::from_store)?;
+        turn.sync_scoped_state(&records);
         let tool_specs = self.tools.specs();
         let request = self.context_builder.build(ContextInput {
             session,
             records: &records,
             tools: &tool_specs,
             system_prompt: self.system_prompt.as_deref(),
+            project_instructions: &turn.base_instructions,
         })?;
         check_cancel(cancel)?;
         let stream = self.provider.stream(request, cancel.clone()).await;
@@ -284,7 +291,11 @@ impl TurnRunner {
             Err(outcome) if cancel.is_cancelled() => {
                 return Err(TurnStop::Cancelled(Some(outcome)));
             }
-            Err(outcome) => return turn.finish_tool(pending, outcome, Vec::new()).await,
+            Err(outcome) => {
+                return turn
+                    .finish_tool(pending, outcome, Vec::new(), Vec::new())
+                    .await;
+            }
         };
         check_cancel(cancel)?;
 
@@ -310,7 +321,12 @@ impl TurnRunner {
                     ApprovalDecision::AllowOnce => {}
                     ApprovalDecision::Deny { reason } => {
                         return turn
-                            .finish_tool(pending, ToolCallOutcome::Denied { reason }, entries)
+                            .finish_tool(
+                                pending,
+                                ToolCallOutcome::Denied { reason },
+                                entries,
+                                Vec::new(),
+                            )
                             .await;
                     }
                 }
@@ -331,6 +347,12 @@ impl TurnRunner {
         turn.phase(TurnPhase::RunningTool);
         turn.tool_updated(pending, ToolCallStatus::Running);
 
+        let target = match prepared.action() {
+            ToolAction::Read { path }
+            | ToolAction::Modify { path }
+            | ToolAction::Create { path } => (path.clone(), false),
+            ToolAction::Shell { cwd, .. } => (cwd.clone(), true),
+        };
         let result = turn
             .await_cooperative(cancel, prepared.execute(cancel.clone()))
             .await;
@@ -342,7 +364,16 @@ impl TurnRunner {
         if cancel.is_cancelled() || outcome == ToolCallOutcome::CancelledDuringExecution {
             return Err(TurnStop::Cancelled(Some(outcome)));
         }
-        turn.finish_tool(pending, outcome, Vec::new()).await
+        let instructions = if matches!(outcome, ToolCallOutcome::Succeeded { .. }) {
+            turn.load_scoped(ctx.workspace_root.clone(), target).await?
+        } else {
+            Vec::new()
+        };
+        if cancel.is_cancelled() {
+            return Err(TurnStop::Cancelled(Some(outcome)));
+        }
+        turn.finish_tool(pending, outcome, Vec::new(), instructions)
+            .await
     }
 
     async fn request_approval(
@@ -498,9 +529,25 @@ struct TurnExecution<'a> {
     publish: &'a (dyn Fn(Event) + Sync),
     items: usize,
     cancelling_emitted: bool,
+    base_instructions: Arc<[ProjectInstruction]>,
+    scoped_ignored: HashSet<String>,
+    scoped_remaining: usize,
 }
 
 impl TurnExecution<'_> {
+    fn sync_scoped_state(&mut self, records: &[crate::JournalRecord]) {
+        self.scoped_ignored.clear();
+        self.scoped_remaining = DEFAULT_MAX_SCOPED_INSTRUCTION_BYTES;
+        for record in records {
+            if let JournalEntry::ScopedInstructionsLoaded {
+                source, content, ..
+            } = &record.entry
+            {
+                self.scoped_ignored.insert(source.clone());
+                self.scoped_remaining = self.scoped_remaining.saturating_sub(content.len());
+            }
+        }
+    }
     fn next_item(&mut self) -> ItemId {
         self.items += 1;
         format!("{}:item-{}", self.id, self.items).into()
@@ -622,20 +669,65 @@ impl TurnExecution<'_> {
         }
     }
 
-    async fn finish_tool(
+    async fn load_scoped(
         &self,
+        workspace_root: PathBuf,
+        (path, is_dir): (PathBuf, bool),
+    ) -> Result<Vec<ProjectInstruction>, TurnStop> {
+        let ignored = self.scoped_ignored.clone();
+        let remaining = self.scoped_remaining;
+        tokio::task::spawn_blocking(move || {
+            instructions::load_scoped(&workspace_root, &path, is_dir, &ignored, remaining)
+        })
+        .await
+        .map_err(|error| {
+            TurnStop::Store(CoreError::Store(format!(
+                "scoped instruction task failed: {error}"
+            )))
+        })
+    }
+
+    async fn finish_tool(
+        &mut self,
         tool: &mut PendingToolCall,
         outcome: ToolCallOutcome,
         mut entries: Vec<JournalEntry>,
+        instructions: Vec<ProjectInstruction>,
     ) -> Result<(), TurnStop> {
         entries.extend(tool.prepared_entry(&self.id));
         entries.push(self.tool_finished_entry(tool, outcome.clone()));
+        let summaries: Vec<_> = instructions
+            .iter()
+            .map(ProjectInstruction::summary)
+            .collect();
+        let loaded_meta: Vec<_> = instructions
+            .iter()
+            .map(|instruction| (instruction.source.clone(), instruction.content.len()))
+            .collect();
+        entries.extend(instructions.into_iter().map(|instruction| {
+            JournalEntry::ScopedInstructionsLoaded {
+                turn_id: self.id.clone(),
+                item_id: tool.item_id.clone(),
+                source: instruction.source,
+                content: instruction.content,
+                truncated: instruction.truncated,
+            }
+        }));
         self.record_batch(entries)
             .await
             .map_err(TurnStop::from_store)?;
+        for (source, bytes) in loaded_meta {
+            self.scoped_ignored.insert(source);
+            self.scoped_remaining = self.scoped_remaining.saturating_sub(bytes);
+        }
         // Final events carry only persisted previews so the live and journal projections agree.
         tool.mark_preview_recorded();
         self.tool_updated(tool, ToolCallStatus::Finished { outcome });
+        if !summaries.is_empty() {
+            self.emit(Event::InstructionsLoaded {
+                instructions: summaries,
+            });
+        }
         Ok(())
     }
 

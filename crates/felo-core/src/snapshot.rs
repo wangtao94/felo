@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use felo_protocol::{
-    ActiveTurn, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, ItemId, OpaqueBlock,
-    SessionSnapshot, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, ItemId,
+    LoadedInstruction, OpaqueBlock, SessionSnapshot, ToolCallStatus, ToolPreview, TurnId,
+    TurnOutcome, TurnPhase,
 };
 
 use crate::{
@@ -33,6 +34,7 @@ impl SnapshotProjector {
                 items: Vec::new(),
                 pending_approval: None,
                 assistant_draft: None,
+                loaded_instructions: Vec::new(),
             },
             folded_items: HashMap::new(),
         }
@@ -181,6 +183,18 @@ impl SnapshotProjector {
                     },
                 );
             }
+            JournalEntry::ScopedInstructionsLoaded {
+                source,
+                content,
+                truncated,
+                ..
+            } => {
+                self.add_instruction(LoadedInstruction {
+                    source: source.clone(),
+                    bytes: content.len() as u64,
+                    truncated: *truncated,
+                });
+            }
             JournalEntry::ErrorRecorded {
                 item_id: Some(id),
                 error,
@@ -278,12 +292,27 @@ impl SnapshotProjector {
                 });
             }
             Event::TurnFinished { outcome } => self.finish_turn(turn_id, *outcome),
+            Event::InstructionsLoaded { instructions } => {
+                for instruction in instructions {
+                    self.add_instruction(instruction.clone());
+                }
+            }
             Event::UsageUpdated { .. } | Event::ErrorRaised { item_id: None, .. } => {}
         }
     }
 
     pub(crate) fn snapshot(&self) -> &SessionSnapshot {
         &self.snapshot
+    }
+
+    fn add_instruction(&mut self, instruction: LoadedInstruction) {
+        let loaded = &mut self.snapshot.loaded_instructions;
+        if !loaded
+            .iter()
+            .any(|existing| existing.source == instruction.source)
+        {
+            loaded.push(instruction);
+        }
     }
 
     fn is_active(&self, turn_id: Option<&TurnId>) -> bool {

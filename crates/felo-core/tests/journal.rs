@@ -287,6 +287,13 @@ async fn round_trips_every_journal_entry(store: &dyn SessionStore) {
             item_id: "tool".into(),
         },
         finish_tool("turn", "tool", succeeded()),
+        JournalEntry::ScopedInstructionsLoaded {
+            turn_id: "turn".into(),
+            item_id: "tool".into(),
+            source: "sub/AGENTS.md".into(),
+            content: "Scoped rules".into(),
+            truncated: false,
+        },
         JournalEntry::UsageRecorded {
             turn_id: "turn".into(),
             usage: TokenUsage {
@@ -508,6 +515,7 @@ fn full_history_merges_tool_calls_and_preserves_opaque_blocks() {
                 records,
                 tools: &tools,
                 system_prompt: Some("Be brief"),
+                project_instructions: &[],
             })
             .unwrap()
     };
@@ -595,7 +603,7 @@ fn full_history_rejects_unpaired_proposals_at_every_boundary() {
             .chain(boundary),
         );
         assert!(matches!(FullHistoryContextBuilder.build(ContextInput {
-            session: &session, records: &journal, tools: &[], system_prompt: None
+            session: &session, records: &journal, tools: &[], system_prompt: None, project_instructions: &[]
         }), Err(CoreError::InvalidHistory(message)) if message.contains("unpaired tool proposals")));
     }
 }
@@ -622,7 +630,7 @@ fn full_history_rejects_orphaned_and_duplicate_tool_records() {
     ] {
         let journal = records([start("turn", "user", "hello")].into_iter().chain(entries));
         assert!(matches!(FullHistoryContextBuilder.build(ContextInput {
-            session: &session, records: &journal, tools: &[], system_prompt: None
+            session: &session, records: &journal, tools: &[], system_prompt: None, project_instructions: &[]
         }), Err(CoreError::InvalidHistory(message)) if message.contains(expected)));
     }
 }

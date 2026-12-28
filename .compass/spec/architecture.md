@@ -31,7 +31,7 @@ felo/
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
 | `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
-| `ContextBuilder` | 将会话账本与工具规格投影为模型请求（系统提示、项目指令、历史与工具结果） | `FullHistoryContextBuilder` | 内部接入 `Compaction` 摘要与截断边界 |
+| `ContextBuilder` | 将会话账本、项目指令（静态祖先前缀 + 按需子目录指令）与工具规格投影为模型请求 | `FullHistoryContextBuilder` | 内部接入 `Compaction` 摘要与截断边界 |
 
 ## 3. 核心 Loop 状态机与事件契约
 
@@ -70,7 +70,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 ### 3.2 纯数据 `Command` / `Event` 与带水位订阅（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 
 - **UI → Core（`Command`）**：`Submit`、`Cancel`、`ResolveApproval`、`OpenSession`。`send(Command)` 仅返回受理结果（`SessionBusy` / `SessionNotFound` / `HarnessClosed`）；过期/重复 `Cancel` 与迟到/重复 `ResolveApproval` 幂等丢弃并返回 `Ok(())`。可结算运行期故障走 `ErrorRaised` + `TurnFinished(Failed)`；账本异常或任务 panic 触发故障隔离并销毁内存投影，由消费端重同步。
-- **Core → UI（`EventEnvelope` / `Event`）**：携带 `session_id`、可选 `turn_id`（Turn 级事件均携带，为未来会话级事件预留定序）、`stream_epoch` 与单调 `event_seq`。
+- **Core → UI（`EventEnvelope` / `Event`）**：携带 `session_id`、可选 `turn_id`（Turn 级事件均携带，为未来会话级事件预留定序）、`stream_epoch` 与单调 `event_seq`；包含纯数据元信息事件（如 `InstructionsLoaded`，仅透传路径/字节/截断摘要，不广播指令正文）。
 - **原子快照订阅与换代**：`Harness` Actor 单点串行增量维护已挂载投影、定序并原子构建 `(SessionSnapshot, EventReceiver)`。消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件。`stream_epoch` 在首次挂载或卸载/故障重建时递增；无活动 Turn 且无订阅者的投影按惰性上限淘汰，下次访问重建并换代。
 - **纯可序列化纪律**：`Command`、`Event` 与 `SessionSnapshot` 仅含 JSON 友好纯数据。
 
@@ -105,7 +105,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 ## 6. SQLite 持久化与配置边界 [M1]（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
 - **配置与事务分离**：端点、密钥与偏好归 `Config`（不入库）；会话与账本由共享 `SqliteDb`（`rusqlite` bundled + WAL）承载，对外暴露 `SessionStore`。
-- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`）；流式正文 delta 不落盘。
+- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`，含按需加载的子目录指令 `ScopedInstructionsLoaded` 以支持跨重启去重）；流式正文 delta 不落盘。
 - **原子追加与意图先落盘**：同步跃迁经 `append_entries` 原子追加并在提交后发事件。`ToolCallPrepared` 每调用至多落盘一次，与首次审批、执行意图或提前终结同批提交；工具执行前必先提交 `ToolExecutionStarted`，结束后独立提交结果。
 - **恢复不变量**：加载时校验 `schema_version` 与 `record_seq` 连续性；未结算提案中，有 `ToolExecutionStarted` 无结果的补写 `InterruptedUnknown`（**禁自动重放副作用**），无执行意图的补写 `CancelledBeforeExecution`，并关闭未终结 Turn。
 

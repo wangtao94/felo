@@ -38,6 +38,7 @@ fn stale_events_do_not_change_the_runtime_or_reach_subscribers() {
         stream_epoch: 2,
         last_event_seq: 0,
         projector: SnapshotProjector::from_records(&session, &[]).unwrap(),
+        base_instructions: Arc::from([]),
         event_broadcast_tx: broadcast::channel(EVENT_CAPACITY).0,
     };
     let (before, mut receiver) = runtime.subscribe();

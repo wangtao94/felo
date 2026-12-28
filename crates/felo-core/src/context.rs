@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use felo_protocol::OpaqueBlock;
+use felo_protocol::{OpaqueBlock, ToolCallOutcome};
 
 use crate::{
+    ProjectInstruction,
     error::CoreError,
+    instructions::{format_base, format_scoped},
     provider::{ChatMessage, ModelRequest, ProposedToolCall},
     store::{JournalEntry, JournalRecord, Session},
     tool::ToolSpec,
@@ -16,6 +18,7 @@ pub struct ContextInput<'a> {
     pub records: &'a [JournalRecord],
     pub tools: &'a [ToolSpec],
     pub system_prompt: Option<&'a str>,
+    pub project_instructions: &'a [ProjectInstruction],
 }
 
 /// Projects the session journal and current tool definitions into a model request.
@@ -49,7 +52,8 @@ impl ContextBuilder for FullHistoryContextBuilder {
         let mut proposals = HashMap::new();
         let mut pending = HashSet::new();
 
-        for record in input.records {
+        let mut records = input.records.iter().peekable();
+        while let Some(record) = records.next() {
             if !pending.is_empty()
                 && matches!(
                     record.entry,
@@ -107,7 +111,9 @@ impl ContextBuilder for FullHistoryContextBuilder {
                     });
                 }
                 JournalEntry::ToolExecutionFinished {
-                    item_id, outcome, ..
+                    turn_id,
+                    item_id,
+                    outcome,
                 } => {
                     let Some(&(tool_call_id, tool_name)) = proposals.get(item_id) else {
                         return Err(CoreError::InvalidHistory(format!(
@@ -119,10 +125,34 @@ impl ContextBuilder for FullHistoryContextBuilder {
                             "duplicate tool result for item {item_id}"
                         )));
                     }
+                    let mut outcome = outcome.clone();
+                    if let ToolCallOutcome::Succeeded { output } = &mut outcome {
+                        let mut instructions = Vec::new();
+                        while let Some(JournalRecord {
+                            entry: JournalEntry::ScopedInstructionsLoaded { source, content, truncated, .. },
+                            ..
+                        }) = records.next_if(|record| matches!(
+                            &record.entry,
+                            JournalEntry::ScopedInstructionsLoaded { turn_id: scope_turn, item_id: scope_item, .. }
+                                if scope_turn == turn_id && scope_item == item_id
+                        )) {
+                            instructions.push(ProjectInstruction {
+                                source: source.clone(),
+                                content: content.clone(),
+                                truncated: *truncated,
+                            });
+                        }
+                        if !instructions.is_empty() {
+                            if !output.content.is_empty() {
+                                output.content.push_str("\n\n");
+                            }
+                            output.content.push_str(&format_scoped(&instructions));
+                        }
+                    }
                     messages.push(ChatMessage::ToolResult {
                         tool_call_id: tool_call_id.clone(),
                         tool_name: tool_name.clone(),
-                        outcome: outcome.clone(),
+                        outcome,
                     });
                 }
                 _ => {}
@@ -135,10 +165,19 @@ impl ContextBuilder for FullHistoryContextBuilder {
         }
         messages.extend(assistant.map(AssistantMessage::into_message));
 
+        let mut system_prompt = input.system_prompt.map(str::to_owned);
+        if !input.project_instructions.is_empty() {
+            let prompt = system_prompt.get_or_insert_with(String::new);
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(&format_base(input.project_instructions));
+        }
+
         Ok(ModelRequest {
             provider: input.session.provider.clone(),
             model: input.session.model.clone(),
-            system_prompt: input.system_prompt.map(str::to_owned),
+            system_prompt,
             messages,
             tools: input.tools.to_vec(),
         })

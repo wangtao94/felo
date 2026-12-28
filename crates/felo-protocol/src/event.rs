@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalRequest, ErrorInfo, ItemId, OpaqueBlock, SessionId, TokenUsage, ToolCallId,
-    ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalRequest, ErrorInfo, ItemId, LoadedInstruction, OpaqueBlock, SessionId, TokenUsage,
+    ToolCallId, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,9 @@ pub enum Event {
     },
     ApprovalRequested {
         request: ApprovalRequest,
+    },
+    InstructionsLoaded {
+        instructions: Vec<LoadedInstruction>,
     },
     UsageUpdated {
         usage: TokenUsage,

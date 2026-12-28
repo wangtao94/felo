@@ -418,7 +418,9 @@ impl TurnLoop<'_> {
             }
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
             Event::TurnFinished { outcome } => return Ok(Some(outcome)),
-            Event::TurnPhaseChanged { .. } | Event::ApprovalRequested { .. } => {}
+            Event::TurnPhaseChanged { .. }
+            | Event::ApprovalRequested { .. }
+            | Event::InstructionsLoaded { .. } => {}
         }
         Ok(None)
     }

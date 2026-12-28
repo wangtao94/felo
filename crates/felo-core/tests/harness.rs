@@ -795,6 +795,7 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
             }],
             pending_approval: None,
             assistant_draft: None,
+            loaded_instructions: Vec::new(),
         }
     );
     let reconciled = fixture.store.load_journal(&session_id).await.unwrap();

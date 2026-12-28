@@ -1,11 +1,13 @@
 //! UI-independent runtime for the `felo` agent harness.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod approval;
 mod context;
 mod error;
 mod harness;
+mod instructions;
 mod provider;
 mod snapshot;
 mod sqlite;
@@ -17,6 +19,7 @@ pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloA
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};
 pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder, HarnessHandle};
+pub use instructions::ProjectInstruction;
 pub use provider::{
     ChatMessage, ModelEvent, ModelProvider, ModelProviderRouter, ModelRequest, ModelStream,
     ProposedToolCall, StopReason,

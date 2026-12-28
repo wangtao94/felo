@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use felo_core::{
-    AnthropicConfig, AnthropicProvider, ChatMessage, CoreError, Harness, InMemorySessionStore,
-    ModelEvent, ModelProvider, ModelProviderRouter, ModelRequest, ModelStream, OpenAiChatConfig,
-    OpenAiChatProvider, ProposedToolCall, ProviderError, Session, SessionStore, StopReason,
-    ToolSpec,
+    ChatMessage, CoreError, Harness, InMemorySessionStore, ModelEvent, ModelProvider,
+    ModelProviderRouter, ModelRequest, ModelStream, ProposedToolCall, ProviderError, Session,
+    SessionStore, StopReason, ToolSpec,
 };
 use felo_protocol::{
     Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, TurnOutcome,
 };
+use felo_providers::{AnthropicConfig, AnthropicProvider, OpenAiChatConfig, OpenAiChatProvider};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, runtime::Handle, time::timeout};
 use tokio_util::sync::CancellationToken;

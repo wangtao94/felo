@@ -3,20 +3,21 @@
 use std::{collections::BTreeMap, fmt, time::Duration};
 
 use async_trait::async_trait;
+use felo_core::{
+    ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, ProposedToolCall,
+    ProviderError, StopReason,
+};
 use felo_protocol::TokenUsage;
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, ProposedToolCall,
-    StopReason,
+use crate::{
     http::{self, StreamAssembler, StreamStep, reqwest_error_message, status_error},
     sse::SseEvent,
     tool_result_content,
 };
-use crate::ProviderError;
 
 /// Endpoint, authentication, and timeouts for connecting and reading.
 #[derive(Clone)]

@@ -103,7 +103,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          for pkg in felo-protocol felo-core felo-tools felo felo-cli; do
+          for pkg in felo-protocol felo-core felo-providers felo-tools felo felo-cli; do
             cargo publish -p "$pkg"
             sleep 15
           done

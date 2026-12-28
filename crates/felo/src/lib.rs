@@ -1,7 +1,7 @@
-//! Embeddable agent harness with a data protocol, runtime, and optional tools.
+//! Embeddable agent harness with a data protocol, runtime, optional tools, and model providers.
 
 #![cfg_attr(
-    feature = "tools",
+    all(feature = "tools", feature = "providers"),
     doc = r#"
 
 ## Embedding with Tokio
@@ -10,10 +10,11 @@ This example streams text for a single turn and denies requests that require app
 
 ```no_run
 use felo::core::{
-    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, OpenAiChatConfig,
-    OpenAiChatProvider, StaticToolProvider, Tool,
+    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, StaticToolProvider,
+    Tool,
 };
 use felo::protocol::{ApprovalDecision, Command, CommandId, Event};
+use felo::providers::{OpenAiChatConfig, OpenAiChatProvider};
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use std::sync::Arc;
 
@@ -95,5 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 pub use felo_core as core;
 pub use felo_protocol as protocol;
+#[cfg(feature = "providers")]
+pub use felo_providers as providers;
 #[cfg(feature = "tools")]
 pub use felo_tools as tools;

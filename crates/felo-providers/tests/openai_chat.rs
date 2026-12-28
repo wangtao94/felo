@@ -3,12 +3,13 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use felo_core::{
     ChatMessage, Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest,
-    OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall, ProviderError,
-    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
+    PreparedToolCall, ProposedToolCall, ProviderError, StaticToolProvider, StopReason, Tool,
+    ToolAction, ToolContext, ToolError, ToolSpec,
 };
 use felo_protocol::{
     Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
 };
+use felo_providers::{OpenAiChatConfig, OpenAiChatProvider};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;

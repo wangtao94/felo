@@ -2,16 +2,13 @@
 
 use std::error::Error;
 
+use felo_core::{ModelEvent, ModelStream, ProviderError};
 use reqwest::{RequestBuilder, Response, Url, header};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    ModelEvent, ModelStream,
-    sse::{SseDecoder, SseEvent},
-};
-use crate::ProviderError;
+use crate::sse::{SseDecoder, SseEvent};
 
 pub(super) fn endpoint(base_url: &str, path: &str, protocol: &str) -> Result<Url, ProviderError> {
     let mut endpoint = Url::parse(base_url)

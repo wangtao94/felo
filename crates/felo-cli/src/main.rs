@@ -1,4 +1,4 @@
-use felo::core::{OpenAiChatConfig, OpenAiChatProvider};
+use felo::providers::{OpenAiChatConfig, OpenAiChatProvider};
 use felo_cli::{CliApp, CliConfig, Launch, build_harness};
 use std::{
     env,

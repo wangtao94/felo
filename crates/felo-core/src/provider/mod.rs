@@ -1,18 +1,12 @@
-//! Adapts model-specific protocols to a common request and event stream.
+//! Defines the runtime's model provider interface and endpoint router.
 
-mod anthropic;
-mod http;
-mod openai_chat;
 mod router;
-mod sse;
 
-pub use anthropic::{AnthropicConfig, AnthropicProvider};
-pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 pub use router::ModelProviderRouter;
 
 use async_trait::async_trait;
 use felo_protocol::{OpaqueBlock, TokenUsage, ToolCallId, ToolCallOutcome};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -81,15 +75,4 @@ pub trait ModelProvider: Send + Sync {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ProviderError>;
-}
-
-fn tool_result_content(outcome: ToolCallOutcome) -> String {
-    match outcome {
-        ToolCallOutcome::Succeeded { output } => output.content,
-        ToolCallOutcome::InterruptedUnknown => json!({
-            "type": "interrupted_unknown", "message": "Side effect status is unknown."
-        })
-        .to_string(),
-        outcome => json!(outcome).to_string(),
-    }
 }

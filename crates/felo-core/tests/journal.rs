@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use felo_core::{
     ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder, Harness,
-    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, OpenAiChatProvider,
-    ProposedToolCall, Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec,
+    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ModelProvider,
+    ModelRequest, ModelStream, ProposedToolCall, ProviderError, Session, SessionStore, SqliteDb,
+    SqliteSessionStore, ToolSpec,
 };
 use felo_protocol::{
     ApprovalDecision, ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome,
     ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 fn session(id: &str) -> Session {
     Session {
@@ -381,10 +384,26 @@ fn approval_and_preparation_entries_round_trip_as_separate_facts() {
 
 #[tokio::test]
 async fn mounting_rejects_missing_or_duplicate_tool_preparation() {
-    let provider = Arc::new(OpenAiChatProvider::new(Default::default()).unwrap());
+    struct JournalProvider;
+
+    #[async_trait]
+    impl ModelProvider for JournalProvider {
+        fn supports_provider(&self, provider: &str) -> bool {
+            provider == "openai_chat"
+        }
+
+        async fn stream(
+            &self,
+            _request: ModelRequest,
+            _cancel: CancellationToken,
+        ) -> Result<ModelStream, ProviderError> {
+            unreachable!("mounting a session does not stream model responses");
+        }
+    }
+
     let store = Arc::new(InMemorySessionStore::new());
-    let handle =
-        Harness::builder(provider.clone(), store.clone()).spawn(&tokio::runtime::Handle::current());
+    let handle = Harness::builder(Arc::new(JournalProvider), store.clone())
+        .spawn(&tokio::runtime::Handle::current());
     let request = approval("turn", "approval", "tool", "call");
     let proposal = propose("turn", "tool", "call", "write");
     let started = JournalEntry::ToolExecutionStarted {
@@ -401,7 +420,7 @@ async fn mounting_rejects_missing_or_duplicate_tool_preparation() {
     ];
     for (index, entries) in cases.into_iter().enumerate() {
         let mut session = session(&format!("invalid-{index}"));
-        session.provider = OpenAiChatProvider::PROVIDER_NAME.into();
+        session.provider = "openai_chat".into();
         store.create_session(session.clone()).await.unwrap();
         let journal = store
             .append_entries(

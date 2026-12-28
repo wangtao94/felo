@@ -7,6 +7,7 @@
 *读作 `/ˈfɛloʊ/` — 源自 **fellow**（伙伴），一个克制、透明、完全由你掌控的智能伙伴。*
 
 [![CI](https://github.com/wangtao94/felo/actions/workflows/ci.yml/badge.svg)](https://github.com/wangtao94/felo/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/felo.svg)](https://crates.io/crates/felo)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://doc.rust-lang.org/edition-guide/)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](./crates/felo/src/lib.rs)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](./LICENSE)
@@ -43,23 +44,25 @@
   </picture>
 </p>
 
-`felo` 采用单向依赖的 5-crate Cargo Workspace：
+`felo` 的 Cargo 工作区包含 6 个 crate，采用单向依赖：
 
 ```text
 felo/
 └── crates/
-    ├── felo/          # 对外极薄门面库（重导出 protocol / core 与可选 tools feature）
-    ├── felo-protocol/ # 纯数据契约（仅依赖 serde）：Command / Event / SessionSnapshot / OpaqueBlock
-    ├── felo-core/     # 异步 Harness Actor、Turn 状态机、审批、上下文与 ModelProvider
-    ├── felo-tools/    # 6 个内置工具、规范化工作区路径边界、hashline 编辑与 Unix ShellExecutor
-    └── felo-cli/      # 极薄参考组合根与终端客户端（二进制产物名为 felo）
+    ├── felo/           # 对外门面库，重导出 protocol、core 及可选的 tools 和 providers
+    ├── felo-protocol/  # 纯数据契约（仅依赖 serde）：Command / Event / SessionSnapshot / OpaqueBlock
+    ├── felo-core/      # 异步 Harness Actor、Turn 状态机、审批、上下文与 ModelProviderRouter
+    ├── felo-providers/ # OpenAI Chat Completions 和 Anthropic Messages 的 HTTP/SSE 适配器
+    ├── felo-tools/     # 6 个内置工具、规范化工作区路径边界、hashline 编辑与 Unix ShellExecutor
+    └── felo-cli/       # 极薄参考组合根与终端客户端（二进制产物名为 felo）
 ```
 
 | 层级 | 职责边界 |
 | :--- | :--- |
-| **`felo`** | 外部 Rust 项目的统一单依赖入口（默认开启 `tools` feature；若全部使用自定义业务工具，可通过 `default-features = false` 剥离）。 |
+| **`felo`** | 外部 Rust 项目的统一依赖入口，默认启用 `tools` 和 `providers` 特性。 |
 | **`felo-protocol`** | 零运行时依赖、纯 JSON 友好消息契约，隔离引擎状态与任何前端或传输壳。 |
 | **`felo-core`** | 多会话 `Harness` Actor（`HarnessHandle`）、单会话活动 Turn 状态机，以及 5 类薄能力边界（`ModelProvider`、`ToolProvider`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）。 |
+| **`felo-providers`** | 实现 `ModelProvider`，负责 OpenAI Chat Completions 和 Anthropic Messages 的 HTTP/SSE 传输与协议转换。 |
 | **`felo-tools`** | 内置 `read`、`glob`、`grep`、`edit`、`write` 与前景 `shell`，通过依赖倒置与内核隔离。 |
 | **`felo-cli`** | 极薄终端参考壳，既是开箱体验入口，也是外部嵌入的装配范例。 |
 
@@ -77,9 +80,7 @@ felo/
 
 ```toml
 [dependencies]
-felo = { git = "https://github.com/wangtao94/felo", tag = "v0.1.0" }
-# 发布至 crates.io 后可直接写：
-# felo = "0.1"
+felo = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -87,10 +88,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ```rust
 use felo::core::{
-    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, OpenAiChatConfig,
-    OpenAiChatProvider, StaticToolProvider, Tool,
+    EventRecvError, Harness, InMemorySessionStore, InteractiveApprovalGate, StaticToolProvider,
+    Tool,
 };
 use felo::protocol::{ApprovalDecision, Command, CommandId, Event};
+use felo::providers::{OpenAiChatConfig, OpenAiChatProvider};
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use std::sync::Arc;
 
@@ -117,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .system_prompt("先定位相关代码，再做最小修改并运行适当的验证。")
         .spawn(&tokio::runtime::Handle::current());
 
-    let session = handle.create_session(".", "gpt-4o").await?;
+    let session = handle.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
     let (_snapshot, mut events) = handle.subscribe(&session.id).await?;
 
     handle
@@ -167,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-如果你打算全部替换为自有业务工具，可以关闭默认的 `tools` feature：
+`tools` 和 `providers` 默认启用。若使用自定义工具和模型适配器，可关闭默认特性，也可通过 Cargo 的 `features` 列表单独启用其中一项。
 
 ```toml
 felo = { version = "0.1", default-features = false }

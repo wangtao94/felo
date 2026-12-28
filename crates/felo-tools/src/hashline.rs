@@ -5,29 +5,29 @@ use sha2::{Digest, Sha256};
 
 /// Content anchor made from a one-based line number and three hexadecimal digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineAnchor {
-    pub line: usize,
-    pub hash: String,
+pub(crate) struct LineAnchor {
+    pub(crate) line: usize,
+    pub(crate) hash: String,
 }
 
-pub fn strip_line_ending(line: &str) -> &str {
+pub(crate) fn strip_line_ending(line: &str) -> &str {
     if let Some(line) = line.strip_suffix('\n') {
         return line.strip_suffix('\r').unwrap_or(line);
     }
     line
 }
 
-pub fn line_hash(line_without_eol: &[u8]) -> String {
+pub(crate) fn line_hash(line_without_eol: &[u8]) -> String {
     let digest = Sha256::digest(line_without_eol);
     format!("{:02x}{:x}", digest[0], digest[1] >> 4)
 }
 
-pub fn format_line(line_no: usize, line_without_eol: &str) -> String {
+fn format_line(line_no: usize, line_without_eol: &str) -> String {
     let hash = line_hash(line_without_eol.as_bytes());
     format!("{line_no}:{hash}|{line_without_eol}")
 }
 
-pub fn parse_anchor(raw: &str) -> Result<LineAnchor, ToolError> {
+pub(crate) fn parse_anchor(raw: &str) -> Result<LineAnchor, ToolError> {
     let invalid = || {
         ToolError::InvalidArguments(
             "expected a positive line number and 3 lowercase hex digits (line:hash)".into(),

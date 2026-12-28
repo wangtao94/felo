@@ -40,3 +40,10 @@ jobs:
 
       - name: Verify crate manifests
         run: cargo metadata --no-deps --format-version 1 > /dev/null
+
+      - name: Forbid pub mod in crate roots
+        run: |
+          if grep -En '^\s*pub\s+mod\b' crates/*/src/lib.rs; then
+            echo "Error: crate roots must use private mod + root pub use"
+            exit 1
+          fi

@@ -2,10 +2,7 @@ use std::{fs, path::Path};
 
 use felo_core::{PreparedToolCall, Tool, ToolAction, ToolContext, ToolError};
 use felo_protocol::ToolOutput;
-use felo_tools::{
-    ReadTool,
-    hashline::{format_line, line_hash},
-};
+use felo_tools::ReadTool;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -40,11 +37,7 @@ async fn reads_small_text_with_anchors_and_no_phantom_final_line() {
     let output = prepared.execute(CancellationToken::new()).await.unwrap();
     assert_eq!(
         output.content,
-        format!(
-            "file.txt (lines 1-4)\n1:ba7|abc\n2:e3b|\n{}\n{}",
-            format_line(3, "  中文"),
-            format_line(4, "last")
-        )
+        "file.txt (lines 1-4)\n1:ba7|abc\n2:e3b|\n3:d95|  中文\n4:354|last"
     );
     assert!(!output.truncated);
     assert_eq!(output.original_bytes, Some(contents.len() as u64));
@@ -59,20 +52,13 @@ async fn paginates_and_reports_offsets_past_eof() {
         .unwrap();
     assert_eq!(
         page.content,
-        format!(
-            "file (lines 2-3; continue with offset=4)\n{}\n{}",
-            format_line(2, "two"),
-            format_line(3, "three")
-        )
+        "file (lines 2-3; continue with offset=4)\n2:3fc|two\n3:8b5|three"
     );
     assert!(page.truncated);
     let last = read(root.path(), json!({"path":"file", "offset":4}))
         .await
         .unwrap();
-    assert_eq!(
-        last.content,
-        format!("file (lines 4-4)\n{}", format_line(4, "four"))
-    );
+    assert_eq!(last.content, "file (lines 4-4)\n4:04e|four");
     assert!(last.truncated);
     let past = read(root.path(), json!({"path":"file", "offset":5}))
         .await
@@ -129,10 +115,7 @@ async fn output_budget_includes_header_and_continues_at_the_first_omitted_line()
     let next = read(root.path(), json!({"path":"file", "offset":17}))
         .await
         .unwrap();
-    assert_eq!(
-        next.content,
-        format!("file (lines 17-17)\n{}", format_line(17, &line))
-    );
+    assert_eq!(next.content, format!("file (lines 17-17)\n17:5c0|{line}"));
 }
 
 #[tokio::test]
@@ -145,10 +128,7 @@ async fn truncates_display_at_a_utf8_boundary_and_hashes_the_full_line() {
     let output = read(root.path(), json!({"path":"file"})).await.unwrap();
     assert_eq!(
         output.content,
-        format!(
-            "file (lines 1-1)\n1:{}|{prefix} [...truncated]",
-            line_hash(clean.as_bytes())
-        )
+        format!("file (lines 1-1)\n1:234|{prefix} [...truncated]")
     );
     assert!(output.truncated);
     assert_eq!(output.original_bytes, Some(contents.len() as u64));
@@ -192,7 +172,7 @@ async fn rejects_directories_and_invalid_arguments_during_preparation() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("file"), "content").unwrap();
     assert!(matches!(prepare(root.path(), json!({"path":"."})).await,
-        Err(ToolError::ExecutionFailed(message)) if message.contains("glob")));
+        Err(ToolError::ExecutionFailed(message)) if message == "cannot read .: path is a directory; use glob to list files"));
     for args in [
         json!({"path":"file", "unknown":true}),
         json!({"path":"file", "offset":0}),
@@ -273,4 +253,137 @@ async fn observes_cancellation_in_preparation_and_blocking_execution() {
         prepared.execute(cancel).await,
         Err(ToolError::Cancelled)
     ));
+}
+
+#[tokio::test]
+async fn hashes_lines_independently_of_line_endings_and_preserves_whitespace() {
+    let root = tempfile::tempdir().unwrap();
+    for (contents, expected) in [
+        ("abc\n", "1:ba7|abc"),
+        ("abc\r\n", "1:ba7|abc"),
+        ("abc", "1:ba7|abc"),
+        ("\n", "1:e3b|"),
+        ("  abc\n", "1:1e7|  abc"),
+        ("  abc\r\n", "1:1e7|  abc"),
+        ("abc\r", "1:e2a|abc\r"),
+    ] {
+        fs::write(root.path().join("file"), contents).unwrap();
+        let output = read(root.path(), json!({"path":"file"})).await.unwrap();
+        assert_eq!(output.content, format!("file (lines 1-1)\n{expected}"));
+    }
+    fs::write(
+        root.path().join("file"),
+        format!("\n{}abc", "\n".repeat(40)),
+    )
+    .unwrap();
+    let output = read(root.path(), json!({"path":"file", "offset":42}))
+        .await
+        .unwrap();
+    assert_eq!(output.content, "file (lines 42-42)\n42:ba7|abc");
+}
+
+#[tokio::test]
+async fn resolves_relative_and_absolute_paths_with_canonical_actions_and_previews() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let inside = root.join("sub/file.txt");
+    let outside = temp.path().join("outside.txt");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(&inside, "inside").unwrap();
+    fs::write(&outside, "outside").unwrap();
+
+    let real_inside = inside.canonicalize().unwrap();
+    for raw in ["sub/./file.txt", inside.to_str().unwrap()] {
+        let prepared = prepare(&root, json!({"path":raw})).await.unwrap();
+        assert_eq!(
+            prepared.action(),
+            &ToolAction::Read {
+                path: real_inside.clone()
+            }
+        );
+        assert_eq!(
+            prepared.preview().file_path.as_deref(),
+            Some("sub/file.txt")
+        );
+    }
+
+    let real_outside = outside.canonicalize().unwrap();
+    for raw in ["../outside.txt", outside.to_str().unwrap()] {
+        let prepared = prepare(&root, json!({"path":raw})).await.unwrap();
+        assert_eq!(
+            prepared.action(),
+            &ToolAction::Read {
+                path: real_outside.clone()
+            }
+        );
+        assert_eq!(
+            prepared.preview().file_path.as_deref(),
+            real_outside.to_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_paths_and_failed_canonicalization() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    fs::write(&file, "text").unwrap();
+    for raw in ["", " \t\n", "has\0nul"] {
+        assert!(
+            matches!(
+                prepare(root.path(), json!({"path":raw})).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{raw:?}"
+        );
+    }
+    assert!(matches!(
+        prepare(&file, json!({"path":"file"})).await,
+        Err(ToolError::ExecutionFailed(message)) if message.contains("workspace must be a directory")
+    ));
+    let missing_workspace = root.path().join("missing");
+    assert!(matches!(
+        prepare(&missing_workspace, json!({"path":file})).await,
+        Err(ToolError::ExecutionFailed(_))
+    ));
+    assert!(matches!(
+        prepare(root.path(), json!({"path":"missing"})).await,
+        Err(ToolError::ExecutionFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_use_real_targets_for_read_actions_and_previews() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let inside = root.join("sub/inside.txt");
+    let outside = temp.path().join("outside");
+    let existing = outside.join("existing.txt");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(&inside, "inside").unwrap();
+    fs::write(&existing, "outside").unwrap();
+    symlink(&inside, root.join("inside-link")).unwrap();
+    symlink(&outside, root.join("outside-link")).unwrap();
+
+    let prepared = prepare(&root, json!({"path":"inside-link"})).await.unwrap();
+    assert_eq!(
+        prepared.action(),
+        &ToolAction::Read {
+            path: inside.canonicalize().unwrap()
+        }
+    );
+    assert_eq!(
+        prepared.preview().file_path.as_deref(),
+        Some("sub/inside.txt")
+    );
+    let prepared = prepare(&root, json!({"path":"outside-link/existing.txt"}))
+        .await
+        .unwrap();
+    let real = existing.canonicalize().unwrap();
+    assert_eq!(prepared.preview().file_path.as_deref(), real.to_str());
+    assert_eq!(prepared.action(), &ToolAction::Read { path: real });
 }

@@ -3,12 +3,11 @@ use std::sync::Arc;
 use felo_core::{
     ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ProposedToolCall,
-    Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec,
-    felo_protocol::{
-        ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, FinishedTurn, Item, OpaqueBlock,
-        ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
-    },
-    project_snapshot,
+    Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec, project_snapshot,
+};
+use felo_protocol::{
+    ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, FinishedTurn, Item, OpaqueBlock,
+    TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
 };
 use serde_json::json;
 
@@ -287,7 +286,7 @@ async fn round_trips_every_journal_entry(store: &dyn SessionStore) {
         finish_tool("turn", "tool", succeeded()),
         JournalEntry::UsageRecorded {
             turn_id: "turn".into(),
-            usage: felo_core::felo_protocol::TokenUsage {
+            usage: TokenUsage {
                 input_tokens: 12,
                 output_tokens: 4,
             },

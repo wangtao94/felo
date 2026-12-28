@@ -1,6 +1,6 @@
 //! Adapts model-specific protocols to a common request and event stream.
 
-pub mod openai_chat;
+mod openai_chat;
 mod sse;
 
 pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};

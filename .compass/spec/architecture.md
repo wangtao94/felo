@@ -28,7 +28,7 @@ felo/
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；封装 `OpaqueBlock` | `OpenAiChatProvider` | `AnthropicProvider` [M1]、`OpenAiResponsesProvider`（按需） |
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
-| `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（裁决基于 `PermissionInput { tool_name, action, workspace_root }` 输出 `Allow / Ask / Deny`，不接触原始 JSON） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`，不绕过策略 `Deny`） | 窄范围会话级授权、规则持久化；Gate 保持纯交互通道 |
+| `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
 | `ContextBuilder` | 将会话账本与工具规格投影为模型请求（系统提示、项目指令、历史与工具结果） | `FullHistoryContextBuilder` | 内部接入 `Compaction` 摘要与截断边界 |
 
@@ -51,10 +51,9 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
                 ↓
        参数校验 & PermissionEvaluator::evaluate(&PermissionInput)
         ├─(Allow)────────→ RunningTool ──(落盘结果)──→ [批内下一调用 / Preparing]
-        ├─(Ask)──────────→ AwaitingApproval (ApprovalGate)
-        │                   ├─(Allow)──→ RunningTool
-        │                   └─(Deny)───→ 落盘拒绝结果 ──→ [批内下一调用 / Preparing]
-        └─(Deny)─────────→ 落盘拒绝结果（无审批事件）──→ [批内下一调用 / Preparing]
+        └─(Ask)──────────→ AwaitingApproval (ApprovalGate)
+                            ├─(Allow)──→ RunningTool
+                            └─(Deny)───→ 落盘拒绝结果 ──→ [批内下一调用 / Preparing]
 
 任意活动阶段 ──(收到 Cancel)──→ Cancelling ──(清理流/审批/前景子进程)──→ TurnFinished(Cancelled) ──→ [Session 空闲]
 任意活动阶段 ──(可结算错误)──→ 清理并落盘 ────────────────────────────→ TurnFinished(Failed)    ──→ [Session 空闲]
@@ -65,7 +64,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
   - 流解码器须组装出完整工具调用与合法 JSON 后才触发 `prepare` 与审批；仅在 `EndTurn`（无工具）或 `ToolUse`（有工具且批内 `ToolCallId` 非空唯一）时提交本模型步。
   - 提案、准备、审批与执行记录以 `ItemId` 关联；`ToolCallId` 仅用于模型协议配对且可跨步复用。上下文投影校验提案与结果一一配对，快照投影校验活动 Turn 前置事实完整性。
   - 批内多工具中途 `Cancel` / `Failed` 时，须为已纳入历史的调用补齐合法终结结果：`CancelledBeforeExecution`、`CancelledDuringExecution`（协作取消，不得粗暴 drop 执行中 Future）或 `InterruptedUnknown`。
-- **两阶段防竞态审批**：先以唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者，再落盘并发出 `Event::ApprovalRequested`，最后异步等待决定或取消（退出自动注销）。策略 `Deny` 不触达 `ApprovalGate`，与 `ToolCallPrepared` 同批落盘拒绝结果。
+- **两阶段防竞态审批**：先以唯一 `ApprovalId` 向 `ApprovalGate` 注册等待者，再落盘并发出 `Event::ApprovalRequested`，最后异步等待决定或取消（退出自动注销）。未来引入策略 `Deny` 时须保持不触达 `ApprovalGate` 且与 `ToolCallPrepared` 同批落盘拒绝结果。
 
 ### 3.2 纯数据 `Command` / `Event` 与带水位订阅（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 

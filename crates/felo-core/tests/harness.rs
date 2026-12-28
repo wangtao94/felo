@@ -11,11 +11,11 @@ use felo_core::{
     InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
-    felo_protocol::{
-        ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, Item, SessionId, TokenUsage,
-        ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
-    },
     project_snapshot,
+};
+use felo_protocol::{
+    ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, Item, SessionId, TokenUsage,
+    ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{

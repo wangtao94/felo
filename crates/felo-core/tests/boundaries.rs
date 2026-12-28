@@ -14,9 +14,9 @@ use felo_core::{
     ApprovalGate, ContextBuilder, CoreError, InteractiveApprovalGate, ModelProvider,
     PendingApproval, PreparedToolCall, ProviderError, SessionStore, Tool, ToolAction, ToolContext,
     ToolError, ToolProvider, ToolSpec, YoloApproveGate,
-    felo_protocol::{
-        ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
-    },
+};
+use felo_protocol::{
+    ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;

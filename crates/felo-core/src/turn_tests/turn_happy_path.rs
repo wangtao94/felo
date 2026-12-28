@@ -9,17 +9,14 @@ use crate::{
     JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     PendingApproval, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
     SnapshotProjector, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
-    ToolSpec, YoloApproveGate,
-    approval::PermissionEvaluator,
-    felo_protocol::{
-        ApprovalDecision, ApprovalRequest, AssistantDraft, ErrorInfo, Event, FinishedTurn, Item,
-        OpaqueBlock, SessionId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
-        ToolPreview, TurnId, TurnOutcome, TurnPhase,
-    },
-    project_snapshot,
-    turn::TurnRunner,
+    ToolSpec, YoloApproveGate, approval::PermissionEvaluator, project_snapshot, turn::TurnRunner,
 };
 use async_trait::async_trait;
+use felo_protocol::{
+    ApprovalDecision, ApprovalRequest, AssistantDraft, ErrorInfo, Event, FinishedTurn, Item,
+    OpaqueBlock, SessionId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview,
+    TurnId, TurnOutcome, TurnPhase,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;

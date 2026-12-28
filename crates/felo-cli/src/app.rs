@@ -45,7 +45,7 @@ impl ApprovalPrompt {
 }
 
 /// Registers the six built-in tools used by the CLI.
-pub fn default_tool_provider() -> Arc<dyn ToolProvider> {
+fn default_tool_provider() -> Arc<dyn ToolProvider> {
     let tools: [Arc<dyn Tool>; 6] = [
         Arc::new(ReadTool),
         Arc::new(GlobTool::new()),
@@ -57,7 +57,7 @@ pub fn default_tool_provider() -> Arc<dyn ToolProvider> {
     Arc::new(StaticToolProvider::from_tools(tools))
 }
 
-pub fn default_system_prompt(workspace: &Path) -> String {
+fn default_system_prompt(workspace: &Path) -> String {
     format!(
         "工作区：{}。先定位相关代码，再做最小修改并运行适当的验证。尊重用户拒绝，说明结果。",
         workspace.display()

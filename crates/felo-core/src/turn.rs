@@ -41,7 +41,7 @@ pub(crate) struct TurnRunner {
 }
 
 impl TurnRunner {
-    pub fn new(
+    pub(crate) fn new(
         provider: Arc<dyn ModelProvider>,
         store: Arc<dyn SessionStore>,
         context_builder: Arc<dyn ContextBuilder>,
@@ -66,17 +66,17 @@ impl TurnRunner {
         self
     }
 
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+    pub(crate) fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt = Some(prompt.into());
         self
     }
 
-    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+    pub(crate) fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps.max(1);
         self
     }
 
-    pub async fn run(
+    pub(crate) async fn run(
         &self,
         session_id: &SessionId,
         turn_id: TurnId,

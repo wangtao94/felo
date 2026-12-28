@@ -1,18 +1,20 @@
 //! Adapts OpenAI Chat Completions streams into runtime model events.
 
-use std::{collections::BTreeMap, error::Error, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use async_trait::async_trait;
-use felo_protocol::{TokenUsage, ToolCallOutcome};
-use reqwest::{Client, Response, Url, header};
+use felo_protocol::TokenUsage;
+use reqwest::{Client, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, ProposedToolCall,
-    StopReason, sse::SseDecoder,
+    StopReason,
+    http::{self, StreamAssembler, StreamStep, reqwest_error_message, status_error},
+    sse::SseEvent,
+    tool_result_content,
 };
 use crate::ProviderError;
 
@@ -65,20 +67,10 @@ impl fmt::Debug for OpenAiChatProvider {
 }
 
 impl OpenAiChatProvider {
+    pub const PROVIDER_NAME: &str = "openai_chat";
+
     pub fn new(mut config: OpenAiChatConfig) -> Result<Self, ProviderError> {
-        let mut endpoint = Url::parse(&config.base_url)
-            .ok()
-            .filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-            .ok_or_else(|| ProviderError::Protocol("invalid OpenAI Chat base URL".into()))?;
-        endpoint.set_path(&format!(
-            "{}/chat/completions",
-            endpoint.path().trim_end_matches('/')
-        ));
+        let endpoint = http::endpoint(&config.base_url, "chat/completions", "OpenAI Chat")?;
         let mut headers = header::HeaderMap::new();
         if let Some(key) = config.api_key.as_mut() {
             *key = key.trim().into();
@@ -108,61 +100,12 @@ impl OpenAiChatProvider {
             client,
         })
     }
-
-    async fn start(&self, request: ModelRequest) -> Result<Response, ProviderError> {
-        let mut response = self
-            .client
-            .post(self.endpoint.clone())
-            .header(header::ACCEPT, "text/event-stream")
-            .json(&request_body(request, self.config.include_usage))
-            .send()
-            .await
-            .map_err(|err| {
-                ProviderError::Network(reqwest_error_message(
-                    "OpenAI Chat request failed",
-                    err,
-                    self.config.api_key.as_deref(),
-                ))
-            })?;
-        let status = response.status();
-        let headers = response.headers();
-        let is_sse = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
-            });
-        if status.is_success() && is_sse {
-            return Ok(response);
-        }
-        let retry_after = headers
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let summary = response_summary(&mut response).await;
-        let message = if status.is_success() {
-            format!("expected text/event-stream (HTTP {status}): {summary}")
-        } else if let (429, Some(retry_after)) = (status.as_u16(), retry_after) {
-            format!("HTTP {status} (Retry-After: {retry_after}): {summary}")
-        } else {
-            format!("HTTP {status}: {summary}")
-        };
-        Err(status_error(
-            status.as_u16(),
-            redact(message, self.config.api_key.as_deref()),
-        ))
-    }
 }
 
 #[async_trait]
 impl ModelProvider for OpenAiChatProvider {
-    fn provider_name(&self) -> &str {
-        "openai_chat"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == Self::PROVIDER_NAME
     }
 
     async fn stream(
@@ -170,22 +113,16 @@ impl ModelProvider for OpenAiChatProvider {
         request: ModelRequest,
         cancel: CancellationToken,
     ) -> Result<ModelStream, ProviderError> {
-        let (tx, rx) = mpsc::channel(64);
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(rx),
-            response = self.start(request) => response,
-        };
-        if cancel.is_cancelled() {
-            return Ok(rx);
-        }
-        tokio::spawn(read_stream(
-            response?,
-            tx,
+        http::start_sse_stream(
+            self.client
+                .post(self.endpoint.clone())
+                .json(&request_body(request, self.config.include_usage)),
             cancel,
+            "OpenAI Chat",
             self.config.api_key.clone(),
-        ));
-        Ok(rx)
+            OpenAiChatAssembler::default(),
+        )
+        .await
     }
 }
 
@@ -220,14 +157,7 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
             outcome,
             ..
         } => {
-            let content = match outcome {
-                ToolCallOutcome::Succeeded { output } => output.content,
-                ToolCallOutcome::InterruptedUnknown => json!({
-                    "type": "interrupted_unknown", "message": "Side effect status is unknown."
-                })
-                .to_string(),
-                outcome => json!(outcome).to_string(),
-            };
+            let content = tool_result_content(outcome);
             json!({"role": "tool", "tool_call_id": tool_call_id, "content": content})
         }
     }));
@@ -243,131 +173,6 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
         }).collect());
     }
     body
-}
-
-async fn response_summary(response: &mut Response) -> String {
-    const LIMIT: usize = 8 * 1024;
-    let mut bytes = Vec::new();
-    while bytes.len() < LIMIT {
-        let Ok(Some(chunk)) = response.chunk().await else {
-            break;
-        };
-        bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
-    }
-    if let Ok(body) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(message) = body["error"]["message"].as_str()
-    {
-        return message.into();
-    }
-    String::from_utf8_lossy(&bytes).trim().into()
-}
-
-fn redact(message: String, key: Option<&str>) -> String {
-    let Some(key) = key.filter(|key| !key.is_empty()) else {
-        return message;
-    };
-    let quoted = json!(key).to_string();
-    let escaped = &quoted[1..quoted.len() - 1];
-    let message = if escaped != key {
-        message.replace(escaped, "[REDACTED]")
-    } else {
-        message
-    };
-    message.replace(key, "[REDACTED]")
-}
-
-fn reqwest_error_message(context: &str, err: reqwest::Error, key: Option<&str>) -> String {
-    let err = err.without_url();
-    let mut message = format!("{context}: {err}");
-    // `reqwest`'s display text gives the error category. The source chain explains
-    // why the connection or read failed.
-    let mut source = err.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    redact(message, key)
-}
-
-fn status_error(status: u16, message: String) -> ProviderError {
-    match status {
-        401 | 403 => ProviderError::Auth(message),
-        429 => ProviderError::RateLimited(message),
-        408 | 500..=599 => ProviderError::Network(message),
-        _ => ProviderError::Protocol(message),
-    }
-}
-
-async fn read_stream(
-    mut response: Response,
-    tx: mpsc::Sender<Result<ModelEvent, ProviderError>>,
-    cancel: CancellationToken,
-    key: Option<String>,
-) {
-    let mut decoder = SseDecoder::default();
-    let mut assembler = ChatStreamAssembler::default();
-    let send = |event| async {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => false,
-            result = tx.send(event) => result.is_ok(),
-        }
-    };
-    let result = async {
-        loop {
-            let chunk = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(Vec::new()),
-                _ = tx.closed() => return Ok(Vec::new()),
-                chunk = response.chunk() => chunk,
-            }
-            .map_err(|err| {
-                ProviderError::StreamBroken(reqwest_error_message(
-                    "OpenAI Chat response interrupted",
-                    err,
-                    key.as_deref(),
-                ))
-            })?;
-            let (mut input, mut event) = match &chunk {
-                Some(bytes) => {
-                    let mut input = bytes.as_ref();
-                    let event = decoder.next(&mut input)?;
-                    (input, event)
-                }
-                None => (&[][..], std::mem::take(&mut decoder).finish()?),
-            };
-            while let Some(data) = event {
-                if data == "[DONE]" {
-                    return assembler.finish();
-                }
-                if let Some(text) = assembler.push(&data, key.as_deref())?
-                    && !send(Ok(ModelEvent::TextDelta(text))).await
-                {
-                    return Ok(Vec::new());
-                }
-                event = decoder.next(&mut input)?;
-            }
-            if chunk.is_none() {
-                return assembler.finish();
-            }
-        }
-    }
-    .await;
-    // Drop the response first so backpressure on the terminal event cannot keep the stream open.
-    drop(response);
-    match result {
-        Ok(events) => {
-            for event in events {
-                if !send(Ok(event)).await {
-                    break;
-                }
-            }
-        }
-        Err(error) => {
-            send(Err(error)).await;
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -416,49 +221,49 @@ struct PendingToolCall {
 }
 
 #[derive(Default)]
-struct ChatStreamAssembler {
+struct OpenAiChatAssembler {
     tools: BTreeMap<u32, PendingToolCall>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
 }
 
-impl ChatStreamAssembler {
-    fn push(&mut self, data: &str, key: Option<&str>) -> Result<Option<String>, ProviderError> {
-        let payload: Value = serde_json::from_str(data).map_err(|err| {
-            ProviderError::Protocol(redact(
-                format!("invalid OpenAI Chat event JSON: {err}"),
-                key,
-            ))
+impl StreamAssembler for OpenAiChatAssembler {
+    fn push(&mut self, event: SseEvent) -> Result<StreamStep, ProviderError> {
+        if event.data == "[DONE]" {
+            return Ok(StreamStep::Finish(std::mem::take(self).finish()?));
+        }
+        let payload: Value = serde_json::from_str(&event.data).map_err(|err| {
+            ProviderError::Protocol(format!("invalid OpenAI Chat event JSON: {err}"))
         })?;
         if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
             if error.is_object() {
-                return Err(sse_error(error, key));
+                return Err(sse_error(error));
             }
             let summary = error
                 .as_str()
                 .map_or_else(|| error.to_string(), str::to_owned);
-            return Err(ProviderError::Protocol(redact(
-                format!("OpenAI Chat stream error: {summary}"),
-                key,
+            return Err(ProviderError::Protocol(format!(
+                "OpenAI Chat stream error: {summary}"
             )));
         }
-        let chunk: Chunk = serde_json::from_value(payload).map_err(|err| {
-            ProviderError::Protocol(redact(format!("invalid OpenAI Chat chunk: {err}"), key))
-        })?;
+        let chunk: Chunk = serde_json::from_value(payload)
+            .map_err(|err| ProviderError::Protocol(format!("invalid OpenAI Chat chunk: {err}")))?;
         if let Some(usage) = chunk.usage {
             self.usage = Some(TokenUsage {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             });
         }
         let Some(choice) = chunk.choices.into_iter().next() else {
-            return Ok(None);
+            return Ok(StreamStep::Continue(Vec::new()));
         };
         if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
             self.finish_reason = Some(reason);
         }
         let Some(delta) = choice.delta else {
-            return Ok(None);
+            return Ok(StreamStep::Continue(Vec::new()));
         };
         for tool in delta.tool_calls.into_iter().flatten() {
             let pending = self.tools.entry(tool.index).or_default();
@@ -469,7 +274,14 @@ impl ChatStreamAssembler {
                 pending.arguments.push_str(&arguments);
             }
         }
-        Ok(delta.content.filter(|text| !text.is_empty()))
+        Ok(StreamStep::Continue(
+            delta
+                .content
+                .filter(|text| !text.is_empty())
+                .map(ModelEvent::TextDelta)
+                .into_iter()
+                .collect(),
+        ))
     }
 
     fn finish(self) -> Result<Vec<ModelEvent>, ProviderError> {
@@ -533,14 +345,11 @@ fn merge_tool_field(current: &mut String, incoming: Option<String>) -> Result<()
     Ok(())
 }
 
-fn sse_error(error: &Value, key: Option<&str>) -> ProviderError {
-    let message = redact(
-        error["message"]
-            .as_str()
-            .unwrap_or("OpenAI Chat stream error")
-            .into(),
-        key,
-    );
+fn sse_error(error: &Value) -> ProviderError {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("OpenAI Chat stream error")
+        .to_owned();
     for field in [&error["status"], &error["code"], &error["type"]] {
         let status = match field.as_str() {
             Some("invalid_api_key" | "authentication_error") => Some(401),

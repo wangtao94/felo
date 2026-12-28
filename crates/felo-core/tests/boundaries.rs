@@ -414,8 +414,8 @@ struct BoundaryModel;
 
 #[async_trait]
 impl ModelProvider for BoundaryModel {
-    fn provider_name(&self) -> &str {
-        "boundary"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == "boundary"
     }
 
     async fn stream(
@@ -497,7 +497,7 @@ async fn assert_workspace_permission(root: &Path, action: ToolAction, asks: bool
     .approval_gate(gate.clone())
     .spawn(&Handle::current());
     let session = handle
-        .create_session(root.to_str().unwrap(), "boundary")
+        .create_session(root.to_str().unwrap(), "boundary", "boundary")
         .await
         .unwrap();
     let (_, mut events) = handle.subscribe(&session.id).await.unwrap();

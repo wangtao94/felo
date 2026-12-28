@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, Command, CommandId, ErrorInfo, Event, EventEnvelope,
-    FinishedTurn, Item, ItemId, OpaqueBlock, SessionId, SessionSnapshot, ToolCallId,
+    FinishedTurn, Item, ItemId, OpaqueBlock, SessionId, SessionSnapshot, TokenUsage, ToolCallId,
     ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome, TurnPhase,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -281,4 +281,28 @@ fn session_items_and_full_snapshot_roundtrip() {
         "pending_approval": request,
         "assistant_draft": {"item_id": "i5", "text": "Continuing…"}
     }));
+}
+
+#[test]
+fn token_usage_roundtrips_with_optional_cache_counts() {
+    let legacy = json!({"input_tokens": 12, "output_tokens": 3});
+    let usage = TokenUsage {
+        input_tokens: 12,
+        output_tokens: 3,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+    };
+    assert_eq!(
+        serde_json::from_value::<TokenUsage>(legacy.clone()).unwrap(),
+        usage
+    );
+    assert_roundtrip(&usage, legacy);
+    assert_roundtrip(
+        &TokenUsage {
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(4),
+            ..usage
+        },
+        json!({"input_tokens": 12, "output_tokens": 3, "cache_read_tokens": 0, "cache_write_tokens": 4}),
+    );
 }

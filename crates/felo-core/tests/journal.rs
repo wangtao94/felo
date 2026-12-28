@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use felo_core::{
     ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder, Harness,
-    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ModelProvider,
-    OpenAiChatProvider, ProposedToolCall, Session, SessionStore, SqliteDb, SqliteSessionStore,
-    ToolSpec,
+    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, OpenAiChatProvider,
+    ProposedToolCall, Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec,
 };
 use felo_protocol::{
     ApprovalDecision, ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome,
@@ -290,6 +289,8 @@ async fn round_trips_every_journal_entry(store: &dyn SessionStore) {
             usage: TokenUsage {
                 input_tokens: 12,
                 output_tokens: 4,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             },
         },
         JournalEntry::ErrorRecorded {
@@ -400,7 +401,7 @@ async fn mounting_rejects_missing_or_duplicate_tool_preparation() {
     ];
     for (index, entries) in cases.into_iter().enumerate() {
         let mut session = session(&format!("invalid-{index}"));
-        session.provider = provider.provider_name().into();
+        session.provider = OpenAiChatProvider::PROVIDER_NAME.into();
         store.create_session(session.clone()).await.unwrap();
         let journal = store
             .append_entries(
@@ -439,7 +440,7 @@ fn turn_finished_entry_round_trips_with_the_outcome() {
 }
 
 #[test]
-fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
+fn full_history_merges_tool_calls_and_preserves_opaque_blocks() {
     let own = OpaqueBlock {
         provider: "provider-a".into(),
         schema_version: 2,
@@ -461,7 +462,7 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
             "first",
             "assistant-1",
             "Checking ",
-            vec![foreign, own.clone()],
+            vec![foreign.clone(), own.clone()],
         ),
         assistant("first", "assistant-2", "the file", vec![]),
         propose("first", "tool-1", "call", "read"),
@@ -505,6 +506,7 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
         record.record_seq = index as u64 + 1;
     }
     assert_eq!(build(&with_preparation).messages, request.messages);
+    assert_eq!(request.provider, session.provider);
     assert_eq!(request.model, "test-model");
     assert_eq!(request.system_prompt.as_deref(), Some("Be brief"));
     assert_eq!(request.tools, tools);
@@ -517,7 +519,7 @@ fn full_history_merges_tool_calls_and_filters_foreign_provider_blocks() {
             ChatMessage::Assistant {
                 text: "Checking the file".into(),
                 tool_calls: vec![tool_call("call", "read"), tool_call("other-call", "search")],
-                opaque_blocks: vec![own],
+                opaque_blocks: vec![foreign, own],
             },
             ChatMessage::ToolResult {
                 tool_call_id: "call".into(),

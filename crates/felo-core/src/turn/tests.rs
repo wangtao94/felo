@@ -36,8 +36,8 @@ struct TestProvider {
 
 #[async_trait]
 impl ModelProvider for TestProvider {
-    fn provider_name(&self) -> &str {
-        "test"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == "test"
     }
 
     async fn stream(

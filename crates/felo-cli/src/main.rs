@@ -61,7 +61,12 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error + Send + Sync>> {
         yolo: config.yolo,
         tty: io::stdout().is_terminal(),
     }
-    .run(&config.workspace, &config.model, config.prompt)
+    .run(
+        &config.workspace,
+        OpenAiChatProvider::PROVIDER_NAME,
+        &config.model,
+        config.prompt,
+    )
     .await;
     let shutdown = handle.shutdown().await;
     signals.abort();

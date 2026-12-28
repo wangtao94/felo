@@ -105,11 +105,12 @@ impl CliApp<'_> {
     pub async fn run(
         mut self,
         workspace: &Path,
+        provider: &str,
         model: &str,
         prompt: Option<String>,
     ) -> AppResult<ExitCode> {
         let path = workspace.to_str().ok_or("Workspace path must be UTF-8")?;
-        let session = self.handle.create_session(path, model).await?;
+        let session = self.handle.create_session(path, provider, model).await?;
         if let Some(prompt) = prompt {
             return Ok(match self.turn(&session.id, prompt).await? {
                 TurnOutcome::Completed => ExitCode::SUCCESS,
@@ -166,6 +167,8 @@ impl CliApp<'_> {
             usage: TokenUsage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             },
             view,
             animation,

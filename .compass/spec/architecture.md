@@ -26,7 +26,7 @@ felo/
 
 | 能力边界 | 最小职责 | 核心实现 | 演进方向 |
 | :--- | :--- | :--- | :--- |
-| `ModelProvider` | 发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；封装 `OpaqueBlock` | `OpenAiChatProvider` | `AnthropicProvider` [M1]、`OpenAiResponsesProvider`（按需） |
+| `ModelProvider` | 声明支持的 `provider` 标识并发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；协议适配器自行封装与认领 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` [M1]、`ModelProviderRouter` [M1] | `OpenAiResponsesProvider`（按需） |
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
 | `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
@@ -110,6 +110,6 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 ## 7. Provider 协议适配器隔离
 
-- **核心实现**：`OpenAiChatProvider`（`/v1/chat/completions`）与 `AnthropicProvider` [M1]（`/v1/messages`）。
-- **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与 `provider` 标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 按当前 `provider` 过滤回传，`TurnRunner` 与 UI 不解析其内部结构。
+- **端点路由与线协议分离**：`Session.provider` 与 `ModelRequest.provider` 表示配置端点/路由名（如 `"openai"`、`"deepseek"`、`"anthropic"`），由静态组合路由器 `ModelProviderRouter`（实现 `ModelProvider`）按名转发；底层线协议适配器（`OpenAiChatProvider` 负责 `/v1/chat/completions`，`AnthropicProvider` [M1] 负责 `/v1/messages`）只关心各自线协议编解码，同一协议可挂多个端点。
+- **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与线协议标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 原样透传，各协议适配器在请求序列化边界自行筛选可识别的 `OpaqueBlock` 并按本线协议清洗消息结构（如 Anthropic 合并相邻 `User`/`ToolResult`、跳过过滤后的空 `Assistant`），`TurnRunner` 与 UI 不解析其内部结构。
 - **三层错误隔离**：区分回传模型自愈的 `ToolError`、终止当前回合的 `ProviderError` 与内核控制/账本错误 `CoreError`。

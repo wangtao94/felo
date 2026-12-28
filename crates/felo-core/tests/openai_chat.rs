@@ -3,25 +3,23 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use felo_core::{
     ChatMessage, Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall,
-    ProviderError, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
-    ToolSpec,
+    OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall, ProviderError,
+    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
 };
 use felo_protocol::{
     Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    runtime::Handle,
-    sync::oneshot,
-    time::timeout,
-};
+use tokio::{io::AsyncWriteExt, net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
-const DEADLINE: Duration = Duration::from_secs(5);
-const SSE: &str = "Text/Event-Stream; charset=utf-8";
+#[path = "support/mock_http.rs"]
+mod mock_http;
+
+use mock_http::{
+    DEADLINE, SSE, accept_request, assert_disconnected, next, start_chunked, write_chunk,
+    write_response,
+};
 const DONE: &str = "data: [DONE]\n\n";
 const TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\n";
 const STOP: &str = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
@@ -47,83 +45,11 @@ async fn endpoint(key: Option<&str>) -> (TcpListener, OpenAiChatProvider) {
 
 fn request() -> ModelRequest {
     ModelRequest {
+        provider: OpenAiChatProvider::PROVIDER_NAME.into(),
         model: "mock".into(),
         system_prompt: None,
         messages: vec![],
         tools: vec![],
-    }
-}
-
-async fn accept_request(listener: &TcpListener) -> (TcpStream, String, Value) {
-    timeout(DEADLINE, async {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        let end = loop {
-            let mut buffer = [0; 2048];
-            let n = socket.read(&mut buffer).await.unwrap();
-            assert_ne!(n, 0);
-            bytes.extend_from_slice(&buffer[..n]);
-            if let Some(pos) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
-        let length = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().unwrap())
-            })
-            .unwrap();
-        let mut body = bytes.split_off(end);
-        let buffered = body.len();
-        body.resize(length, 0);
-        socket.read_exact(&mut body[buffered..]).await.unwrap();
-        (socket, head, serde_json::from_slice(&body).unwrap())
-    })
-    .await
-    .unwrap()
-}
-
-async fn write_response(socket: &mut TcpStream, status: &str, mime: &str, extra: &str, body: &str) {
-    socket.write_all(format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
-        body.len()
-    ).as_bytes()).await.unwrap();
-}
-
-async fn start_chunked(socket: &mut TcpStream) {
-    socket
-        .write_all(
-            format!("HTTP/1.1 200 OK\r\nContent-Type: {SSE}\r\nTransfer-Encoding: chunked\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-}
-
-async fn write_chunk(socket: &mut TcpStream, bytes: &[u8]) {
-    socket
-        .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
-        .await
-        .unwrap();
-    socket.write_all(bytes).await.unwrap();
-    socket.write_all(b"\r\n").await.unwrap();
-}
-
-async fn next(stream: &mut ModelStream) -> Option<Result<ModelEvent, ProviderError>> {
-    timeout(DEADLINE, stream.recv()).await.unwrap()
-}
-
-async fn assert_disconnected(socket: &mut TcpStream) {
-    match timeout(DEADLINE, socket.read_u8()).await.unwrap() {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-            ) => {}
-        other => panic!("预期客户端断开，实际读取结果为 {other:?}"),
     }
 }
 
@@ -177,7 +103,9 @@ async fn streams_fragmented_text_tools_and_late_usage() {
         next(&mut stream).await.unwrap().unwrap(),
         ModelEvent::Usage(TokenUsage {
             input_tokens: 9,
-            output_tokens: 3
+            output_tokens: 3,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         })
     );
     assert_eq!(
@@ -525,7 +453,11 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
         .spawn(&Handle::current());
     let workspace = tempfile::tempdir().unwrap();
     let session = harness
-        .create_session(workspace.path().to_str().unwrap(), "mock")
+        .create_session(
+            workspace.path().to_str().unwrap(),
+            OpenAiChatProvider::PROVIDER_NAME,
+            "mock",
+        )
         .await
         .unwrap();
     let (_, mut events) = harness.subscribe(&session.id).await.unwrap();
@@ -559,6 +491,7 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
 
 fn serialization_request() -> ModelRequest {
     ModelRequest {
+        provider: OpenAiChatProvider::PROVIDER_NAME.into(),
         model: "test-model".into(),
         system_prompt: Some("instructions".into()),
         messages: vec![ChatMessage::User {
@@ -746,7 +679,9 @@ async fn text_then_trailing_usage_before_done() {
             ModelEvent::TextDelta("hello".into()),
             ModelEvent::Usage(TokenUsage {
                 input_tokens: 5,
-                output_tokens: 2
+                output_tokens: 2,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
             }),
             ModelEvent::Done {
                 stop_reason: StopReason::EndTurn
@@ -903,7 +838,9 @@ async fn truncated_and_other_finishes_discard_incomplete_tools() {
             [
                 ModelEvent::Usage(TokenUsage {
                     input_tokens: 1,
-                    output_tokens: 2
+                    output_tokens: 2,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
                 }),
                 ModelEvent::Done { stop_reason },
             ]
@@ -1010,7 +947,8 @@ fn strict_url_prefix_and_debug_redaction() {
     assert!(!format!("{config:?}").contains("very-secret"));
     let provider = OpenAiChatProvider::new(config).unwrap();
     assert!(!format!("{provider:?}").contains("very-secret"));
-    assert_eq!(provider.provider_name(), "openai_chat");
+    assert!(provider.supports_provider("openai_chat"));
+    assert!(!provider.supports_provider("deepseek"));
     for base_url in [
         "invalid",
         "file:///tmp/test",

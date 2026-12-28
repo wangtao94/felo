@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use felo_core::{PreparedToolCall, Tool, ToolAction, ToolContext, ToolError};
 use felo_protocol::ToolOutput;
 use felo_tools::{
-    ShellConfig, ShellExecutor, ShellTool,
-    shell::{CapturedStream, OutputBudget, ShellExecution, ShellExitStatus, ShellRequest},
+    CapturedStream, OutputBudget, ShellConfig, ShellExecution, ShellExecutor, ShellExitStatus,
+    ShellRequest, ShellTool,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -303,6 +303,61 @@ async fn formats_nonzero_and_signal_exits_with_stream_metadata() {
         );
         assert!(output.truncated);
         assert_eq!(output.original_bytes, Some(25));
+    }
+}
+
+#[tokio::test]
+async fn renders_utf8_across_adjacent_slices_and_at_truncation_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    for (stdout, expected) in [
+        (
+            CapturedStream {
+                head: vec![b'a', 0xe7],
+                tail: vec![0x95, 0x8c, b'z'],
+                total_bytes: 5,
+                truncated: false,
+            },
+            "a界z",
+        ),
+        (
+            CapturedStream {
+                head: vec![b'a', 0xe7, 0x95],
+                tail: vec![0x95, 0x8c, b'z', 0xff],
+                total_bytes: 9,
+                truncated: true,
+            },
+            "a\n[stdout truncated: 6 bytes omitted]\nz�",
+        ),
+        (
+            CapturedStream {
+                head: vec![b'a'],
+                tail: vec![0x80; 5],
+                total_bytes: 10,
+                truncated: true,
+            },
+            "a\n[stdout truncated: 4 bytes omitted]\n�����",
+        ),
+    ] {
+        let total_bytes = stdout.total_bytes;
+        let truncated = stdout.truncated;
+        let tool = fake_tool(
+            ShellExecution::Completed {
+                status: ShellExitStatus::Code(0),
+                stdout,
+                stderr: capture(b""),
+                drain_incomplete: false,
+            },
+            ShellConfig::default(),
+        );
+        let output = run(&tool, root.path(), json!({"command":"example"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            output.content,
+            format!("exit_code: 0\nstdout:\n{expected}\nstderr:\n")
+        );
+        assert_eq!(output.truncated, truncated);
+        assert_eq!(output.original_bytes, Some(total_bytes));
     }
 }
 

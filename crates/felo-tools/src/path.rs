@@ -10,22 +10,22 @@ use felo_core::ToolError;
 
 /// A single target shared by filesystem operations and tool previews.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedPath {
+pub(crate) struct ResolvedPath {
     absolute: PathBuf,
     display: String,
 }
 
 impl ResolvedPath {
-    pub fn absolute(&self) -> &Path {
+    pub(crate) fn absolute(&self) -> &Path {
         &self.absolute
     }
 
-    pub fn display(&self) -> &str {
+    pub(crate) fn display(&self) -> &str {
         &self.display
     }
 }
 
-pub fn canonicalize_workspace(workspace_root: &Path) -> Result<PathBuf, ToolError> {
+pub(crate) fn canonicalize_workspace(workspace_root: &Path) -> Result<PathBuf, ToolError> {
     let root = canonicalize(workspace_root)?;
     let metadata = fs::metadata(&root).map_err(|error| path_error(&root, error))?;
     if !metadata.is_dir() {
@@ -34,7 +34,7 @@ pub fn canonicalize_workspace(workspace_root: &Path) -> Result<PathBuf, ToolErro
     Ok(root)
 }
 
-pub fn format_display_path(canonical_root: &Path, target: &Path) -> String {
+pub(crate) fn format_display_path(canonical_root: &Path, target: &Path) -> String {
     match target.strip_prefix(canonical_root) {
         Ok(relative) if relative.as_os_str().is_empty() => ".".into(),
         Ok(relative) => relative
@@ -46,14 +46,20 @@ pub fn format_display_path(canonical_root: &Path, target: &Path) -> String {
     }
 }
 
-pub fn resolve_existing(workspace_root: &Path, raw: &str) -> Result<ResolvedPath, ToolError> {
+pub(crate) fn resolve_existing(
+    workspace_root: &Path,
+    raw: &str,
+) -> Result<ResolvedPath, ToolError> {
     let CandidatePath { root, target } = CandidatePath::prepare(workspace_root, raw)?;
     let absolute = canonicalize(&target)?;
     let display = format_display_path(&root, &absolute);
     Ok(ResolvedPath { absolute, display })
 }
 
-pub fn resolve_for_create(workspace_root: &Path, raw: &str) -> Result<ResolvedPath, ToolError> {
+pub(crate) fn resolve_for_create(
+    workspace_root: &Path,
+    raw: &str,
+) -> Result<ResolvedPath, ToolError> {
     let CandidatePath { root, target } = CandidatePath::prepare(workspace_root, raw)?;
     require_missing(&target)?;
 

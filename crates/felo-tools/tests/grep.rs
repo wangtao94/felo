@@ -2,7 +2,7 @@ use std::{fs, path::Path, time::Duration};
 
 use felo_core::{PreparedToolCall, Tool, ToolAction, ToolContext, ToolError};
 use felo_protocol::ToolOutput;
-use felo_tools::{GrepTool, hashline::line_hash};
+use felo_tools::GrepTool;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -33,8 +33,8 @@ fn write(root: &Path, name: &str, content: impl AsRef<[u8]>) {
     fs::write(path, content).unwrap();
 }
 
-fn hit(path: &str, line: usize, text: &str) -> String {
-    format!("{path}:{line}:{}|{text}", line_hash(text.as_bytes()))
+fn hit(path: &str, line: usize, hashline: &str) -> String {
+    format!("{path}:{line}:{hashline}")
 }
 
 #[tokio::test]
@@ -47,9 +47,9 @@ async fn outputs_sorted_file_paths_and_read_compatible_anchors() {
         output.content,
         [
             ". (3 matches)".into(),
-            hit("a/n.txt", 1, "needle 界"),
-            hit("a/n.txt", 3, "needle"),
-            hit("z.txt", 2, "needle needle")
+            hit("a/n.txt", 1, "6b3|needle 界"),
+            hit("a/n.txt", 3, "098|needle"),
+            hit("z.txt", 2, "a48|needle needle")
         ]
         .join("\n")
     );
@@ -59,7 +59,10 @@ async fn outputs_sorted_file_paths_and_read_compatible_anchors() {
     let output = grep(root.path(), json!({"pattern":"needle","path":"z.txt"})).await;
     assert_eq!(
         output.content,
-        format!("z.txt (1 matches)\n{}", hit("z.txt", 2, "needle needle"))
+        format!(
+            "z.txt (1 matches)\n{}",
+            hit("z.txt", 2, "a48|needle needle")
+        )
     );
     let empty = grep(root.path(), json!({"pattern":"missing","path":"z.txt"})).await;
     assert_eq!(empty.content, "z.txt (0 matches for 'missing')");
@@ -86,7 +89,7 @@ async fn combines_ignore_rules_with_hidden_switch_and_git_exclusion() {
     let output = grep(&root, json!({"pattern":"needle","glob":"*.txt"})).await;
     assert_eq!(
         output.content,
-        format!(". (1 matches)\n{}", hit("visible.txt", 1, "needle"))
+        format!(". (1 matches)\n{}", hit("visible.txt", 1, "098|needle"))
     );
 
     write(&root, ".git/private.txt", "needle");
@@ -101,9 +104,9 @@ async fn combines_ignore_rules_with_hidden_switch_and_git_exclusion() {
         output.content,
         [
             ". (3 matches)".into(),
-            hit(".hidden.txt", 1, "needle"),
-            hit(".private/item.txt", 1, "needle"),
-            hit("visible.txt", 1, "needle")
+            hit(".hidden.txt", 1, "098|needle"),
+            hit(".private/item.txt", 1, "098|needle"),
+            hit("visible.txt", 1, "098|needle")
         ]
         .join("\n")
     );
@@ -158,7 +161,7 @@ async fn applies_positive_and_negative_globs_to_files_and_directories() {
         let output = grep(root.path(), args).await;
         let expected: Vec<_> = expected
             .into_iter()
-            .map(|path| hit(path, 1, "needle"))
+            .map(|path| hit(path, 1, "098|needle"))
             .collect();
         assert_eq!(output.content.lines().skip(1).collect::<Vec<_>>(), expected);
         assert!(!output.truncated);
@@ -170,22 +173,25 @@ async fn applies_ignore_case_before_smart_case() {
     let root = tempfile::tempdir().unwrap();
     write(root.path(), "file", "needle\nNEEDLE\n");
     for (args, expected) in [
-        (json!({"pattern":"NEEDLE"}), vec![hit("file", 2, "NEEDLE")]),
+        (
+            json!({"pattern":"NEEDLE"}),
+            vec![hit("file", 2, "2c9|NEEDLE")],
+        ),
         (
             json!({"pattern":"NEEDLE","ignore_case":true}),
-            vec![hit("file", 1, "needle"), hit("file", 2, "NEEDLE")],
+            vec![hit("file", 1, "098|needle"), hit("file", 2, "2c9|NEEDLE")],
         ),
         (
             json!({"pattern":"NEEDLE","smart_case":true}),
-            vec![hit("file", 2, "NEEDLE")],
+            vec![hit("file", 2, "2c9|NEEDLE")],
         ),
         (
             json!({"pattern":"needle","smart_case":true}),
-            vec![hit("file", 1, "needle"), hit("file", 2, "NEEDLE")],
+            vec![hit("file", 1, "098|needle"), hit("file", 2, "2c9|NEEDLE")],
         ),
         (
             json!({"pattern":"NEEDLE","smart_case":true,"ignore_case":true}),
-            vec![hit("file", 1, "needle"), hit("file", 2, "NEEDLE")],
+            vec![hit("file", 1, "098|needle"), hit("file", 2, "2c9|NEEDLE")],
         ),
     ] {
         let output = grep(root.path(), args).await;
@@ -205,8 +211,8 @@ async fn skips_binary_data_and_invalid_utf8_and_preserves_utf8_bom_in_the_anchor
         output.content,
         [
             ". (2 matches)".into(),
-            hit("bom", 1, "\u{feff}needle"),
-            hit("mixed", 2, "needle")
+            hit("bom", 1, "935|\u{feff}needle"),
+            hit("mixed", 2, "098|needle")
         ]
         .join("\n")
     );
@@ -222,10 +228,7 @@ async fn truncates_only_at_a_utf8_boundary_and_hashes_the_unshortened_line() {
     let output = grep(root.path(), json!({"pattern":"needle","path":"file"})).await;
     assert_eq!(
         output.content,
-        format!(
-            "file (1 matches)\nfile:1:{}|{prefix} [...truncated]",
-            line_hash(line.as_bytes())
-        )
+        format!("file (1 matches)\nfile:1:a9e|{prefix} [...truncated]")
     );
     assert!(output.truncated);
     assert_eq!(output.original_bytes, None);
@@ -259,7 +262,7 @@ async fn uses_absolute_paths_for_outside_searches() {
             format!(
                 "{} (1 matches)\n{}",
                 real.display(),
-                hit(file.to_str().unwrap(), 1, "needle")
+                hit(file.to_str().unwrap(), 1, "098|needle")
             )
         );
     }
@@ -281,7 +284,7 @@ async fn skips_discovered_symlinks_and_uses_the_real_target_for_an_explicit_path
     let output = grep(&root, json!({"pattern":"needle","hidden":true})).await;
     assert_eq!(
         output.content,
-        format!(". (1 matches)\n{}", hit("keep", 1, "needle"))
+        format!(". (1 matches)\n{}", hit("keep", 1, "098|needle"))
     );
 
     let prepared = prepare(&root, json!({"pattern":"needle","path":"file-link"}))
@@ -309,7 +312,7 @@ async fn defaults_to_100_clamps_to_500_and_probes_across_files() {
     assert_eq!(default.content.lines().count(), 101);
     assert_eq!(
         default.content.lines().last(),
-        Some(hit("a", 100, "x").as_str())
+        Some(hit("a", 100, "2d7|x").as_str())
     );
     assert!(default.truncated);
 }
@@ -326,7 +329,7 @@ async fn stops_at_the_byte_budget_including_the_header() {
     assert_eq!(output.content.lines().count(), 17);
     assert_eq!(
         output.content.lines().last(),
-        Some(hit("file", 16, &line).as_str())
+        Some(format!("file:16:5c0|{line}").as_str())
     );
 }
 

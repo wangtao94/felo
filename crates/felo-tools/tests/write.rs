@@ -132,6 +132,10 @@ async fn rejects_existing_files_and_directories_during_prepare() {
             Err(ToolError::ExecutionFailed(message)) if message.contains("already exists")
         ));
     }
+    assert!(matches!(
+        prepare(root.path(), json!({"path":"file/child", "content":"new"})).await,
+        Err(ToolError::ExecutionFailed(_))
+    ));
     assert_eq!(fs::read_to_string(file).unwrap(), "existing");
     assert!(directory.is_dir());
 }
@@ -255,6 +259,7 @@ async fn validates_arguments_and_applies_size_limit_in_bytes() {
         json!({"path": "file"}),
         json!({"path": "", "content": ""}),
         json!({"path": "bad\0path", "content": ""}),
+        json!({"path": " \t\n", "content": ""}),
         json!({"path": "file", "content": "bad\0text"}),
         json!({"path": "file", "content": "😀".repeat(2 * 1024 * 1024 + 1)}),
     ] {
@@ -303,4 +308,121 @@ async fn observes_cancellation_at_prepare_and_execute() {
         Err(ToolError::Cancelled)
     ));
     assert!(!root.path().join("nested").exists());
+}
+
+#[tokio::test]
+async fn resolves_missing_parents_inside_and_outside_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+
+    let inside = root.canonicalize().unwrap().join("nested/parent/new.txt");
+    let outside = temp.path().canonicalize().unwrap().join("missing/new.txt");
+    for (raw, path, display) in [
+        ("nested/parent/new.txt", &inside, "nested/parent/new.txt"),
+        ("../missing/new.txt", &outside, outside.to_str().unwrap()),
+    ] {
+        let prepared = prepare(&root, json!({"path":raw, "content":""}))
+            .await
+            .unwrap();
+        assert_eq!(prepared.preview().file_path.as_deref(), Some(display));
+        assert_eq!(
+            prepared.action(),
+            &ToolAction::Create { path: path.clone() }
+        );
+    }
+}
+
+#[tokio::test]
+async fn accepts_dot_segments_but_rejects_parent_traversal_through_a_missing_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let prepared = prepare(root.path(), json!({"path":"./sub/./new.txt", "content":""}))
+        .await
+        .unwrap();
+    assert_eq!(prepared.preview().file_path.as_deref(), Some("sub/new.txt"));
+    assert_eq!(
+        prepared.action(),
+        &ToolAction::Create {
+            path: root.path().canonicalize().unwrap().join("sub/new.txt")
+        }
+    );
+    assert!(matches!(
+        prepare(
+            root.path(),
+            json!({"path":"missing/../new.txt", "content":""})
+        )
+        .await,
+        Err(ToolError::ExecutionFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn follows_symlink_ancestors_before_parent_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    let nested = outside.join("nested");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    let file = root.join("file");
+    fs::write(&file, "text").unwrap();
+    symlink(&nested, root.join("nested-link")).unwrap();
+    symlink(&file, root.join("file-link")).unwrap();
+
+    let prepared = prepare(
+        &root,
+        json!({"path":"nested-link/../new.txt", "content":""}),
+    )
+    .await
+    .unwrap();
+    let path = outside.canonicalize().unwrap().join("new.txt");
+    assert_eq!(prepared.preview().file_path.as_deref(), path.to_str());
+    assert_eq!(prepared.action(), &ToolAction::Create { path });
+    assert!(matches!(
+        prepare(&root, json!({"path":"file-link/child", "content":""})).await,
+        Err(ToolError::ExecutionFailed(_))
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_use_real_create_targets_and_reserve_existing_paths() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("existing.txt"), "outside").unwrap();
+    symlink(&outside, root.join("outside-link")).unwrap();
+    symlink(outside.join("missing"), outside.join("dangling")).unwrap();
+    symlink(outside.join("missing"), root.join("dangling")).unwrap();
+
+    let prepared = prepare(
+        &root,
+        json!({"path":"outside-link/new-dir/new.txt", "content":""}),
+    )
+    .await
+    .unwrap();
+    let path = outside.canonicalize().unwrap().join("new-dir/new.txt");
+    assert_eq!(prepared.preview().file_path.as_deref(), path.to_str());
+    assert_eq!(prepared.action(), &ToolAction::Create { path });
+    for raw in [
+        "dangling",
+        "dangling/child",
+        "outside-link/existing.txt",
+        "outside-link/dangling",
+    ] {
+        assert!(
+            matches!(
+                prepare(&root, json!({"path":raw, "content":""})).await,
+                Err(ToolError::ExecutionFailed(_))
+            ),
+            "{raw}"
+        );
+    }
 }

@@ -2,13 +2,29 @@ use std::{fs, path::Path};
 
 use felo_core::{PreparedToolCall, Tool, ToolAction, ToolContext, ToolError};
 use felo_protocol::ToolOutput;
-use felo_tools::{EditTool, hashline::format_line};
+use felo_tools::{EditTool, ReadTool};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-fn anchor(line: usize, text: &str) -> String {
-    let formatted = format_line(line, text);
-    formatted.split_once('|').unwrap().0.to_owned()
+async fn read_anchors(root: &Path, path: &str) -> Vec<String> {
+    let prepared = ReadTool
+        .prepare(
+            &ToolContext {
+                workspace_root: root.into(),
+            },
+            json!({"path": path, "limit": 500}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    execute(prepared)
+        .await
+        .unwrap()
+        .content
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once('|').unwrap().0.to_owned())
+        .collect()
 }
 
 async fn prepare(root: &Path, args: Value) -> Result<PreparedToolCall, ToolError> {
@@ -37,14 +53,20 @@ async fn applies_mixed_edits_against_original_lines_in_one_replacement() {
     let file = root.path().join("file");
     let before = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
     fs::write(&file, before).unwrap();
-    let prepared = prepare_edits(root.path(), json!([
-        {"op": "insert_after", "anchor": anchor(2, "two"), "content": "after"},
-        {"op": "replace", "start": anchor(4, "four"), "end": anchor(5, "five"), "content": "four-five"},
-        {"op": "insert_before", "anchor": anchor(1, "one"), "content": "first"},
-        {"op": "delete", "start": anchor(7, "seven")},
-        {"op": "insert_before", "anchor": anchor(2, "two"), "content": "before"},
-        {"op": "replace", "start": anchor(3, "three"), "content": "THREE"}
-    ])).await.unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
+    let prepared = prepare_edits(
+        root.path(),
+        json!([
+            {"op": "insert_after", "anchor": anchors[1], "content": "after"},
+            {"op": "replace", "start": anchors[3], "end": anchors[4], "content": "four-five"},
+            {"op": "insert_before", "anchor": anchors[0], "content": "first"},
+            {"op": "delete", "start": anchors[6]},
+            {"op": "insert_before", "anchor": anchors[1], "content": "before"},
+            {"op": "replace", "start": anchors[2], "content": "THREE"}
+        ]),
+    )
+    .await
+    .unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), before);
     assert_eq!(prepared.preview().file_path.as_deref(), Some("file"));
     assert_eq!(prepared.preview().cwd, None);
@@ -71,10 +93,11 @@ async fn deletes_all_lines_without_leaving_a_newline() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
     fs::write(&file, "one\r\ntwo\r\n").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
     let prepared = prepare_edits(
         root.path(),
         json!([
-            {"op": "delete", "start": anchor(1, "one"), "end": anchor(2, "two")}
+            {"op": "delete", "start": anchors[0], "end": anchors[1]}
         ]),
     )
     .await
@@ -91,11 +114,12 @@ async fn preserves_crlf_and_missing_final_newline_and_normalizes_content() {
     let file = root.path().join("file");
     for (final_eol, expected_eol) in [("", ""), ("\r\n", "\r\n")] {
         fs::write(&file, format!("one\r\ntwo\r\nthree{final_eol}")).unwrap();
+        let anchors = read_anchors(root.path(), "file").await;
         let prepared = prepare_edits(
             root.path(),
             json!([
-                {"op": "replace", "start": anchor(2, "two"), "content": ""},
-                {"op": "insert_after", "anchor": anchor(3, "three"), "content": "four\r\nfive\n"}
+                {"op": "replace", "start": anchors[1], "content": ""},
+                {"op": "insert_after", "anchor": anchors[2], "content": "four\r\nfive\n"}
             ]),
         )
         .await
@@ -123,10 +147,11 @@ async fn preserves_a_deliberate_extra_blank_line_in_content() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
     fs::write(&file, "one\ntwo\n").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
     let prepared = prepare_edits(
         root.path(),
         json!([
-            {"op": "insert_before", "anchor": anchor(2, "two"), "content": "insert\n\n"}
+            {"op": "insert_before", "anchor": anchors[1], "content": "insert\n\n"}
         ]),
     )
     .await
@@ -139,10 +164,11 @@ async fn preserves_a_deliberate_extra_blank_line_in_content() {
 async fn preview_shows_three_lines_of_context_on_each_side() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("file"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
     let prepared = prepare_edits(
         root.path(),
         json!([
-            {"op": "replace", "start": anchor(5, "5"), "content": "five"}
+            {"op": "replace", "start": anchors[4], "content": "five"}
         ]),
     )
     .await
@@ -157,27 +183,19 @@ async fn preview_shows_three_lines_of_context_on_each_side() {
 async fn preview_caps_lines_and_utf8_bytes_with_full_diff_counts() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
-    for (before, last, last_text, after, marker, hit_line_cap) in [
-        (
-            "old\n".repeat(240),
-            240,
-            "old",
-            "new\n".repeat(250),
-            "+250/-240",
-            true,
-        ),
+    for (before, after, marker, hit_line_cap) in [
+        ("old\n".repeat(240), "new\n".repeat(250), "+250/-240", true),
         (
             "old\n".into(),
-            1,
-            "old",
             format!("{}\n", "界😀".repeat(3000)),
             "+1/-1",
             false,
         ),
     ] {
         fs::write(&file, &before).unwrap();
+        let anchors = read_anchors(root.path(), "file").await;
         let prepared = prepare_edits(root.path(), json!([
-            {"op": "replace", "start": anchor(1, "old"), "end": anchor(last, last_text), "content": after}
+            {"op": "replace", "start": anchors[0], "end": anchors.last().unwrap(), "content": after}
         ])).await.unwrap();
         let detail = prepared.preview().detail.as_ref().unwrap();
         assert!(detail.starts_with("--- a/file\n+++ b/file\n"));
@@ -202,10 +220,11 @@ async fn rejects_overlaps_shared_gaps_and_no_op() {
     let file = root.path().join("file");
     let before = "one\ntwo\nthree\nfour\n";
     fs::write(&file, before).unwrap();
-    let one = anchor(1, "one");
-    let two = anchor(2, "two");
-    let three = anchor(3, "three");
-    let four = anchor(4, "four");
+    let anchors = read_anchors(root.path(), "file").await;
+    let one = &anchors[0];
+    let two = &anchors[1];
+    let three = &anchors[2];
+    let four = &anchors[3];
     let replace = json!({"op": "replace", "start": two, "end": three, "content": "change"});
     let delete = json!({"op": "delete", "start": three, "end": four});
     let insert_before = json!({"op": "insert_before", "anchor": three, "content": "before"});
@@ -237,7 +256,8 @@ async fn rejects_overlaps_shared_gaps_and_no_op() {
 async fn rejects_invalid_arguments_and_copied_hashline_prefixes() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("file"), "one").unwrap();
-    let one = anchor(1, "one");
+    let anchors = read_anchors(root.path(), "file").await;
+    let one = &anchors[0];
     for args in [
         json!([]),
         json!({"path": "file", "edits": [], "unknown": 1}),
@@ -263,9 +283,10 @@ async fn rejects_invalid_arguments_and_copied_hashline_prefixes() {
 async fn stale_and_out_of_range_anchors_report_current_state() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("file"), "one\ntwo\n").unwrap();
-    let hash = anchor(2, "two");
+    let anchors = read_anchors(root.path(), "file").await;
+    let hash = &anchors[1];
     assert!(matches!(
-        prepare_edits(root.path(), json!([{"op": "delete", "start": anchor(1, "one"), "end": "2:000"}])).await,
+        prepare_edits(root.path(), json!([{"op": "delete", "start": anchors[0], "end": "2:000"}])).await,
         Err(ToolError::OptimisticLockConflict(message))
             if message.contains("line 2 expected hash 000") && message.contains(&hash[2..])
     ));
@@ -280,8 +301,9 @@ async fn stale_and_out_of_range_anchors_report_current_state() {
 async fn external_changes_after_prepare_are_never_overwritten() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
-    let edit = json!([{"op": "replace", "start": anchor(1, "one"), "content": "replace"}]);
     fs::write(&file, "one\noriginal second line\n").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
+    let edit = json!([{"op": "replace", "start": anchors[0], "content": "replace"}]);
     let prepared = prepare_edits(root.path(), edit.clone()).await.unwrap();
     fs::write(&file, "one\nexternally modified second line\n").unwrap();
     assert!(matches!(
@@ -351,12 +373,14 @@ async fn rejects_a_special_file_and_preserves_executable_permissions() {
 
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
-    let edit = json!([{"op": "replace", "start": anchor(1, "one"), "content": "two"}]);
+    let edit = json!([{"op": "replace", "start": "1:769", "content": "two"}]);
     assert!(matches!(
         prepare(root.path(), json!({"path": "/dev/null", "edits": edit})).await,
         Err(ToolError::ExecutionFailed(message)) if message.contains("regular file")
     ));
     fs::write(&file, "one\n").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
+    let edit = json!([{"op": "replace", "start": anchors[0], "content": "two"}]);
     fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     execute(prepare_edits(root.path(), edit).await.unwrap())
         .await
@@ -381,11 +405,12 @@ async fn rejects_redirected_ancestor_even_if_file_bytes_match() {
     fs::create_dir(&outside).unwrap();
     fs::write(directory.join("file"), "one\n").unwrap();
     fs::write(outside.join("file"), "one\n").unwrap();
+    let anchors = read_anchors(&root, "dir/file").await;
     let prepared = prepare(
         &root,
         json!({
             "path": "dir/file",
-            "edits": [{"op": "replace", "start": anchor(1, "one"), "content": "two"}]
+            "edits": [{"op": "replace", "start": anchors[0], "content": "two"}]
         }),
     )
     .await
@@ -408,11 +433,12 @@ async fn outside_target_uses_absolute_action_and_display() {
     fs::create_dir(&root).unwrap();
     fs::write(&outside, "one").unwrap();
     let path = outside.canonicalize().unwrap();
+    let anchors = read_anchors(&root, "../outside").await;
     let prepared = prepare(
         &root,
         json!({
             "path": "../outside",
-            "edits": [{"op": "replace", "start": anchor(1, "one"), "content": "two"}]
+            "edits": [{"op": "replace", "start": anchors[0], "content": "two"}]
         }),
     )
     .await
@@ -428,6 +454,7 @@ async fn observes_cancellation_at_prepare_and_execute() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("file");
     fs::write(&file, "one").unwrap();
+    let anchors = read_anchors(root.path(), "file").await;
     let cancel = CancellationToken::new();
     cancel.cancel();
     assert!(matches!(
@@ -445,7 +472,7 @@ async fn observes_cancellation_at_prepare_and_execute() {
     let prepared = prepare_edits(
         root.path(),
         json!([
-            {"op": "replace", "start": anchor(1, "one"), "content": "two"}
+            {"op": "replace", "start": anchors[0], "content": "two"}
         ]),
     )
     .await
@@ -455,4 +482,44 @@ async fn observes_cancellation_at_prepare_and_execute() {
         Err(ToolError::Cancelled)
     ));
     assert_eq!(fs::read_to_string(file).unwrap(), "one");
+}
+
+#[tokio::test]
+async fn accepts_only_complete_positive_line_anchors() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    let prefix = "filler\n".repeat(41);
+    fs::write(&file, format!("{prefix}line 15893\n")).unwrap();
+
+    for raw in [
+        "0:abc",
+        "1:AbC",
+        "1:ab",
+        "1:abcd",
+        "1:abg",
+        "1abc",
+        "1:abc:text",
+        " 1:abc",
+        "1: abc",
+        "1:abc ",
+        "1:abc\n",
+        "+1:abc",
+        "-1:abc",
+        ":abc",
+        "99999999999999999999999999999999999:abc",
+    ] {
+        assert!(
+            matches!(
+                prepare_edits(root.path(), json!([{"op": "delete", "start": raw}])).await,
+                Err(ToolError::InvalidArguments(_))
+            ),
+            "{raw:?}"
+        );
+    }
+
+    let prepared = prepare_edits(root.path(), json!([{"op": "delete", "start": "42:0af"}]))
+        .await
+        .unwrap();
+    execute(prepared).await.unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), prefix);
 }

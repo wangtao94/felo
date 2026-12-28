@@ -6,7 +6,7 @@
 
 - **索引同步**：新增、重命名或删除 `.compass/` 下任何正式文档时，同步更新 [INDEX.md](INDEX.md)。
 - **ADR 纪律**：涉及高影响或难以逆转的技术选型时，参照 [adr/0000-template.md](adr/0000-template.md) 按编号新增记录。已落地代码的决策只增不改（替代时标 `Superseded`）；尚未编码的设计变更直接修订或移除废案。
-- **分支与发布节奏**：功能与修复从 `feat/<topic>` 或 `fix/<topic>` 分支发起 PR，CI 全绿后 Squash Merge 到 `main`，随后删除分支。里程碑验收后，经 PR 将 `CHANGELOG.md` 更新合入 `main`，再在该提交打 SemVer tag（`v0.x.y`）。
+- **分支与发布节奏**：功能与修复从 `feat/<topic>` 或 `fix/<topic>` 分支发起 PR，CI 全绿后合入 `main`（常规单主题 PR 用 Squash Merge；多阶段且每提交均原子可编译的大 PR 用 Rebase and merge，统一保持主干线性），随后删除分支。里程碑验收后，经 PR 将 `CHANGELOG.md` 更新合入 `main`，再在该提交打 SemVer tag（`v0.x.y`）。
 
 ## 2. 面向 Human 的教学与评审协作
 

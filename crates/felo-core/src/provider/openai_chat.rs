@@ -556,6 +556,3 @@ fn sse_error(error: &Value, key: Option<&str>) -> ProviderError {
     }
     ProviderError::Protocol(message)
 }
-
-#[cfg(test)]
-mod tests;

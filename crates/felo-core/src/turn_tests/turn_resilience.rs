@@ -517,6 +517,49 @@ fn assert_final_batch(
     ));
 }
 
+fn assert_registered(gate: &InteractiveApprovalGate, request: &ApprovalRequest) {
+    assert!(matches!(
+        gate.request(request.clone()),
+        Err(CoreError::Approval(message))
+            if message == format!("duplicate approval id: {}", request.approval_id)
+    ));
+}
+
+fn assert_unregistered(gate: &InteractiveApprovalGate, request: &ApprovalRequest) {
+    drop(
+        gate.request(request.clone())
+            .expect("approval should be unregistered"),
+    );
+    assert!(!gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+}
+
+fn first_approval_from_batch(entries: &[JournalEntry]) -> ApprovalRequest {
+    let [
+        JournalEntry::ToolCallPrepared {
+            item_id: prepared,
+            preview,
+            ..
+        },
+        JournalEntry::ApprovalRequested {
+            item_id,
+            turn_id,
+            approval_id,
+        },
+    ] = entries
+    else {
+        panic!("expected prepared call and approval, got {entries:?}");
+    };
+    assert_eq!(prepared, item_id);
+    ApprovalRequest {
+        approval_id: approval_id.clone(),
+        turn_id: turn_id.clone(),
+        item_id: item_id.clone(),
+        tool_call_id: "first".into(),
+        tool_name: "test".into(),
+        preview: preview.clone(),
+    }
+}
+
 #[tokio::test]
 async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same_turn_id() {
     let gate = Arc::new(InteractiveApprovalGate::new());
@@ -537,11 +580,7 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
                 .iter()
                 .any(|entry| matches!(entry, JournalEntry::ApprovalRequested { .. }))
             {
-                assert!(matches!(entries, [
-                    JournalEntry::ToolCallPrepared { item_id, .. },
-                    JournalEntry::ApprovalRequested { item_id: requested, .. }
-                ] if item_id == requested));
-                assert!(gate.pending_count() > 0);
+                assert_registered(&gate, &first_approval_from_batch(entries));
             }
             Ok(())
         }));
@@ -600,7 +639,8 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
     let denied_events = denied.complete(TurnOutcome::Completed).await;
     let allowed_journal = allow.assert_closed("shared", TurnOutcome::Completed).await;
     let denied_journal = deny.assert_closed("shared", TurnOutcome::Completed).await;
-    assert_eq!(gate.pending_count(), 0);
+    assert_unregistered(&gate, &allow_request);
+    assert_unregistered(&gate, &deny_request);
     assert_tool_results(&allowed_events, &[("first", Some(preview()), succeeded())]);
     assert!(matches!(allowed_journal.as_slice(), [
         JournalEntry::TurnStarted { .. }, JournalEntry::ToolCallProposed { .. },
@@ -859,7 +899,7 @@ async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch()
     let cancel = CancellationToken::new();
     let mut turn = fixture.start(runner, "turn", cancel.clone());
     let request = turn.approval().await;
-    assert_eq!(gate.pending_count(), 1);
+    assert_registered(&gate, &request);
     assert_eq!(
         project_snapshot(&fixture.session, &fixture.records().await)
             .unwrap()
@@ -869,8 +909,7 @@ async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch()
     cancel.cancel();
     let events = turn.complete(TurnOutcome::Cancelled).await;
     assert_cancelled(&events);
-    assert_eq!(gate.pending_count(), 0);
-    assert!(!gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+    assert_unregistered(&gate, &request);
 
     let journal = fixture.assert_closed("turn", TurnOutcome::Cancelled).await;
     assert!(
@@ -1219,6 +1258,8 @@ async fn failed_approval_write_unregisters_without_publishing_uncommitted_events
     let fixture = Fixture::new("session", [tools(&["first"])]).await;
     let gate = Arc::new(InteractiveApprovalGate::new());
     let gate_check = gate.clone();
+    let registered = Arc::new(Mutex::new(None));
+    let recorded_request = registered.clone();
     *fixture.store.check_append.lock().unwrap() = Some(Box::new(move |entries| {
         if matches!(
             entries,
@@ -1227,7 +1268,9 @@ async fn failed_approval_write_unregisters_without_publishing_uncommitted_events
                 JournalEntry::ApprovalRequested { .. }
             ]
         ) {
-            assert_eq!(gate_check.pending_count(), 1);
+            let request = first_approval_from_batch(entries);
+            assert_registered(&gate_check, &request);
+            *recorded_request.lock().unwrap() = Some(request);
             return Err(CoreError::Store("injected write error".into()));
         }
         Ok(())
@@ -1237,7 +1280,8 @@ async fn failed_approval_write_unregisters_without_publishing_uncommitted_events
     assert!(
         matches!(turn.task.await.unwrap(), Err(CoreError::Store(message)) if message == "injected write error")
     );
-    assert_eq!(gate.pending_count(), 0);
+    let request = registered.lock().unwrap().take().expect("missing approval");
+    assert_unregistered(&gate, &request);
     while let Some(event) = turn.event_rx.recv().await {
         assert!(!matches!(
             event,

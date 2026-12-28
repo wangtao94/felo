@@ -5,3 +5,6 @@ mod render;
 
 pub use app::{CliApp, build_harness};
 pub use config::{CliConfig, Launch};
+
+#[cfg(test)]
+mod tests;

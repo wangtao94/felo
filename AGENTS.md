@@ -16,7 +16,7 @@
 2. **克制范围**：拒绝未经确认的抽象层、插件框架、兼容层与边角料功能。
 3. **以代码与真值为准**：若代码与 `.compass/spec/` 冲突，立即向用户报告冲突点，不得私自绕过。
 4. **对外英文，对内中文**：源码注释、`cargo doc`、Git 提交信息（Conventional Commits）与公开文档（`README.md`、`CHANGELOG.md`）统一使用英文；`.compass/`、本文件与日常协作使用中文。
-5. **GitHub Flow 与写操作审批**：禁止直推 `main`，改动经短命分支与 PR（Squash Merge）合入，保持主干线性常绿；单提交原子可编译；分支、提交、推送、打 tag 与历史改写须经人类批准。
+5. **GitHub Flow 与写操作审批**：禁止直推 `main`，改动经短命分支与 PR 合入（单主题 PR 用 Squash Merge，多阶段原子提交 PR 用 Rebase and merge），保持主干线性常绿；单提交原子可编译；分支、提交、推送、打 tag 与历史改写须经人类批准。
 
 ## 标准校验命令
 

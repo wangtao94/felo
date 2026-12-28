@@ -4,6 +4,7 @@ members = ["crates/felo", "crates/felo-protocol", "crates/felo-core", "crates/fe
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

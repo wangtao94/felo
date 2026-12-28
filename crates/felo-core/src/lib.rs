@@ -21,7 +21,6 @@ pub use provider::{
     ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, OpenAiChatConfig,
     OpenAiChatProvider, ProposedToolCall, StopReason,
 };
-pub use snapshot::{SnapshotProjector, project_snapshot};
 pub use sqlite::{SqliteDb, SqliteSessionStore};
 pub use store::{
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, Session,

@@ -11,11 +11,11 @@ use felo_core::{
     InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
-    project_snapshot,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, Item, SessionId, TokenUsage,
-    ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, FinishedTurn, Item,
+    SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -641,8 +641,22 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
             .await
             .unwrap();
         let (snapshot, _) = fixture.handle.subscribe(&session).await.unwrap();
-        assert_eq!(snapshot.stream_epoch, 1);
-        idle.push(session);
+        assert_eq!((snapshot.stream_epoch, snapshot.last_event_seq), (1, 0));
+        assert_eq!(
+            snapshot.items,
+            [Item::UserMessage {
+                id: "user".into(),
+                text: "persisted".into(),
+            }]
+        );
+        assert_eq!(
+            snapshot.last_turn,
+            Some(FinishedTurn {
+                id: "prior".into(),
+                outcome: TurnOutcome::Completed,
+            })
+        );
+        idle.push((session, snapshot));
     }
     fixture.handle.send(open(&pinned)).await.unwrap();
     assert_eq!(
@@ -656,19 +670,13 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
     );
 
     let mut rebuilt = 0;
-    for session_id in idle {
+    for (session_id, mut expected) in idle {
         let (snapshot, _) = fixture.handle.subscribe(&session_id).await.unwrap();
         if snapshot.stream_epoch == 2 {
             rebuilt += 1;
-            assert_eq!(snapshot.last_event_seq, 0);
-            let session = fixture.store.get_session(&session_id).await.unwrap();
-            let journal = fixture.store.load_journal(&session_id).await.unwrap();
-            let mut expected = project_snapshot(&session, &journal).unwrap();
             expected.stream_epoch = 2;
-            assert_eq!(snapshot, expected);
-        } else {
-            assert_eq!(snapshot.stream_epoch, 1);
         }
+        assert_eq!(snapshot, expected);
     }
     assert!(rebuilt >= 16);
     end_stream(running_stream);
@@ -717,7 +725,10 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
         .unwrap();
     let started = next_event(&mut old_events).await;
     let panicked_turn = started.turn_id.unwrap();
-    assert!(matches!(started.payload, Event::TurnStarted { .. }));
+    let Event::TurnStarted { user_item_id, text } = started.payload else {
+        panic!("expected turn start, got {:?}", started.payload);
+    };
+    assert_eq!(text, "interrupted");
     assert_eq!(
         next_event(&mut old_events).await.payload,
         Event::TurnPhaseChanged {
@@ -735,13 +746,15 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
     assert_eq!(live.assistant_draft.unwrap().text, "partial");
 
     let before_panic = fixture.store.load_journal(&session_id).await.unwrap();
-    assert!(matches!(
-        before_panic.as_slice(),
-        [JournalRecord {
-            entry: JournalEntry::TurnStarted { .. },
-            ..
-        }]
-    ));
+    assert_eq!(before_panic.len(), 1);
+    assert_eq!(
+        before_panic[0].entry,
+        JournalEntry::TurnStarted {
+            turn_id: panicked_turn.clone(),
+            user_item_id: user_item_id.clone(),
+            text: text.clone(),
+        }
+    );
     stream
         .send(Ok(ModelEvent::Usage(TokenUsage {
             input_tokens: 1,
@@ -759,14 +772,29 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
     );
 
     let (rebuilt, mut new_events) = fixture.handle.subscribe(&session_id).await.unwrap();
-    assert_eq!((rebuilt.stream_epoch, rebuilt.last_event_seq), (2, 0));
-    assert!(rebuilt.assistant_draft.is_none());
-    // A remounted session settles the interrupted turn before accepting another submission.
-    assert!(rebuilt.active_turn.is_none());
-    let finished = rebuilt.last_turn.as_ref().unwrap();
-    assert_eq!(finished.id, panicked_turn);
-    assert_eq!(finished.outcome, TurnOutcome::Failed);
     let session = fixture.store.get_session(&session_id).await.unwrap();
+    assert_eq!(
+        rebuilt,
+        SessionSnapshot {
+            session_id: session.id,
+            workspace_path: session.workspace_path,
+            provider: session.provider,
+            model: session.model,
+            stream_epoch: 2,
+            last_event_seq: 0,
+            active_turn: None,
+            last_turn: Some(FinishedTurn {
+                id: panicked_turn.clone(),
+                outcome: TurnOutcome::Failed,
+            }),
+            items: vec![Item::UserMessage {
+                id: user_item_id,
+                text,
+            }],
+            pending_approval: None,
+            assistant_draft: None,
+        }
+    );
     let reconciled = fixture.store.load_journal(&session_id).await.unwrap();
     assert_eq!(&reconciled[..before_panic.len()], before_panic);
     assert_eq!(reconciled.len(), before_panic.len() + 1);
@@ -777,9 +805,6 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
             outcome: TurnOutcome::Failed,
         }
     );
-    let mut expected = project_snapshot(&session, &reconciled).unwrap();
-    expected.stream_epoch = 2;
-    assert_eq!(rebuilt, expected);
 
     fixture
         .handle
@@ -1145,7 +1170,7 @@ async fn resolve_approval_unblocks_a_tool_and_ignores_repeated_or_unknown_ids() 
 }
 
 #[tokio::test]
-async fn live_and_journal_snapshots_agree_after_denial_while_the_next_tool_prepares() {
+async fn denial_clears_approval_while_the_next_tool_prepares() {
     let mut fixture = Fixture::new(Some(TestTool {
         cleanup_started_tx: None,
     }));
@@ -1172,6 +1197,11 @@ async fn live_and_journal_snapshots_agree_after_denial_while_the_next_tool_prepa
         }))
         .unwrap();
 
+    let started = next_event(&mut events).await;
+    let Event::TurnStarted { user_item_id, text } = started.payload else {
+        panic!("expected turn start, got {:?}", started.payload);
+    };
+    assert_eq!(text, "use both tools");
     let request = loop {
         if let Event::ApprovalRequested { request } = next_event(&mut events).await.payload {
             break request;
@@ -1187,31 +1217,59 @@ async fn live_and_journal_snapshots_agree_after_denial_while_the_next_tool_prepa
         })
         .await
         .unwrap();
-    loop {
-        if matches!(
-            next_event(&mut events).await.payload,
-            Event::ToolCallUpdated { item_id, status: ToolCallStatus::Finished { outcome }, .. }
-                if item_id == request.item_id && outcome == denied
-        ) {
-            break;
+    let finished = next_event(&mut events).await;
+    assert_eq!(finished.turn_id.as_ref(), Some(&request.turn_id));
+    assert_eq!(
+        finished.payload,
+        Event::ToolCallUpdated {
+            item_id: request.item_id.clone(),
+            tool_call_id: "first".into(),
+            tool_name: "test_tool".into(),
+            preview: Some(request.preview.clone()),
+            status: ToolCallStatus::Finished {
+                outcome: denied.clone(),
+            },
         }
-    }
+    );
 
     let (live, _) = fixture.handle.subscribe(&session_id).await.unwrap();
-    let session = fixture.store.get_session(&session_id).await.unwrap();
-    let records = fixture.store.load_journal(&session_id).await.unwrap();
-    let rebuilt = project_snapshot(&session, &records).unwrap();
-    assert_eq!(live.active_turn, rebuilt.active_turn);
-    assert_eq!(live.pending_approval, rebuilt.pending_approval);
-    assert_eq!(live.items, rebuilt.items);
-    assert_eq!(live.last_turn, rebuilt.last_turn);
-    assert_eq!(live.assistant_draft, rebuilt.assistant_draft);
-    assert!(live.pending_approval.is_none());
-    assert_eq!(live.active_turn.unwrap().phase, TurnPhase::Preparing);
+    assert_eq!(
+        (live.stream_epoch, live.last_event_seq),
+        (1, finished.event_seq)
+    );
+    assert_eq!(
+        live.active_turn,
+        Some(ActiveTurn {
+            id: request.turn_id.clone(),
+            phase: TurnPhase::Preparing,
+        })
+    );
+    assert_eq!(live.pending_approval, None);
+    assert_eq!(live.last_turn, None);
+    assert_eq!(live.assistant_draft, None);
     assert!(matches!(
-        live.items.last(),
-        Some(Item::ToolCall { tool_call_id, preview: None, status: ToolCallStatus::Pending, .. })
-            if tool_call_id.as_str() == "second"
+        live.items.as_slice(),
+        [
+            Item::UserMessage { id, text: user_text },
+            Item::ToolCall {
+                id: first_item_id,
+                tool_call_id: first_call_id,
+                tool_name: first_tool_name,
+                preview: Some(preview),
+                status: ToolCallStatus::Finished { outcome },
+            },
+            Item::ToolCall {
+                id: second_item_id,
+                tool_call_id: second_call_id,
+                tool_name: second_tool_name,
+                preview: None,
+                status: ToolCallStatus::Pending,
+            },
+        ] if *id == user_item_id && *user_text == text
+            && *first_item_id == request.item_id && first_call_id.as_str() == "first"
+            && first_tool_name == "test_tool" && *preview == request.preview && *outcome == denied
+            && second_item_id != first_item_id && second_call_id.as_str() == "second"
+            && second_tool_name == "test_tool"
     ));
 
     fixture

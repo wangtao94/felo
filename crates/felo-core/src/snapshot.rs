@@ -12,22 +12,14 @@ use crate::{
     store::{JournalEntry, JournalRecord, Session},
 };
 
-/// Rebuilds a snapshot in journal order. The runtime sets the event watermark separately.
-pub fn project_snapshot(
-    session: &Session,
-    records: &[JournalRecord],
-) -> Result<SessionSnapshot, CoreError> {
-    SnapshotProjector::from_records(session, records).map(SnapshotProjector::into_snapshot)
-}
-
 /// Applies persisted records or ordered live events to the same snapshot.
-pub struct SnapshotProjector {
+pub(crate) struct SnapshotProjector {
     snapshot: SessionSnapshot,
     folded_items: HashMap<ItemId, usize>,
 }
 
 impl SnapshotProjector {
-    pub fn new(session: &Session) -> Self {
+    fn new(session: &Session) -> Self {
         Self {
             snapshot: SessionSnapshot {
                 session_id: session.id.clone(),
@@ -46,7 +38,10 @@ impl SnapshotProjector {
         }
     }
 
-    pub fn from_records(session: &Session, records: &[JournalRecord]) -> Result<Self, CoreError> {
+    pub(crate) fn from_records(
+        session: &Session,
+        records: &[JournalRecord],
+    ) -> Result<Self, CoreError> {
         let mut projector = Self::new(session);
         for record in records {
             projector.apply_entry(&record.entry)?;
@@ -54,7 +49,7 @@ impl SnapshotProjector {
         Ok(projector)
     }
 
-    pub fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), CoreError> {
+    pub(crate) fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), CoreError> {
         match entry {
             JournalEntry::TurnStarted {
                 turn_id,
@@ -209,7 +204,7 @@ impl SnapshotProjector {
     }
 
     /// Applies ordered events from one session. The caller tracks the watermark and stream epoch.
-    pub fn apply_event(&mut self, turn_id: Option<&TurnId>, event: &Event) {
+    pub(crate) fn apply_event(&mut self, turn_id: Option<&TurnId>, event: &Event) {
         match event {
             Event::TurnStarted { user_item_id, text } => {
                 if let Some(turn_id) = turn_id {
@@ -287,12 +282,8 @@ impl SnapshotProjector {
         }
     }
 
-    pub fn snapshot(&self) -> &SessionSnapshot {
+    pub(crate) fn snapshot(&self) -> &SessionSnapshot {
         &self.snapshot
-    }
-
-    pub fn into_snapshot(self) -> SessionSnapshot {
-        self.snapshot
     }
 
     fn is_active(&self, turn_id: Option<&TurnId>) -> bool {
@@ -399,3 +390,6 @@ impl SnapshotProjector {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

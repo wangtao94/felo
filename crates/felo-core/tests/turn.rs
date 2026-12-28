@@ -42,8 +42,8 @@ struct FakeProvider {
 
 #[async_trait]
 impl ModelProvider for FakeProvider {
-    fn provider_name(&self) -> &str {
-        "fake"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == "fake"
     }
 
     async fn stream(
@@ -230,7 +230,7 @@ impl Fixture {
         let session = Session {
             id: "session".into(),
             workspace_path: "/workspace".into(),
-            provider: provider.provider_name().into(),
+            provider: "fake".into(),
             model: "fake-model".into(),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -484,6 +484,8 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
     let usage = TokenUsage {
         input_tokens: 1,
         output_tokens: 2,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
     };
     let (tx, rx) = mpsc::channel(1);
     let fixture = Fixture::new([Ok(rx)]).await;

@@ -59,8 +59,8 @@ struct TestProvider {
 
 #[async_trait]
 impl ModelProvider for TestProvider {
-    fn provider_name(&self) -> &str {
-        self.name
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == self.name
     }
 
     async fn stream(
@@ -218,7 +218,7 @@ impl Fixture {
 
     async fn session(&self, model: &str) -> SessionId {
         self.handle
-            .create_session("/workspace", model)
+            .create_session("/workspace", "harness-test", model)
             .await
             .unwrap()
             .id
@@ -385,12 +385,12 @@ async fn creates_lists_and_opens_sessions() {
     assert!(fixture.handle.list_sessions().await.unwrap().is_empty());
     let first = fixture
         .handle
-        .create_session("/one", "model-a")
+        .create_session("/one", "harness-test", "model-a")
         .await
         .unwrap();
     let second = fixture
         .handle
-        .create_session("/two", "model-b")
+        .create_session("/two", "harness-test", "model-b")
         .await
         .unwrap();
     assert_ne!(first.id, second.id);
@@ -759,6 +759,8 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
         .send(Ok(ModelEvent::Usage(TokenUsage {
             input_tokens: 1,
             output_tokens: 1,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         })))
         .await
         .unwrap();
@@ -1002,8 +1004,8 @@ async fn another_provider_cannot_mount_or_submit_to_a_session() {
     let assert_mismatch = |error| {
         assert!(matches!(
             error,
-            CoreError::ProviderMismatch { session_id: id, expected, actual }
-                if id == session_id && expected == "other-provider" && actual == "harness-test"
+            CoreError::UnsupportedProvider { session_id: Some(id), provider }
+                if id == session_id && provider == "harness-test"
         ));
     };
     assert_mismatch(handle.subscribe(&session_id).await.unwrap_err());
@@ -1424,7 +1426,7 @@ async fn shutdown_drains_requests_and_all_callers_wait_for_every_turn() {
     }
 
     assert!(matches!(
-        handle.create_session(".", "a").await,
+        handle.create_session(".", "harness-test", "a").await,
         Err(CoreError::HarnessClosed)
     ));
     assert!(matches!(

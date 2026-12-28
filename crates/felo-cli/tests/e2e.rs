@@ -52,8 +52,8 @@ struct Script(Mutex<VecDeque<Step>>);
 
 #[async_trait]
 impl ModelProvider for Script {
-    fn provider_name(&self) -> &str {
-        "script"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == "script"
     }
 
     async fn stream(
@@ -92,6 +92,8 @@ fn tool(id: &str, name: &str, arguments: Value) -> Vec<ModelEvent> {
         ModelEvent::Usage(TokenUsage {
             input_tokens: 2,
             output_tokens: 1,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         }),
         ModelEvent::Done {
             stop_reason: StopReason::ToolUse,
@@ -105,6 +107,8 @@ fn report(text: &str) -> Vec<ModelEvent> {
         ModelEvent::Usage(TokenUsage {
             input_tokens: 3,
             output_tokens: 2,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
         }),
         ModelEvent::Done {
             stop_reason: StopReason::EndTurn,
@@ -255,7 +259,7 @@ async fn run_app(
             yolo,
             tty,
         }
-        .run(&workspace, "script-model", prompt)
+        .run(&workspace, "script", "script-model", prompt)
         .await;
         (result, out.bytes, err)
     });
@@ -306,7 +310,12 @@ async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_on
         yolo: false,
         tty: false,
     }
-    .run(workspace.path(), "script-model", Some("try a turn".into()))
+    .run(
+        workspace.path(),
+        "script",
+        "script-model",
+        Some("try a turn".into()),
+    )
     .await
     .unwrap();
     assert_eq!(exit_code, ExitCode::FAILURE);
@@ -419,7 +428,12 @@ async fn approval_escapes_control_characters_in_every_preview_field() {
     };
     let (exit_code, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            app.run(workspace.path(), "script-model", Some("run".into())),
+            app.run(
+                workspace.path(),
+                "script",
+                "script-model",
+                Some("run".into())
+            ),
             approve
         )
     })
@@ -484,7 +498,12 @@ async fn error_output_escapes_terminal_controls_and_keeps_newlines_and_tabs() {
             yolo: false,
             tty: false,
         }
-        .run(workspace.path(), "script-model", Some("run".into())),
+        .run(
+            workspace.path(),
+            "script",
+            "script-model",
+            Some("run".into()),
+        ),
     )
     .await
     .expect("error turn did not finish")

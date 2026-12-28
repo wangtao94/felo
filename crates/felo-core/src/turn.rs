@@ -428,7 +428,7 @@ impl From<CoreError> for TurnStop {
             CoreError::SessionNotFound(_) => "session_not_found",
             CoreError::SessionAlreadyExists(_) => "session_already_exists",
             CoreError::SessionBusy(_) => "session_busy",
-            CoreError::ProviderMismatch { .. } => "provider_mismatch",
+            CoreError::UnsupportedProvider { .. } => "unsupported_provider",
             CoreError::HarnessClosed => "harness_closed",
         };
         Self::Failed(ErrorInfo {

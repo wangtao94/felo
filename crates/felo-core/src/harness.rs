@@ -71,6 +71,7 @@ type Subscription = (SessionSnapshot, EventReceiver);
 enum ActorRequest {
     CreateSession {
         workspace_path: String,
+        provider: String,
         model: String,
         reply_tx: Reply<Session>,
     },
@@ -203,12 +204,15 @@ impl HarnessHandle {
     pub async fn create_session(
         &self,
         workspace_path: impl Into<String>,
+        provider: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Session, CoreError> {
         let workspace_path = workspace_path.into();
+        let provider = provider.into();
         let model = model.into();
         self.request(|reply_tx| ActorRequest::CreateSession {
             workspace_path,
+            provider,
             model,
             reply_tx,
         })
@@ -346,10 +350,11 @@ impl Harness {
         match request {
             ActorRequest::CreateSession {
                 workspace_path,
+                provider,
                 model,
                 reply_tx,
             } => {
-                let _ = reply_tx.send(self.create_session(workspace_path, model).await);
+                let _ = reply_tx.send(self.create_session(workspace_path, provider, model).await);
             }
             ActorRequest::ListSessions(reply_tx) => {
                 let _ = reply_tx.send(self.store.list_sessions().await);
@@ -371,13 +376,20 @@ impl Harness {
     async fn create_session(
         &self,
         workspace_path: String,
+        provider: String,
         model: String,
     ) -> Result<Session, CoreError> {
+        if !self.provider.supports_provider(&provider) {
+            return Err(CoreError::UnsupportedProvider {
+                session_id: None,
+                provider,
+            });
+        }
         let now = now_ms()?;
         let session = Session {
             id: Uuid::new_v4().to_string().into(),
             workspace_path,
-            provider: self.provider.provider_name().to_string(),
+            provider,
             model,
             created_at_ms: now,
             updated_at_ms: now,
@@ -425,12 +437,10 @@ impl Harness {
     async fn mount(&mut self, session_id: &SessionId) -> Result<&SessionRuntime, CoreError> {
         if !self.sessions.contains_key(session_id) {
             let session = self.store.get_session(session_id).await?;
-            let expected = self.provider.provider_name();
-            if session.provider != expected {
-                return Err(CoreError::ProviderMismatch {
-                    session_id: session_id.clone(),
-                    expected: expected.to_owned(),
-                    actual: session.provider,
+            if !self.provider.supports_provider(&session.provider) {
+                return Err(CoreError::UnsupportedProvider {
+                    session_id: Some(session_id.clone()),
+                    provider: session.provider,
                 });
             }
             let records = self.store.load_journal(session_id).await?;

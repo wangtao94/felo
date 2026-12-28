@@ -257,8 +257,8 @@ struct TestProvider {
 
 #[async_trait]
 impl ModelProvider for TestProvider {
-    fn provider_name(&self) -> &str {
-        "test-provider"
+    fn supports_provider(&self, provider: &str) -> bool {
+        provider == "test-provider"
     }
 
     async fn stream(
@@ -395,7 +395,7 @@ async fn assert_recovery(point: CrashPoint) {
             None,
         );
         let id = first
-            .create_session(dir.path().to_str().unwrap(), "test-model")
+            .create_session(dir.path().to_str().unwrap(), "test-provider", "test-model")
             .await
             .unwrap()
             .id;

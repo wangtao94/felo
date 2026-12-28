@@ -81,11 +81,10 @@ pub enum CoreError {
     SessionAlreadyExists(SessionId),
     #[error("session busy: {0}")]
     SessionBusy(SessionId),
-    #[error("session {session_id} uses provider {actual}, but this harness expects {expected}")]
-    ProviderMismatch {
-        session_id: SessionId,
-        expected: String,
-        actual: String,
+    #[error("unsupported provider: {provider}{}", session_id.as_ref().map(|id| format!(" (session {id})")).unwrap_or_default())]
+    UnsupportedProvider {
+        session_id: Option<SessionId>,
+        provider: String,
     },
     #[error("harness closed")]
     HarnessClosed,

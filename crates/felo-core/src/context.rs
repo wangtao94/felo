@@ -83,13 +83,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
                 } => {
                     let message = assistant.get_or_insert_with(AssistantMessage::default);
                     message.text.push_str(text);
-                    // Only the originating provider can interpret its opaque continuation data.
-                    message.opaque_blocks.extend(
-                        opaque_blocks
-                            .iter()
-                            .filter(|block| block.provider == input.session.provider)
-                            .cloned(),
-                    );
+                    message.opaque_blocks.extend(opaque_blocks.iter().cloned());
                 }
                 JournalEntry::ToolCallProposed {
                     item_id,
@@ -142,6 +136,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
         messages.extend(assistant.map(AssistantMessage::into_message));
 
         Ok(ModelRequest {
+            provider: input.session.provider.clone(),
             model: input.session.model.clone(),
             system_prompt: input.system_prompt.map(str::to_owned),
             messages,

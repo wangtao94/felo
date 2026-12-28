@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .system_prompt("Inspect the workspace, make minimal edits, and verify with tests.")
         .spawn(&tokio::runtime::Handle::current());
 
-    let session = handle.create_session(".", "gpt-4o").await?;
+    let session = handle.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
     let (_snapshot, mut events) = handle.subscribe(&session.id).await?;
 
     handle

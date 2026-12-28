@@ -1,4 +1,4 @@
-use super::{MAX_FRAME_BYTES, ProviderError, SseDecoder};
+use super::{MAX_FRAME_BYTES, ProviderError, SseDecoder, SseEvent};
 
 #[test]
 fn decodes_split_utf8_crlf_comments_and_multiline_data() {
@@ -8,10 +8,10 @@ fn decodes_split_utf8_crlf_comments_and_multiline_data() {
     for byte in wire.as_bytes().chunks(1) {
         let mut input = byte;
         while let Some(event) = decoder.next(&mut input).unwrap() {
-            events.push(event);
+            events.push(event.data);
         }
     }
-    events.extend(decoder.finish().unwrap());
+    events.extend(decoder.finish().unwrap().map(|event| event.data));
     assert_eq!(events, [" 甲\n乙", "tail"]);
 }
 
@@ -19,7 +19,14 @@ fn decodes_split_utf8_crlf_comments_and_multiline_data() {
 fn keeps_empty_data_lines_and_flushes_unterminated_event() {
     let mut decoder = SseDecoder::default();
     assert_eq!(decoder.next(&mut &b"data\ndata: text\n"[..]).unwrap(), None);
-    assert_eq!(decoder.finish().unwrap().as_deref(), Some("\ntext"));
+    assert_eq!(
+        decoder
+            .finish()
+            .unwrap()
+            .as_ref()
+            .map(|event| event.data.as_str()),
+        Some("\ntext")
+    );
 }
 
 #[test]
@@ -51,4 +58,28 @@ fn limits_line_and_event_size_independently() {
         decoder.next(&mut line.as_slice()),
         Err(ProviderError::StreamBroken(_))
     ));
+}
+
+#[test]
+fn resets_event_name_and_ignores_event_only_frames() {
+    let mut decoder = SseDecoder::default();
+    let wire =
+        b"event: discarded\r\n\r\nevent: message\r\ndata: first\r\n\r\ndata: second\n\nevent: tail";
+    let mut input = wire.as_slice();
+    assert_eq!(
+        decoder.next(&mut input).unwrap(),
+        Some(SseEvent {
+            event: Some("message".into()),
+            data: "first".into(),
+        })
+    );
+    assert_eq!(
+        decoder.next(&mut input).unwrap(),
+        Some(SseEvent {
+            event: None,
+            data: "second".into(),
+        })
+    );
+    assert_eq!(decoder.next(&mut input).unwrap(), None);
+    assert_eq!(decoder.finish().unwrap(), None);
 }

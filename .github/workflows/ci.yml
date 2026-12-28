@@ -30,6 +30,9 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+      - name: Run facade tests without default features
+        run: cargo test -p felo --no-default-features
+
       - name: Check docs
         env:
           RUSTDOCFLAGS: -D warnings

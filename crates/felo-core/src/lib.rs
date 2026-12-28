@@ -2,16 +2,16 @@
 
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
-pub mod approval;
-pub mod context;
-pub mod error;
-pub mod harness;
-pub mod provider;
-pub mod snapshot;
+mod approval;
+mod context;
+mod error;
+mod harness;
+mod provider;
+mod snapshot;
 mod sqlite;
-pub mod store;
-pub mod tool;
-pub(crate) mod turn;
+mod store;
+mod tool;
+mod turn;
 
 #[cfg(test)]
 mod turn_tests;
@@ -19,7 +19,6 @@ mod turn_tests;
 pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloApproveGate};
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};
-pub use felo_protocol;
 pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder, HarnessHandle};
 pub use provider::{
     ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, OpenAiChatConfig,

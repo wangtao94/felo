@@ -4,15 +4,15 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod diff;
-pub mod edit;
-pub mod glob;
-pub mod grep;
+mod edit;
+mod glob;
+mod grep;
 pub mod hashline;
 pub mod path;
-pub mod read;
+mod read;
 mod search;
 pub mod shell;
-pub mod write;
+mod write;
 
 pub use edit::EditTool;
 pub use glob::GlobTool;

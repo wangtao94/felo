@@ -1,8 +1,5 @@
 use felo::core::{OpenAiChatConfig, OpenAiChatProvider};
-use felo_cli::{
-    app::{CliApp, build_harness},
-    config::{CliConfig, Launch},
-};
+use felo_cli::{CliApp, CliConfig, Launch, build_harness};
 use std::{
     env,
     io::{self, IsTerminal},

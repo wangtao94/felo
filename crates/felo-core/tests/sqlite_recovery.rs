@@ -13,10 +13,10 @@ use felo_core::{
     ModelEvent, ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall,
     ProviderError, Session, SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider,
     StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
-    felo_protocol::{
-        Command, Event, FinishedTurn, Item, SessionId, ToolCallOutcome, ToolCallStatus, ToolOutput,
-        ToolPreview, TurnOutcome,
-    },
+};
+use felo_protocol::{
+    Command, Event, FinishedTurn, Item, SessionId, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ToolPreview, TurnOutcome,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};

@@ -110,6 +110,14 @@ pub enum JournalEntry {
 }
 
 /// Manages session metadata and reads and appends journal records in session order.
+///
+/// Each session's `record_seq` starts at 1 and is contiguous. Write records with
+/// [`JOURNAL_SCHEMA_VERSION`] and validate the sequence and `schema_version` when
+/// loading a journal. Return [`CoreError::InvalidHistory`] for malformed history
+/// or unsupported record versions and [`CoreError::Store`] for storage failures.
+///
+/// A session mounted in a [`Harness`](crate::Harness) has that harness as its sole
+/// writer. Other harnesses and callers must not write to the session while it is mounted.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: Session) -> Result<(), CoreError>;
@@ -127,8 +135,9 @@ pub trait SessionStore: Send + Sync {
             .map_err(|_| CoreError::Store("single append must return exactly one record".into()))?;
         Ok(record)
     }
-    /// Atomically appends a transition and returns consecutively numbered records
-    /// in input order. An empty batch still requires an existing session.
+    /// Atomically appends a transition and returns exactly one [`JournalRecord`]
+    /// for each input entry, in input order. An empty batch still requires an
+    /// existing session.
     async fn append_entries(
         &self,
         session_id: &SessionId,

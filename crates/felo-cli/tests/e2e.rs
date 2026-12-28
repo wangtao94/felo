@@ -15,7 +15,7 @@ use felo::core::{
     ProposedToolCall, ProviderError, StopReason,
 };
 use felo::protocol::{TokenUsage, ToolCallOutcome, TurnPhase};
-use felo_cli::app::{CliApp, build_harness};
+use felo_cli::{CliApp, build_harness};
 use serde_json::{Value, json};
 use tokio::{
     runtime::Handle,

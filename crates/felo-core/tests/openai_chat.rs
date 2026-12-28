@@ -5,8 +5,8 @@ use felo_core::{
     Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall, ProviderError,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
-    felo_protocol::{Command, Event, TokenUsage, ToolOutput, ToolPreview, TurnOutcome},
 };
+use felo_protocol::{Command, Event, TokenUsage, ToolOutput, ToolPreview, TurnOutcome};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

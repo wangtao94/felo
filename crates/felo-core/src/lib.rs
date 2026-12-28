@@ -13,9 +13,6 @@ mod store;
 mod tool;
 mod turn;
 
-#[cfg(test)]
-mod turn_tests;
-
 pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloApproveGate};
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};

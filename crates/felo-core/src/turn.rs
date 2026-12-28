@@ -698,3 +698,6 @@ impl TurnExecution<'_> {
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,11 +2,14 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use felo_core::{
-    Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall, ProviderError,
-    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
+    ChatMessage, Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest,
+    ModelStream, OpenAiChatConfig, OpenAiChatProvider, PreparedToolCall, ProposedToolCall,
+    ProviderError, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
+    ToolSpec,
 };
-use felo_protocol::{Command, Event, TokenUsage, ToolOutput, ToolPreview, TurnOutcome};
+use felo_protocol::{
+    Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -552,4 +555,507 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
     .unwrap();
     server.await.unwrap();
     harness.shutdown().await.unwrap();
+}
+
+fn serialization_request() -> ModelRequest {
+    ModelRequest {
+        model: "test-model".into(),
+        system_prompt: Some("instructions".into()),
+        messages: vec![ChatMessage::User {
+            text: "hello".into(),
+        }],
+        tools: vec![],
+    }
+}
+
+#[tokio::test]
+async fn serializes_messages_tools_and_all_outcomes() {
+    let body = capture_request(serialization_request(), false).await;
+    assert_eq!(
+        body,
+        json!({
+            "model":"test-model","stream":true,"messages":[
+                {"role":"system","content":"instructions"}, {"role":"user","content":"hello"}
+            ]
+        })
+    );
+    let mut request = serialization_request();
+    request.system_prompt = Some(String::new());
+    request.messages.extend([
+        ChatMessage::Assistant {
+            text: "".into(),
+            tool_calls: vec![],
+            opaque_blocks: vec![],
+        },
+        ChatMessage::Assistant {
+            text: "".into(),
+            tool_calls: vec![ProposedToolCall {
+                id: "id".into(),
+                name: "read".into(),
+                arguments: json!({"x":1}),
+            }],
+            opaque_blocks: vec![OpaqueBlock {
+                provider: "test".into(),
+                schema_version: 1,
+                data: json!({}),
+            }],
+        },
+    ]);
+    let outcomes = [
+        ToolCallOutcome::Succeeded {
+            output: ToolOutput {
+                content: "raw output".into(),
+                truncated: false,
+                original_bytes: None,
+            },
+        },
+        ToolCallOutcome::Failed {
+            code: "failed".into(),
+            message: "reason".into(),
+        },
+        ToolCallOutcome::Denied {
+            reason: Some("no".into()),
+        },
+        ToolCallOutcome::CancelledBeforeExecution,
+        ToolCallOutcome::CancelledDuringExecution,
+        ToolCallOutcome::InterruptedUnknown,
+    ];
+    request
+        .messages
+        .extend(outcomes.into_iter().map(|outcome| ChatMessage::ToolResult {
+            tool_call_id: "id".into(),
+            tool_name: "read".into(),
+            outcome,
+        }));
+    request.tools.push(ToolSpec {
+        name: "read".into(),
+        description: "reads input".into(),
+        input_schema: json!({"type":"object"}),
+    });
+    let body = capture_request(request, true).await;
+    assert_eq!(body["stream_options"], json!({"include_usage":true}));
+    assert_eq!(
+        body["tools"],
+        json!([{"type":"function","function":{
+            "name":"read","description":"reads input","parameters":{"type":"object"}
+        }}])
+    );
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 9);
+    assert_eq!(messages[1], json!({"role":"assistant","content":""}));
+    assert_eq!(
+        messages[2],
+        json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":"id","type":"function","function":{"name":"read","arguments":"{\"x\":1}"}}
+        ]})
+    );
+    for (message, expected) in messages[3..].iter().zip([
+        "raw output",
+        r#"{"type":"failed","code":"failed","message":"reason"}"#,
+        r#"{"type":"denied","reason":"no"}"#,
+        r#"{"type":"cancelled_before_execution"}"#,
+        r#"{"type":"cancelled_during_execution"}"#,
+        r#"{"type":"interrupted_unknown","message":"Side effect status is unknown."}"#,
+    ]) {
+        assert_eq!(message["role"], "tool");
+        assert_eq!(message["tool_call_id"], "id");
+        let content = message["content"].as_str().unwrap();
+        if expected.starts_with('{') {
+            assert_eq!(
+                serde_json::from_str::<Value>(content).unwrap(),
+                serde_json::from_str::<Value>(expected).unwrap()
+            );
+        } else {
+            assert_eq!(content, expected);
+        }
+    }
+}
+
+async fn exchange(
+    provider: &OpenAiChatProvider,
+    listener: TcpListener,
+    request: ModelRequest,
+    wire: String,
+) -> (Vec<Result<ModelEvent, ProviderError>>, String, Value) {
+    let server = tokio::spawn(async move {
+        let (mut socket, head, body) = accept_request(&listener).await;
+        write_response(&mut socket, "200 OK", SSE, "", &wire).await;
+        (head, body)
+    });
+    let mut stream = timeout(DEADLINE, provider.stream(request, CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = next(&mut stream).await {
+        events.push(event);
+    }
+    let (head, body) = server.await.unwrap();
+    (events, head, body)
+}
+
+async fn response_events(
+    wire: String,
+    key: Option<&str>,
+) -> Vec<Result<ModelEvent, ProviderError>> {
+    let (listener, provider) = endpoint(key).await;
+    exchange(&provider, listener, request(), wire).await.0
+}
+
+async fn capture_request(request: ModelRequest, include_usage: bool) -> Value {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = OpenAiChatProvider::new(OpenAiChatConfig {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        include_usage,
+        ..Default::default()
+    })
+    .unwrap();
+    let (events, _, body) = exchange(&provider, listener, request, format!("{STOP}{DONE}")).await;
+    assert_eq!(
+        successful(events),
+        [ModelEvent::Done {
+            stop_reason: StopReason::EndTurn
+        }]
+    );
+    body
+}
+
+fn successful(events: Vec<Result<ModelEvent, ProviderError>>) -> Vec<ModelEvent> {
+    events.into_iter().collect::<Result<_, _>>().unwrap()
+}
+
+fn frame(payload: Value) -> String {
+    format!("data: {payload}\n\n")
+}
+
+fn tool_delta(tools: Value, reason: Option<&str>) -> String {
+    frame(json!({"choices":[{"delta":{"tool_calls":tools},"finish_reason":reason}]}))
+}
+
+#[tokio::test]
+async fn text_then_trailing_usage_before_done() {
+    let wire = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    assert_eq!(
+        successful(response_events(wire.into(), None).await),
+        [
+            ModelEvent::TextDelta("hello".into()),
+            ModelEvent::Usage(TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2
+            }),
+            ModelEvent::Done {
+                stop_reason: StopReason::EndTurn
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn interleaved_tools_are_assembled_in_index_order() {
+    let first = tool_delta(
+        json!([
+            {"index":9,"id":"b","function":{"name":"second","arguments":"["}},
+            {"index":1,"function":{"arguments":"{\"a\":"}}
+        ]),
+        None,
+    );
+    let second = tool_delta(
+        json!([
+            {"index":1,"id":"a","function":{"name":"first","arguments":"1}"}},
+            {"index":9,"id":"","function":{"name":"second","arguments":"]"}}
+        ]),
+        Some("tool_calls"),
+    );
+    assert_eq!(
+        successful(response_events(format!("{first}{second}{DONE}"), None).await),
+        [
+            ModelEvent::ToolCallComplete(ProposedToolCall {
+                id: "a".into(),
+                name: "first".into(),
+                arguments: json!({"a":1}),
+            }),
+            ModelEvent::ToolCallComplete(ProposedToolCall {
+                id: "b".into(),
+                name: "second".into(),
+                arguments: json!([]),
+            }),
+            ModelEvent::Done {
+                stop_reason: StopReason::ToolUse
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn malformed_or_unfinished_tools_yield_no_completed_batch() {
+    for reason in [Some("tool_calls"), None] {
+        let wire = tool_delta(
+            json!([
+                {"index":0,"id":"ok","function":{"name":"first","arguments":"null"}},
+                {"index":1,"id":"bad","function":{"name":"second","arguments":"{"}}
+            ]),
+            reason,
+        );
+        let events = response_events(format!("{wire}{DONE}"), None).await;
+        assert!(
+            matches!(
+                (reason, events.as_slice()),
+                (Some(_), [Err(ProviderError::Protocol(_))])
+                    | (None, [Err(ProviderError::StreamBroken(_))])
+            ),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_conflicting_and_missing_tool_fields() {
+    for update in [
+        json!({"id":"other","index":0}),
+        json!({"function":{"name":"other"},"index":0}),
+    ] {
+        let first = tool_delta(
+            json!([{"index":0,"id":"id","function":{"name":"name"}}]),
+            None,
+        );
+        let second = tool_delta(json!([update]), None);
+        let events = response_events(format!("{first}{second}{STOP}{DONE}"), None).await;
+        assert!(
+            matches!(events.as_slice(), [Err(ProviderError::Protocol(_))]),
+            "{events:?}"
+        );
+    }
+    for tools in [
+        json!([]),
+        json!([{"index":0,"id":" ","function":{"name":"name"}}]),
+        json!([{"index":0,"id":"id","function":{"name":" "}}]),
+    ] {
+        let wire = tool_delta(tools, Some("tool_calls"));
+        let events = response_events(format!("{wire}{DONE}"), None).await;
+        assert!(
+            matches!(events.as_slice(), [Err(ProviderError::Protocol(_))]),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_finish_reason_leaves_missing_finish_reason_at_eof() {
+    let events = response_events(frame(json!({"choices":[{"finish_reason":""}]})), None).await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::StreamBroken(_))]),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn tool_finishes_normalize_arguments_and_survive_empty_finish_reason() {
+    for (reason, arguments, trailing) in [
+        (
+            "tool_calls",
+            "{}",
+            frame(json!({"choices":[{"finish_reason":""}]})),
+        ),
+        ("stop", "", String::new()),
+        ("function_call", "  ", String::new()),
+    ] {
+        let wire = tool_delta(
+            json!([
+                {"index":0,"id":"one","function":{"name":"test","arguments":arguments}}
+            ]),
+            Some(reason),
+        );
+        assert_eq!(
+            successful(response_events(format!("{wire}{trailing}{DONE}"), None).await),
+            [
+                ModelEvent::ToolCallComplete(ProposedToolCall {
+                    id: "one".into(),
+                    name: "test".into(),
+                    arguments: json!({}),
+                }),
+                ModelEvent::Done {
+                    stop_reason: StopReason::ToolUse
+                },
+            ],
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn truncated_and_other_finishes_discard_incomplete_tools() {
+    for (reason, stop_reason) in [
+        ("length", StopReason::MaxTokens),
+        ("content_filter", StopReason::Other("content_filter".into())),
+    ] {
+        let wire = tool_delta(
+            json!([{"index":0,"function":{"arguments":"{"}}]),
+            Some(reason),
+        );
+        let usage = frame(json!({"usage":{"prompt_tokens":1,"completion_tokens":2}}));
+        assert_eq!(
+            successful(response_events(format!("{wire}{usage}{DONE}"), None).await),
+            [
+                ModelEvent::Usage(TokenUsage {
+                    input_tokens: 1,
+                    output_tokens: 2
+                }),
+                ModelEvent::Done { stop_reason },
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn embedded_errors_take_precedence_and_are_redacted() {
+    for (mut error, kind) in [
+        (json!({"code":"invalid_api_key"}), "auth"),
+        (json!({"type":"rate_limit_error"}), "rate_limited"),
+        (json!({"status":503}), "network"),
+        (json!({"code":"unknown"}), "protocol"),
+    ] {
+        error["message"] = json!("failed secret-key");
+        let payload = frame(json!({"error":error,"choices":false}));
+        let events =
+            response_events(format!("{payload}{TEXT}{STOP}{DONE}"), Some("secret-key")).await;
+        let [Err(error)] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(error.to_error_info().code, kind);
+        assert_eq!(error.to_string(), "failed [REDACTED]");
+    }
+}
+
+#[tokio::test]
+async fn non_object_sse_errors_stop_the_stream_and_are_redacted() {
+    let key = r"secret\key";
+    for (error, expected) in [
+        (json!(format!("failed {key}")), "failed [REDACTED]"),
+        (json!([key]), r#"["[REDACTED]"]"#),
+        (json!(503), "503"),
+    ] {
+        let payload = frame(json!({"error":error,"choices":[{"finish_reason":"stop"}]}));
+        let events = response_events(format!("{payload}{TEXT}{STOP}{DONE}"), Some(key)).await;
+        assert!(
+            matches!(events.as_slice(), [Err(ProviderError::Protocol(message))]
+            if message == &format!("OpenAI Chat stream error: {expected}")),
+            "{events:?}"
+        );
+    }
+    let payload = frame(json!({"error":null}));
+    assert_eq!(
+        successful(response_events(format!("{payload}{STOP}{DONE}"), None).await),
+        [ModelEvent::Done {
+            stop_reason: StopReason::EndTurn
+        }]
+    );
+}
+
+#[tokio::test]
+async fn invalid_sse_json_and_chunk_include_parse_diagnostics() {
+    let events = response_events("data: {\"choices\":\n\n".into(), None).await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Protocol(message))]
+        if message.starts_with("invalid OpenAI Chat event JSON: ") && message.contains("line 1")),
+        "{events:?}"
+    );
+
+    let events = response_events(frame(json!({"choices":"secret-key"})), Some("secret-key")).await;
+    assert!(
+        matches!(events.as_slice(), [Err(ProviderError::Protocol(message))]
+        if message.starts_with("invalid OpenAI Chat chunk: ")
+            && message.contains("invalid type")
+            && message.contains("[REDACTED]")
+            && !message.contains("secret-key")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn reqwest_diagnostics_include_source_without_request_url() {
+    let (listener, provider) = endpoint(None).await;
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _, _) = accept_request(&listener).await;
+        socket.write_all(b"HTTP/9.9 200 OK\r\n\r\n").await.unwrap();
+    });
+    let error = timeout(
+        DEADLINE,
+        provider.stream(request(), CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, ProviderError::Network(_)));
+    let message = error.to_string();
+    assert!(message.contains("invalid HTTP version"), "{message}");
+    assert!(!message.contains(&addr.to_string()));
+    assert!(!message.contains("mode=test"));
+    server.await.unwrap();
+}
+
+#[test]
+fn strict_url_prefix_and_debug_redaction() {
+    let config = OpenAiChatConfig {
+        base_url: "http://localhost/private?token=private".into(),
+        api_key: Some("very-secret".into()),
+        ..Default::default()
+    };
+    assert!(format!("{config:?}").contains("[REDACTED]"));
+    assert!(!format!("{config:?}").contains("very-secret"));
+    let provider = OpenAiChatProvider::new(config).unwrap();
+    assert!(!format!("{provider:?}").contains("very-secret"));
+    assert_eq!(provider.provider_name(), "openai_chat");
+    for base_url in [
+        "invalid",
+        "file:///tmp/test",
+        "https://",
+        "https://user:pass@localhost/v1",
+        "https://user@localhost/v1",
+        "https://:pass@localhost/v1",
+    ] {
+        let result = OpenAiChatProvider::new(OpenAiChatConfig {
+            base_url: base_url.into(),
+            ..Default::default()
+        });
+        assert!(
+            matches!(result, Err(ProviderError::Protocol(_))),
+            "{base_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preserves_the_base_url_prefix_and_query_in_request_targets() {
+    for (prefix, target) in [
+        ("/v1", "/v1/chat/completions"),
+        ("", "/chat/completions"),
+        ("/v3///", "/v3/chat/completions"),
+        ("/custom%20path?x=1", "/custom%20path/chat/completions?x=1"),
+        ("/chat/completions", "/chat/completions/chat/completions"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = OpenAiChatProvider::new(OpenAiChatConfig {
+            base_url: format!("http://{}{prefix}", listener.local_addr().unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (events, head, _) =
+            exchange(&provider, listener, request(), format!("{STOP}{DONE}")).await;
+        assert_eq!(
+            successful(events),
+            [ModelEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+        assert_eq!(
+            head.lines().next().unwrap(),
+            format!("POST {target} HTTP/1.1")
+        );
+    }
 }

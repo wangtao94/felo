@@ -327,6 +327,7 @@ impl Fixture {
                 records: &records,
                 tools: &[],
                 system_prompt: None,
+                project_instructions: &[],
             })
             .unwrap();
         records.into_iter().map(|record| record.entry).collect()

@@ -7,6 +7,14 @@ use serde_json::Value;
 
 use crate::{ApprovalId, ItemId, ToolCallId, TurnId};
 
+/// Metadata for a loaded project instruction file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadedInstruction {
+    pub source: String,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnPhase {

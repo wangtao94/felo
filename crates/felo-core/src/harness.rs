@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -19,7 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     ApprovalGate, ContextBuilder, CoreError, FullHistoryContextBuilder, InteractiveApprovalGate,
-    ModelProvider, Session, SessionStore, StaticToolProvider, ToolProvider,
+    ModelProvider, ProjectInstruction, Session, SessionStore, StaticToolProvider, ToolProvider,
+    instructions,
     snapshot::SnapshotProjector,
     store::{JournalEntry, JournalRecord, now_ms},
     turn::{DEFAULT_MAX_STEPS, TurnRunner},
@@ -35,6 +37,7 @@ pub struct Harness {
     store: Arc<dyn SessionStore>,
     approval_gate: Arc<dyn ApprovalGate>,
     runner: Arc<TurnRunner>,
+    global_instruction_file: Option<PathBuf>,
     sessions: HashMap<SessionId, SessionRuntime>,
     stream_epochs: HashMap<SessionId, u64>,
     running_turns: HashMap<SessionId, RunningTurn>,
@@ -52,6 +55,7 @@ pub struct HarnessBuilder {
     approval_gate: Arc<dyn ApprovalGate>,
     tools: Arc<dyn ToolProvider>,
     system_prompt: Option<String>,
+    global_instruction_file: Option<PathBuf>,
     max_steps: usize,
 }
 
@@ -105,6 +109,7 @@ struct SessionRuntime {
     stream_epoch: u64,
     last_event_seq: u64,
     projector: SnapshotProjector,
+    base_instructions: Arc<[ProjectInstruction]>,
     event_broadcast_tx: broadcast::Sender<EventEnvelope>,
 }
 
@@ -113,6 +118,20 @@ impl SessionRuntime {
         let mut snapshot = self.projector.snapshot().clone();
         snapshot.stream_epoch = self.stream_epoch;
         snapshot.last_event_seq = self.last_event_seq;
+        let mut loaded_instructions: Vec<_> = self
+            .base_instructions
+            .iter()
+            .map(ProjectInstruction::summary)
+            .collect();
+        for instruction in snapshot.loaded_instructions {
+            if !loaded_instructions
+                .iter()
+                .any(|existing| existing.source == instruction.source)
+            {
+                loaded_instructions.push(instruction);
+            }
+        }
+        snapshot.loaded_instructions = loaded_instructions;
         (snapshot, self.event_broadcast_tx.subscribe())
     }
 
@@ -158,6 +177,12 @@ impl HarnessBuilder {
         self
     }
 
+    /// Sets the optional instruction file loaded before workspace instructions.
+    pub fn global_instruction_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.global_instruction_file = Some(path.into());
+        self
+    }
+
     pub fn max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps;
         self
@@ -184,6 +209,7 @@ impl HarnessBuilder {
             store: self.store,
             approval_gate: self.approval_gate,
             runner: Arc::new(runner),
+            global_instruction_file: self.global_instruction_file,
             sessions: HashMap::new(),
             stream_epochs: HashMap::new(),
             running_turns: HashMap::new(),
@@ -274,6 +300,7 @@ impl Harness {
             approval_gate: Arc::new(InteractiveApprovalGate::new()),
             tools: Arc::new(StaticToolProvider::new()),
             system_prompt: None,
+            global_instruction_file: None,
             max_steps: DEFAULT_MAX_STEPS,
         }
     }
@@ -409,8 +436,8 @@ impl Harness {
                 if self.running_turns.contains_key(&session_id) {
                     return Err(CoreError::SessionBusy(session_id));
                 }
-                let stream_epoch = self.mount(&session_id).await?.stream_epoch;
-                self.start_turn(session_id, stream_epoch, text);
+                self.mount(&session_id).await?;
+                self.start_turn(session_id, text);
             }
             Command::Cancel {
                 session_id,
@@ -443,7 +470,20 @@ impl Harness {
                     provider: session.provider,
                 });
             }
-            let records = self.store.load_journal(session_id).await?;
+            let global_file = self.global_instruction_file.clone();
+            let workspace_root = PathBuf::from(&session.workspace_path);
+            let (records_result, base_result) = tokio::join!(
+                self.store.load_journal(session_id),
+                tokio::task::spawn_blocking(move || {
+                    instructions::load_base(global_file.as_deref(), &workspace_root)
+                }),
+            );
+            let records = records_result?;
+            let base_instructions: Arc<[ProjectInstruction]> = base_result
+                .map_err(|error| {
+                    CoreError::Store(format!("base instruction task failed: {error}"))
+                })?
+                .into();
             let mut projector = SnapshotProjector::from_records(&session, &records)?;
             if !self.running_turns.contains_key(session_id) {
                 self.reconcile_unfinished_turn(session_id, &records, &mut projector)
@@ -458,6 +498,7 @@ impl Harness {
                     stream_epoch: *stream_epoch,
                     last_event_seq: 0,
                     projector,
+                    base_instructions,
                     event_broadcast_tx: broadcast::channel(EVENT_CAPACITY).0,
                 },
             );
@@ -554,7 +595,10 @@ impl Harness {
         }
     }
 
-    fn start_turn(&mut self, session_id: SessionId, stream_epoch: u64, text: String) {
+    fn start_turn(&mut self, session_id: SessionId, text: String) {
+        let runtime = &self.sessions[&session_id];
+        let stream_epoch = runtime.stream_epoch;
+        let base_instructions = Arc::clone(&runtime.base_instructions);
         let turn_id = TurnId::from(Uuid::new_v4().to_string());
         let cancel = CancellationToken::new();
         let run_session_id = session_id.clone();
@@ -579,6 +623,7 @@ impl Harness {
                     text,
                     &emit,
                     run_cancel,
+                    base_instructions,
                 )
                 .await
                 .map(|_| ())

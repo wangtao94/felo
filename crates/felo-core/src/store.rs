@@ -94,6 +94,14 @@ pub enum JournalEntry {
         item_id: ItemId,
         outcome: ToolCallOutcome,
     },
+    /// Committed in the same batch immediately after the successful tool result.
+    ScopedInstructionsLoaded {
+        turn_id: TurnId,
+        item_id: ItemId,
+        source: String,
+        content: String,
+        truncated: bool,
+    },
     UsageRecorded {
         turn_id: TurnId,
         usage: TokenUsage,

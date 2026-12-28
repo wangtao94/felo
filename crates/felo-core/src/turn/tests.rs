@@ -151,6 +151,7 @@ impl Fixture {
                         let _ = event_tx.send(event);
                     },
                     cancel,
+                    Arc::from([]),
                 )
                 .await
         });
@@ -719,6 +720,7 @@ async fn unknown_session_returns_core_error_without_events() {
             "hello".into(),
             &|event| event_tx.send(event).unwrap(),
             CancellationToken::new(),
+            Arc::from([]),
         )
         .await;
     assert!(matches!(result, Err(CoreError::SessionNotFound(id)) if id == missing));

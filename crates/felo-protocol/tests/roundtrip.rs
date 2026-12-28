@@ -219,6 +219,10 @@ fn every_event_roundtrips_in_an_envelope() {
             "tool_name": "replace_text", "preview": null, "status": {"type": "running"}
         }),
         json!({"type": "approval_requested", "request": approval_request_json()}),
+        json!({
+            "type": "instructions_loaded",
+            "instructions": [{"source": "nested/AGENTS.md", "bytes": 32768, "truncated": true}]
+        }),
         json!({"type": "usage_updated", "usage": {"input_tokens": 20, "output_tokens": 7}}),
         json!({"type": "error_raised", "item_id": "i1", "error": error_info_json()}),
         json!({"type": "error_raised", "item_id": null, "error": error_info_json()}),
@@ -268,7 +272,7 @@ fn session_items_and_full_snapshot_roundtrip() {
     for item in &items {
         assert_json_roundtrip::<Item>(item.clone());
     }
-    assert_json_roundtrip::<SessionSnapshot>(json!({
+    let mut snapshot = json!({
         "session_id": "s1",
         "workspace_path": "/workspace",
         "provider": "anthropic",
@@ -280,7 +284,12 @@ fn session_items_and_full_snapshot_roundtrip() {
         "items": items,
         "pending_approval": request,
         "assistant_draft": {"item_id": "i5", "text": "Continuing…"}
-    }));
+    });
+    let legacy: SessionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
+    assert!(legacy.loaded_instructions.is_empty());
+    snapshot["loaded_instructions"] =
+        json!([{"source": "AGENTS.md", "bytes": 123, "truncated": false}]);
+    assert_json_roundtrip::<SessionSnapshot>(snapshot);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Exercises the harness and built-in tools through the CLI.
+//! Exercises the harness and tools through the CLI.
 use std::{
     collections::VecDeque,
     fs,
@@ -11,10 +11,11 @@ use std::{
 
 use async_trait::async_trait;
 use felo::core::{
-    ChatMessage, HarnessHandle, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    ProposedToolCall, ProviderError, StopReason,
+    ChatMessage, Harness, HarnessHandle, InMemorySessionStore, InteractiveApprovalGate, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
+    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
 };
-use felo::protocol::{TokenUsage, ToolCallOutcome, TurnPhase};
+use felo::protocol::{TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnPhase};
 use felo_cli::{CliApp, build_harness};
 use serde_json::{Value, json};
 use tokio::{
@@ -315,6 +316,194 @@ async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_on
     );
     assert!(String::from_utf8(out).unwrap().contains("[Failed]"));
     handle.shutdown().await.unwrap();
+}
+
+struct TerminalTool {
+    name: &'static str,
+    preview: ToolPreview,
+    action: ToolAction,
+    result: Result<&'static str, &'static str>,
+}
+
+#[async_trait]
+impl Tool for TerminalTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: "Return test text to the terminal".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        _: &ToolContext,
+        _: Value,
+        _: CancellationToken,
+    ) -> Result<PreparedToolCall, ToolError> {
+        let result = self.result;
+        Ok(PreparedToolCall::new(
+            self.preview.clone(),
+            self.action.clone(),
+            move |_| async move {
+                result
+                    .map(|content| ToolOutput {
+                        content: content.into(),
+                        truncated: false,
+                        original_bytes: None,
+                    })
+                    .map_err(|message| ToolError::Timeout(message.into()))
+            },
+        ))
+    }
+}
+
+fn terminal_harness(steps: Vec<Step>, tool: TerminalTool) -> HarnessHandle {
+    let tool: Arc<dyn Tool> = Arc::new(tool);
+    Harness::builder(
+        Arc::new(Script(Mutex::new(steps.into()))),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .tools(Arc::new(StaticToolProvider::from_tools([tool])))
+    .approval_gate(Arc::new(InteractiveApprovalGate::new()))
+    .spawn(&Handle::current())
+}
+
+#[tokio::test]
+async fn approval_escapes_control_characters_in_every_preview_field() {
+    let workspace = tempfile::tempdir().unwrap();
+    let name = "shell\x1b";
+    let handle = terminal_harness(
+        vec![
+            step(move |_| tool("call", name, json!({}))),
+            step(|_| report("done")),
+        ],
+        TerminalTool {
+            name,
+            preview: ToolPreview {
+                summary: "Run\x1b[2J\n\tnext".into(),
+                file_path: Some("file\rname".into()),
+                cwd: Some("dir\u{9b}2K".into()),
+                detail: Some("first\x07\n\tsecond\x7f".into()),
+            },
+            action: ToolAction::Shell {
+                cwd: workspace.path().to_owned(),
+                command: "pwd".into(),
+            },
+            result: Ok("ok\x1b[2J\rmid"),
+        },
+    );
+    let (input_tx, input) = mpsc::unbounded_channel();
+    let (changes_tx, mut changes) = mpsc::unbounded_channel();
+    let mut out = Output {
+        bytes: Vec::new(),
+        changes: changes_tx,
+        pause: None,
+    };
+    let mut err = Vec::new();
+    let app = CliApp {
+        handle: &handle,
+        input,
+        cancel: mpsc::unbounded_channel().1,
+        out: &mut out,
+        err: &mut err,
+        yolo: false,
+        tty: false,
+    };
+    let approve = async {
+        let mut observed = String::new();
+        while !observed.ends_with(APPROVE) {
+            observed.push_str(&changes.recv().await.unwrap());
+        }
+        input_tx.send("y".into()).unwrap();
+    };
+    let (exit_code, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            app.run(workspace.path(), "script-model", Some("run".into())),
+            approve
+        )
+    })
+    .await
+    .expect("approval turn did not finish");
+    handle.shutdown().await.unwrap();
+    assert_eq!(exit_code.unwrap(), ExitCode::SUCCESS);
+    assert!(err.is_empty());
+    assert_eq!(
+        String::from_utf8(out.bytes).unwrap(),
+        concat!(
+            "? [shell\\u{1b}] Run\\u{1b}[2J\n│ \tnext\n",
+            "│ File: file\\rname\n",
+            "│ Directory: dir\\u{9b}2K\n",
+            "│ first\\u{7}\n│ \tsecond\\u{7f}\n",
+            "│ Approve? [y/n]: \n",
+            "│ running\n",
+            "│ ok\\u{1b}[2J\\rmid\n",
+            "● done\n",
+            "[Completed] tokens: 5 in, 3 out\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn error_output_escapes_terminal_controls_and_keeps_newlines_and_tabs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let failure: Step = Box::new(|_, _| {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(Err(ProviderError::Network(
+            "failed\r\n\twhy\u{85}\x00".into(),
+        )))
+        .unwrap();
+        rx
+    });
+    let handle = terminal_harness(
+        vec![step(|_| tool("call", "read", json!({}))), failure],
+        TerminalTool {
+            name: "read",
+            preview: ToolPreview {
+                summary: "Read file".into(),
+                file_path: None,
+                cwd: None,
+                detail: None,
+            },
+            action: ToolAction::Read {
+                path: workspace.path().join("file"),
+            },
+            result: Err("output\x1b[2K\r"),
+        },
+    );
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit_code = timeout(
+        Duration::from_secs(5),
+        CliApp {
+            handle: &handle,
+            input: mpsc::unbounded_channel().1,
+            cancel: mpsc::unbounded_channel().1,
+            out: &mut out,
+            err: &mut err,
+            yolo: false,
+            tty: false,
+        }
+        .run(workspace.path(), "script-model", Some("run".into())),
+    )
+    .await
+    .expect("error turn did not finish")
+    .unwrap();
+    handle.shutdown().await.unwrap();
+    assert_eq!(exit_code, ExitCode::FAILURE);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "[network] failed\\r\n\twhy\\u{85}\\u{0}\n"
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        concat!(
+            "│ [read ...] Read file\n",
+            "│ [read] Read file\n",
+            "× Failed: timeout: output\\u{1b}[2K\\r\n",
+            "[Failed] tokens: 2 in, 1 out\n",
+        )
+    );
 }
 
 #[tokio::test]

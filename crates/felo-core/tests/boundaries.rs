@@ -1,30 +1,38 @@
 use std::{
     collections::BTreeSet,
     future::{Future, pending},
-    process::Command,
+    path::{Path, PathBuf},
+    process::Command as ProcessCommand,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use felo_core::{
-    ApprovalGate, ContextBuilder, CoreError, InteractiveApprovalGate, ModelProvider,
-    PendingApproval, PreparedToolCall, ProviderError, SessionStore, Tool, ToolAction, ToolContext,
-    ToolError, ToolProvider, ToolSpec, YoloApproveGate,
+    ApprovalGate, ContextBuilder, CoreError, Harness, InMemorySessionStore,
+    InteractiveApprovalGate, ModelEvent, ModelProvider, ModelRequest, ModelStream, PendingApproval,
+    PreparedToolCall, ProposedToolCall, ProviderError, SessionStore, StaticToolProvider,
+    StopReason, Tool, ToolAction, ToolContext, ToolError, ToolProvider, ToolSpec, YoloApproveGate,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, ErrorInfo, ToolCallOutcome, ToolOutput, ToolPreview,
+    ApprovalDecision, ApprovalRequest, Command, ErrorInfo, Event, ToolCallOutcome, ToolCallStatus,
+    ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 #[test]
 fn crate_dependencies_follow_workspace_boundaries() {
-    let output = Command::new(env!("CARGO"))
+    let output = ProcessCommand::new(env!("CARGO"))
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
         .expect("run cargo metadata");
@@ -208,18 +216,14 @@ async fn interactive_gate_resolves_each_request_once() {
         },
     ] {
         let pending = dyn_gate.request(request.clone()).unwrap();
-        assert_eq!(gate.pending_count(), 1);
-        assert!(matches!(
-            dyn_gate.request(request.clone()),
-            Err(CoreError::Approval(message)) if message == "duplicate approval id: approval"
-        ));
+        assert_duplicate_approval(dyn_gate, &request);
         assert!(dyn_gate.resolve(&request.approval_id, decision.clone()));
         assert!(!dyn_gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
         assert_eq!(
             pending.wait(CancellationToken::new()).await.unwrap(),
             decision
         );
-        assert_eq!(gate.pending_count(), 0);
+        drop(dyn_gate.request(request.clone()).unwrap());
     }
 }
 
@@ -234,31 +238,31 @@ async fn interactive_gate_unregisters_on_cancel_and_drop() {
         pending.wait(cancel).await,
         Err(CoreError::Cancelled)
     ));
-    assert_eq!(gate.pending_count(), 0);
-    assert!(!gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+    assert_approval_unregistered(&gate, &request);
 
     let pending = gate.request(request.clone()).unwrap();
-    assert_eq!(gate.pending_count(), 1);
+    assert_duplicate_approval(&gate, &request);
     drop(pending);
-    assert_eq!(gate.pending_count(), 0);
+    assert_approval_unregistered(&gate, &request);
 
     let resolved = gate.request(request.clone()).unwrap();
     assert!(gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
-    let replacement = gate.request(request).unwrap();
+    let replacement = gate.request(request.clone()).unwrap();
     drop(resolved);
-    assert_eq!(gate.pending_count(), 1);
+    assert_duplicate_approval(&gate, &request);
     drop(replacement);
-    assert_eq!(gate.pending_count(), 0);
+    assert_approval_unregistered(&gate, &request);
 }
 
 #[test]
 fn interactive_gate_unregisters_when_unpolled_wait_is_dropped() {
     let gate = InteractiveApprovalGate::new();
-    let pending = gate.request(approval_request()).unwrap();
+    let request = approval_request();
+    let pending = gate.request(request.clone()).unwrap();
     let wait = pending.wait(CancellationToken::new());
-    assert_eq!(gate.pending_count(), 1);
+    assert_duplicate_approval(&gate, &request);
     drop(wait);
-    assert_eq!(gate.pending_count(), 0);
+    assert_approval_unregistered(&gate, &request);
 }
 
 #[test]
@@ -388,4 +392,271 @@ async fn prepared_call_executes_with_owned_validated_input() {
             original_bytes: None
         }
     );
+}
+
+fn assert_duplicate_approval(gate: &dyn ApprovalGate, request: &ApprovalRequest) {
+    assert!(matches!(
+        gate.request(request.clone()),
+        Err(CoreError::Approval(message)) if message == "duplicate approval id: approval"
+    ));
+}
+
+fn assert_approval_unregistered(gate: &dyn ApprovalGate, request: &ApprovalRequest) {
+    // A late resolve can remove a stale registration even when delivery fails.
+    drop(
+        gate.request(request.clone())
+            .expect("approval should be unregistered"),
+    );
+    assert!(!gate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+}
+
+struct BoundaryModel;
+
+#[async_trait]
+impl ModelProvider for BoundaryModel {
+    fn provider_name(&self) -> &str {
+        "boundary"
+    }
+
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> Result<ModelStream, ProviderError> {
+        let (tx, rx) = mpsc::channel(2);
+        let stop_reason = match request.messages.last() {
+            Some(felo_core::ChatMessage::User { .. }) => {
+                tx.try_send(Ok(ModelEvent::ToolCallComplete(ProposedToolCall {
+                    id: "call".into(),
+                    name: "boundary".into(),
+                    arguments: json!({}),
+                })))
+                .unwrap();
+                StopReason::ToolUse
+            }
+            Some(felo_core::ChatMessage::ToolResult { .. }) => StopReason::EndTurn,
+            other => panic!("unexpected model input: {other:?}"),
+        };
+        tx.try_send(Ok(ModelEvent::Done { stop_reason })).unwrap();
+        Ok(rx)
+    }
+}
+
+struct BoundaryTool(ToolAction);
+
+#[async_trait]
+impl Tool for BoundaryTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "boundary".into(),
+            description: "Propose the exact action supplied by the test".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        _: &ToolContext,
+        _: Value,
+        _: CancellationToken,
+    ) -> Result<PreparedToolCall, ToolError> {
+        Ok(PreparedToolCall::new(
+            preview("boundary"),
+            self.0.clone(),
+            |_| async {
+                Ok(ToolOutput {
+                    content: "executed".into(),
+                    truncated: false,
+                    original_bytes: None,
+                })
+            },
+        ))
+    }
+}
+
+#[derive(Default)]
+struct RecordingGate(Mutex<Vec<ApprovalRequest>>);
+
+impl ApprovalGate for RecordingGate {
+    fn request(&self, request: ApprovalRequest) -> Result<PendingApproval, CoreError> {
+        self.0.lock().unwrap().push(request);
+        Ok(PendingApproval::immediate(ApprovalDecision::Deny {
+            reason: None,
+        }))
+    }
+}
+
+async fn assert_workspace_permission(root: &Path, action: ToolAction, asks: bool) {
+    let gate = Arc::new(RecordingGate::default());
+    let tool: Arc<dyn Tool> = Arc::new(BoundaryTool(action.clone()));
+    let handle = Harness::builder(
+        Arc::new(BoundaryModel),
+        Arc::new(InMemorySessionStore::new()),
+    )
+    .tools(Arc::new(StaticToolProvider::from_tools([tool])))
+    .approval_gate(gate.clone())
+    .spawn(&Handle::current());
+    let session = handle
+        .create_session(root.to_str().unwrap(), "boundary")
+        .await
+        .unwrap();
+    let (_, mut events) = handle.subscribe(&session.id).await.unwrap();
+    handle
+        .send(Command::Submit {
+            command_id: "submit".into(),
+            session_id: session.id,
+            text: "Run boundary tool".into(),
+        })
+        .await
+        .unwrap();
+    let outcome = timeout(Duration::from_secs(5), async {
+        let mut outcome = None;
+        loop {
+            match events.recv().await.unwrap().payload {
+                Event::ToolCallUpdated {
+                    status: ToolCallStatus::Finished { outcome: result },
+                    ..
+                } => {
+                    assert!(outcome.replace(result).is_none());
+                }
+                Event::TurnFinished { outcome: turn } => {
+                    assert_eq!(turn, TurnOutcome::Completed);
+                    break outcome.expect("missing tool result");
+                }
+                Event::ErrorRaised { error, .. } => panic!("unexpected error: {error:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("boundary turn did not finish");
+    handle.shutdown().await.unwrap();
+
+    let requests = gate.0.lock().unwrap();
+    assert_eq!(requests.len(), usize::from(asks), "{action:?} in {root:?}");
+    if asks {
+        assert_eq!(requests[0].tool_call_id.as_str(), "call");
+        assert_eq!(outcome, ToolCallOutcome::Denied { reason: None });
+    } else {
+        assert!(
+            matches!(outcome, ToolCallOutcome::Succeeded { output } if output.content == "executed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn reads_require_normalized_workspace_containment() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("virtual-workspace");
+    for path in [root.join("file"), root.join("missing/../file")] {
+        assert_workspace_permission(&root, ToolAction::Read { path }, false).await;
+    }
+    for path in [
+        temp.path().join("outside"),
+        root.join("../outside"),
+        temp.path().join("virtual-workspace-other/file"),
+    ] {
+        assert_workspace_permission(&root, ToolAction::Read { path }, true).await;
+    }
+    assert_workspace_permission(
+        Path::new("missing/relative/root"),
+        ToolAction::Read {
+            path: root.join("file"),
+        },
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn relative_read_target_asks_even_if_it_exists_in_the_current_directory() {
+    let root = std::env::current_dir().unwrap();
+    let path = PathBuf::from("Cargo.toml");
+    assert!(path.is_file());
+    assert_workspace_permission(&root, ToolAction::Read { path }, true).await;
+    assert_workspace_permission(
+        Path::new("."),
+        ToolAction::Read {
+            path: root.join("Cargo.toml"),
+        },
+        false,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinks_use_their_real_workspace_location() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    let outside = temp.path().join("outside");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("file"), "inside").unwrap();
+    fs::write(outside.join("file"), "outside").unwrap();
+    symlink(&outside, root.join("escape")).unwrap();
+    symlink(&root, &alias).unwrap();
+    symlink(outside.join("missing"), root.join("dangling")).unwrap();
+
+    assert_workspace_permission(
+        &alias,
+        ToolAction::Read {
+            path: root.join("file"),
+        },
+        false,
+    )
+    .await;
+    for path in [
+        root.join("escape/file"),
+        root.join("escape/missing/file"),
+        root.join("dangling/file"),
+    ] {
+        assert_workspace_permission(&root, ToolAction::Read { path }, true).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn virtual_workspace_under_a_symlinked_parent_allows_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let alias = temp.path().join("alias");
+    let real = temp.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let root = alias.join("virtual-ws");
+
+    assert_workspace_permission(
+        &root,
+        ToolAction::Read {
+            path: root.join("file"),
+        },
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn writes_and_shell_always_ask() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    for path in [root.join("file"), temp.path().join("outside")] {
+        for action in [
+            ToolAction::Create { path: path.clone() },
+            ToolAction::Modify { path },
+        ] {
+            assert_workspace_permission(&root, action, true).await;
+        }
+    }
+    assert_workspace_permission(
+        &root,
+        ToolAction::Shell {
+            cwd: root.clone(),
+            command: "pwd".into(),
+        },
+        true,
+    )
+    .await;
 }

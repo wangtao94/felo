@@ -9,7 +9,7 @@ use crate::{
     JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
     PendingApproval, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
     SnapshotProjector, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
-    ToolSpec, YoloApproveGate, approval::PermissionEvaluator, project_snapshot, turn::TurnRunner,
+    ToolSpec, YoloApproveGate, project_snapshot, turn::TurnRunner,
 };
 use async_trait::async_trait;
 use felo_protocol::{
@@ -983,71 +983,6 @@ impl ApprovalGate for UnexpectedApprovalGate {
     fn request(&self, _: ApprovalRequest) -> Result<PendingApproval, CoreError> {
         panic!("unexpected approval request");
     }
-}
-
-async fn assert_policy_denial(gate: Arc<dyn ApprovalGate>) {
-    let proposed = call("gated", "write");
-    let fixture = Fixture::new([
-        response(
-            [ModelEvent::ToolCallComplete(proposed.clone())],
-            StopReason::ToolUse,
-        ),
-        response([], StopReason::EndTurn),
-    ])
-    .await;
-    let reason = "protected file";
-    let runner = fixture
-        .runner_with_gate(vec![fixture.modify_tool("write")], gate)
-        .with_permission_evaluator(PermissionEvaluator::deny_all(reason));
-    let (outcome, events, journal) = fixture.run(runner).await;
-    assert_eq!(outcome, TurnOutcome::Completed);
-
-    let expected = ToolCallOutcome::Denied {
-        reason: Some(reason.into()),
-    };
-    let expected_preview = preview("write");
-    assert!(matches!(journal.as_slice(), [
-        JournalEntry::TurnStarted { .. },
-        JournalEntry::ToolCallProposed { item_id, .. },
-        JournalEntry::ToolCallPrepared { item_id: prepared, preview, .. },
-        JournalEntry::ToolExecutionFinished { item_id: finished, outcome, .. },
-        JournalEntry::TurnFinished { outcome: TurnOutcome::Completed, .. },
-    ] if item_id == prepared && item_id == finished && preview == &expected_preview && outcome == &expected));
-    fixture.assert_batches(&[&journal[..1], &journal[1..2], &journal[2..4], &journal[4..]]);
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, Event::ApprovalRequested { .. }))
-    );
-    assert!(events.contains(&Event::ToolCallUpdated {
-        item_id: "turn:item-2".into(),
-        tool_call_id: proposed.id.clone(),
-        tool_name: proposed.name.clone(),
-        preview: Some(expected_preview),
-        status: ToolCallStatus::Finished {
-            outcome: expected.clone(),
-        },
-    }));
-    let requests = fixture.provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(
-        requests[1].messages.last(),
-        Some(&ChatMessage::ToolResult {
-            tool_call_id: proposed.id,
-            tool_name: proposed.name,
-            outcome: expected,
-        })
-    );
-}
-
-#[tokio::test]
-async fn policy_denial_commits_preview_and_result_without_requesting_approval() {
-    assert_policy_denial(Arc::new(UnexpectedApprovalGate)).await;
-}
-
-#[tokio::test]
-async fn yolo_gate_does_not_override_policy_denial() {
-    assert_policy_denial(Arc::new(YoloApproveGate)).await;
 }
 
 #[tokio::test]

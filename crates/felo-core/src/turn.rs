@@ -34,7 +34,6 @@ pub(crate) struct TurnRunner {
     store: Arc<dyn SessionStore>,
     context_builder: Arc<dyn ContextBuilder>,
     approval_gate: Arc<dyn ApprovalGate>,
-    permission_evaluator: PermissionEvaluator,
     tools: Arc<dyn ToolProvider>,
     system_prompt: Option<String>,
     max_steps: usize,
@@ -53,17 +52,10 @@ impl TurnRunner {
             store,
             context_builder,
             approval_gate,
-            permission_evaluator: PermissionEvaluator::default(),
             tools,
             system_prompt: None,
             max_steps: DEFAULT_MAX_STEPS,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_permission_evaluator(mut self, evaluator: PermissionEvaluator) -> Self {
-        self.permission_evaluator = evaluator;
-        self
     }
 
     pub(crate) fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -299,11 +291,10 @@ impl TurnRunner {
         pending.preview = PreviewState::Unrecorded(prepared.preview().clone());
         let mut entries = Vec::new();
         let input = PermissionInput {
-            tool_name: &pending.call.name,
             action: prepared.action(),
             workspace_root: &ctx.workspace_root,
         };
-        match self.permission_evaluator.evaluate(&input) {
+        match PermissionEvaluator.evaluate(&input) {
             PermissionVerdict::Allow => {}
             PermissionVerdict::Ask => {
                 let (approval_id, decision) = self
@@ -323,17 +314,6 @@ impl TurnRunner {
                             .await;
                     }
                 }
-            }
-            PermissionVerdict::Deny { reason } => {
-                return turn
-                    .finish_tool(
-                        pending,
-                        ToolCallOutcome::Denied {
-                            reason: Some(reason),
-                        },
-                        entries,
-                    )
-                    .await;
             }
         }
         check_cancel(cancel)?;

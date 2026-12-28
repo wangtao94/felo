@@ -18,8 +18,7 @@ pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};
 pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder, HarnessHandle};
 pub use provider::{
-    AnthropicConfig, AnthropicProvider, ChatMessage, ModelEvent, ModelProvider,
-    ModelProviderRouter, ModelRequest, ModelStream, OpenAiChatConfig, OpenAiChatProvider,
+    ChatMessage, ModelEvent, ModelProvider, ModelProviderRouter, ModelRequest, ModelStream,
     ProposedToolCall, StopReason,
 };
 pub use sqlite::{SqliteDb, SqliteSessionStore};

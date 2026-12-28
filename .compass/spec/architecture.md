@@ -10,15 +10,16 @@
 felo/
 ├── Cargo.toml
 └── crates/
-    ├── felo/          # 对外极薄门面库（re-export protocol / core / 可选 tools feature），供外部 Rust 项目一行嵌入
-    ├── felo-protocol/ # 纯数据契约（仅 serde/serde_json）：Command / Event / SessionSnapshot / OpaqueBlock
-    ├── felo-core/     # 中心内核（Rust + Tokio）：Harness / HarnessHandle / TurnRunner(pub(crate))、边界、审批、上下文、Provider、SQLite [M1]
-    ├── felo-tools/    # 外围工具适配器（反向依赖 felo-core 实现 Tool）：6 个内置工具、路径边界、hashline、乐观锁与 ShellExecutor
-    ├── felo-cli/      # 极薄组合根与终端验收入口（经 felo 门面接入，二进制产物名为 felo）
-    └── felo-app/      # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 HarnessHandle（或薄跨进程壳）接入
+    ├── felo/           # 对外极薄门面库（re-export protocol / core / 可选 tools & providers feature），供外部 Rust 项目一行嵌入
+    ├── felo-protocol/  # 纯数据契约（仅 serde/serde_json）：Command / Event / SessionSnapshot / OpaqueBlock
+    ├── felo-core/      # 中心内核（Rust + Tokio，无网络客户端依赖）：Harness / HarnessHandle / TurnRunner(pub(crate))、边界、审批、上下文、ModelProviderRouter、SQLite [M1]
+    ├── felo-providers/ # 外围模型协议适配器（反向依赖 felo-core 实现 ModelProvider）：HTTP/SSE 传输与 OpenAiChatProvider / AnthropicProvider [M1]
+    ├── felo-tools/     # 外围工具适配器（反向依赖 felo-core 实现 Tool）：6 个内置工具、路径边界、hashline、乐观锁与 ShellExecutor
+    ├── felo-cli/       # 极薄组合根与终端验收入口（经 felo 门面接入，二进制产物名为 felo）
+    └── felo-app/       # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 HarnessHandle（或薄跨进程壳）接入
 ```
 
-- **依赖纪律**：`felo-protocol` 禁止引入 `tokio`、UI 依赖及回调/`Arc`/Channel；`felo-core` 禁止引入 UI crate 与具体工具实现；`felo-tools` 通过依赖倒置隔离文件系统副作用、检索与平台进程控制；`felo` 仅做模块重导出（`tools` 作为默认开启的可选 feature），不含业务逻辑。
+- **依赖纪律**：`felo-protocol` 禁止引入 `tokio`、UI 依赖及回调/`Arc`/Channel；`felo-core` 禁止引入网络客户端（`reqwest`）、UI crate 与具体外围适配器实现；`felo-providers` 通过依赖倒置隔离各模型厂商 HTTP/SSE 线协议；`felo-tools` 通过依赖倒置隔离文件系统副作用、检索与平台进程控制；`felo` 仅做模块重导出（`tools` 与 `providers` 均为默认开启的可选 feature），不含业务逻辑。
 
 ## 2. 5 类核心能力边界
 

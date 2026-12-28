@@ -1,4 +1,4 @@
-use crate::ProviderError;
+use felo_core::ProviderError;
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 

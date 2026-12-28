@@ -261,6 +261,7 @@ version = "0.1.0"
 dependencies = [
  "felo-core",
  "felo-protocol",
+ "felo-providers",
  "felo-tools",
  "tokio",
 ]
@@ -283,7 +284,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "felo-protocol",
- "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
@@ -300,6 +300,21 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "felo-providers"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "felo-core",
+ "felo-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

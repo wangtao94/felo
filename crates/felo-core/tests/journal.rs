@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use felo_core::{
     ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ProposedToolCall,
-    Session, SessionStore, ToolSpec,
+    Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec,
     felo_protocol::{
         ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, FinishedTurn, Item, OpaqueBlock,
         ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
@@ -87,8 +89,26 @@ fn records(entries: impl IntoIterator<Item = JournalEntry>) -> Vec<JournalRecord
 }
 
 #[tokio::test]
-async fn in_memory_store_keeps_session_metadata_and_independent_sequences() {
-    let store = InMemorySessionStore::new();
+async fn in_memory_session_store_contract() {
+    session_store_contract(|| Arc::new(InMemorySessionStore::new())).await;
+}
+
+#[tokio::test]
+async fn sqlite_session_store_contract() {
+    session_store_contract(|| {
+        Arc::new(SqliteSessionStore::new(SqliteDb::open_in_memory().unwrap()))
+    })
+    .await;
+}
+
+async fn session_store_contract(new_store: impl Fn() -> Arc<dyn SessionStore>) {
+    keeps_session_metadata_and_independent_sequences(new_store().as_ref()).await;
+    empty_batch_requires_a_session_and_preserves_its_metadata(new_store().as_ref()).await;
+    concurrent_batches_allocate_contiguous_sequences_without_interleaving(new_store()).await;
+    round_trips_every_journal_entry(new_store().as_ref()).await;
+}
+
+async fn keeps_session_metadata_and_independent_sequences(store: &dyn SessionStore) {
     let first = session("first");
     let second = session("second");
 
@@ -158,9 +178,7 @@ async fn in_memory_store_keeps_session_metadata_and_independent_sequences() {
     );
 }
 
-#[tokio::test]
-async fn empty_batch_requires_a_session_and_preserves_its_metadata() {
-    let store = InMemorySessionStore::new();
+async fn empty_batch_requires_a_session_and_preserves_its_metadata(store: &dyn SessionStore) {
     let original = session("session");
     assert!(matches!(
         store.append_entries(&original.id, vec![]).await,
@@ -204,9 +222,9 @@ async fn empty_batch_requires_a_session_and_preserves_its_metadata() {
     );
 }
 
-#[tokio::test]
-async fn concurrent_batches_allocate_contiguous_sequences_without_interleaving() {
-    let store = std::sync::Arc::new(InMemorySessionStore::new());
+async fn concurrent_batches_allocate_contiguous_sequences_without_interleaving(
+    store: Arc<dyn SessionStore>,
+) {
     let session = session("session");
     store.create_session(session.clone()).await.unwrap();
     let mut tasks = tokio::task::JoinSet::new();
@@ -235,6 +253,69 @@ async fn concurrent_batches_allocate_contiguous_sequences_without_interleaving()
         assert!(matches!((&start.entry, &finish.entry),
             (JournalEntry::TurnStarted { turn_id, .. }, JournalEntry::TurnFinished { turn_id: finished, .. })
                 if turn_id == finished));
+    }
+}
+
+async fn round_trips_every_journal_entry(store: &dyn SessionStore) {
+    let session = session("roundtrip");
+    let request = approval("turn", "approval", "tool", "call");
+    let entries = vec![
+        start("turn", "user", "hello"),
+        assistant(
+            "turn",
+            "assistant",
+            "Checking the file",
+            vec![OpaqueBlock {
+                provider: session.provider.clone(),
+                schema_version: 2,
+                data: json!({"signature": "original"}),
+            }],
+        ),
+        propose("turn", "tool", "call", "write"),
+        prepared(&request),
+        requested(&request),
+        JournalEntry::ApprovalResolved {
+            turn_id: "turn".into(),
+            approval_id: request.approval_id,
+            item_id: "tool".into(),
+            decision: ApprovalDecision::AllowOnce,
+        },
+        JournalEntry::ToolExecutionStarted {
+            turn_id: "turn".into(),
+            item_id: "tool".into(),
+        },
+        finish_tool("turn", "tool", succeeded()),
+        JournalEntry::UsageRecorded {
+            turn_id: "turn".into(),
+            usage: felo_core::felo_protocol::TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+            },
+        },
+        JournalEntry::ErrorRecorded {
+            turn_id: "turn".into(),
+            item_id: Some("error".into()),
+            error: ErrorInfo {
+                code: "example".into(),
+                message: "example error".into(),
+                recoverable: true,
+                params: Default::default(),
+            },
+        },
+        finish_turn("turn", TurnOutcome::Failed),
+    ];
+    store.create_session(session.clone()).await.unwrap();
+    let appended = store
+        .append_entries(&session.id, entries.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.load_journal(&session.id).await.unwrap(), appended);
+    assert_eq!(appended.len(), entries.len());
+    for (index, (record, entry)) in appended.iter().zip(entries).enumerate() {
+        assert_eq!(record.entry, entry);
+        assert_eq!(record.record_seq, index as u64 + 1);
+        assert_eq!(record.schema_version, JOURNAL_SCHEMA_VERSION);
+        assert_eq!(record.created_at_ms, appended[0].created_at_ms);
     }
 }
 

@@ -8,6 +8,7 @@ pub mod error;
 pub mod harness;
 pub mod provider;
 pub mod snapshot;
+mod sqlite;
 pub mod store;
 pub mod tool;
 pub(crate) mod turn;
@@ -25,6 +26,7 @@ pub use provider::{
     OpenAiChatProvider, ProposedToolCall, StopReason,
 };
 pub use snapshot::{SnapshotProjector, project_snapshot};
+pub use sqlite::{SqliteDb, SqliteSessionStore};
 pub use store::{
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, Session,
     SessionStore,

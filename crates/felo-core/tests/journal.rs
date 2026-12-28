@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use felo_core::{
-    ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder,
-    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ProposedToolCall,
-    Session, SessionStore, SqliteDb, SqliteSessionStore, ToolSpec, project_snapshot,
+    ChatMessage, ContextBuilder, ContextInput, CoreError, FullHistoryContextBuilder, Harness,
+    InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, ModelProvider,
+    OpenAiChatProvider, ProposedToolCall, Session, SessionStore, SqliteDb, SqliteSessionStore,
+    ToolSpec,
 };
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, FinishedTurn, Item, OpaqueBlock,
-    TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
+    ApprovalDecision, ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome,
+    ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::json;
 
@@ -351,228 +352,6 @@ fn requested(request: &ApprovalRequest) -> JournalEntry {
 }
 
 #[test]
-fn snapshot_replays_card_transitions_and_multiple_turns() {
-    let session = session("session");
-    let request = approval("first", "approval", "tool-1", "call");
-    let abandoned = approval("second", "abandoned", "tool-2", "call");
-    let error = ErrorInfo {
-        code: "network".into(),
-        message: "connection lost".into(),
-        recoverable: true,
-        params: Default::default(),
-    };
-    let entries = records([
-        start("first", "user-1", "hello"),
-        assistant("first", "assistant-1", "I can help", vec![]),
-        propose("first", "tool-1", "call", "write"),
-        prepared(&request),
-        requested(&request),
-        JournalEntry::ApprovalResolved {
-            turn_id: "first".into(),
-            approval_id: "old".into(),
-            item_id: "tool-1".into(),
-            decision: ApprovalDecision::AllowOnce,
-        },
-        JournalEntry::ApprovalResolved {
-            turn_id: "first".into(),
-            approval_id: request.approval_id.clone(),
-            item_id: "tool-1".into(),
-            decision: ApprovalDecision::AllowOnce,
-        },
-        JournalEntry::ToolExecutionStarted {
-            turn_id: "first".into(),
-            item_id: "tool-1".into(),
-        },
-        JournalEntry::ErrorRecorded {
-            turn_id: "first".into(),
-            item_id: None,
-            error: error.clone(),
-        },
-        finish_tool("first", "tool-1", succeeded()),
-        finish_turn("first", TurnOutcome::Completed),
-        start("second", "user-2", "again"),
-        propose("second", "tool-2", "call", "write"),
-        prepared(&abandoned),
-        requested(&abandoned),
-        JournalEntry::ErrorRecorded {
-            turn_id: "second".into(),
-            item_id: Some("error-2".into()),
-            error: error.clone(),
-        },
-        finish_turn("second", TurnOutcome::Failed),
-    ]);
-    let at = |count| project_snapshot(&session, &entries[..count]).unwrap();
-    let idle = at(0);
-    assert_eq!(idle.active_turn, None);
-    assert_eq!(idle.last_turn, None);
-    assert_eq!(idle.pending_approval, None);
-    assert_eq!((idle.last_event_seq, idle.stream_epoch), (0, 0));
-
-    assert_eq!(
-        at(3).items,
-        [
-            Item::UserMessage {
-                id: "user-1".into(),
-                text: "hello".into()
-            },
-            Item::AssistantMessage {
-                id: "assistant-1".into(),
-                text: "I can help".into(),
-                opaque_blocks: vec![]
-            },
-            Item::ToolCall {
-                id: "tool-1".into(),
-                tool_call_id: "call".into(),
-                tool_name: "write".into(),
-                preview: None,
-                status: ToolCallStatus::Pending,
-            },
-        ]
-    );
-    let card = |status| Item::ToolCall {
-        id: "tool-1".into(),
-        tool_call_id: "call".into(),
-        tool_name: "write".into(),
-        preview: Some(request.preview.clone()),
-        status,
-    };
-    let first_turn = |phase| {
-        Some(ActiveTurn {
-            id: "first".into(),
-            phase,
-        })
-    };
-    assert_eq!(at(4).active_turn, first_turn(TurnPhase::Preparing));
-    assert_eq!(at(4).pending_approval, None);
-    assert_eq!(at(4).items[2], card(ToolCallStatus::Pending));
-    let awaiting = at(5);
-    assert_eq!(
-        awaiting.active_turn,
-        first_turn(TurnPhase::AwaitingApproval)
-    );
-    assert_eq!(awaiting.pending_approval.as_ref(), Some(&request));
-    assert_eq!(awaiting.items[2], card(ToolCallStatus::AwaitingApproval));
-    assert_eq!(at(6).pending_approval.as_ref(), Some(&request));
-    let resolved = at(7);
-    assert_eq!(resolved.active_turn, first_turn(TurnPhase::Preparing));
-    assert_eq!(resolved.pending_approval, None);
-    assert_eq!(resolved.items, awaiting.items);
-
-    let running = at(8);
-    assert_eq!(running.active_turn, first_turn(TurnPhase::RunningTool));
-    assert_eq!(running.pending_approval, None);
-    assert_eq!(running.items[2], card(ToolCallStatus::Running));
-    assert_eq!(at(9).items, running.items);
-    assert_eq!(at(10).active_turn, first_turn(TurnPhase::Preparing));
-    let completed = at(11);
-    assert_eq!(completed.active_turn, None);
-    assert_eq!(
-        completed.last_turn,
-        Some(FinishedTurn {
-            id: "first".into(),
-            outcome: TurnOutcome::Completed,
-        })
-    );
-    assert_eq!(
-        completed.items[2],
-        card(ToolCallStatus::Finished {
-            outcome: succeeded()
-        })
-    );
-    assert_eq!(completed.items.len(), 3);
-    assert_eq!(
-        at(12).active_turn,
-        Some(ActiveTurn {
-            id: "second".into(),
-            phase: TurnPhase::Preparing,
-        })
-    );
-    for count in 12..entries.len() {
-        assert_eq!(at(count).last_turn, completed.last_turn);
-    }
-    assert_eq!(at(15).pending_approval, Some(abandoned));
-
-    let failed = at(entries.len());
-    assert_eq!(failed.active_turn, None);
-    assert_eq!(
-        failed.last_turn,
-        Some(FinishedTurn {
-            id: "second".into(),
-            outcome: TurnOutcome::Failed,
-        })
-    );
-    assert_eq!(failed.pending_approval, None);
-    assert_eq!(failed.items.len(), 6);
-    assert_eq!(failed.items[..3], completed.items);
-    assert_eq!(
-        failed.items[5],
-        Item::ErrorNotice {
-            id: "error-2".into(),
-            error
-        }
-    );
-}
-
-#[test]
-fn snapshot_ignores_stale_turn_finish_and_approval_records() {
-    let session = session("session");
-    let pending = approval("second", "approval", "tool", "call");
-    let entries = records([
-        start("first", "user-1", "hello"),
-        finish_turn("first", TurnOutcome::Completed),
-        start("second", "user-2", "again"),
-        propose("second", "tool", "call", "write"),
-        prepared(&pending),
-        requested(&pending),
-        finish_turn("first", TurnOutcome::Failed),
-        requested(&approval("first", "stale", "tool-1", "call")),
-        prepared(&approval("first", "stale", "tool-1", "call")),
-        JournalEntry::ToolExecutionStarted {
-            turn_id: "first".into(),
-            item_id: "tool-1".into(),
-        },
-        JournalEntry::ApprovalResolved {
-            turn_id: "first".into(),
-            approval_id: pending.approval_id,
-            item_id: "tool-1".into(),
-            decision: ApprovalDecision::AllowOnce,
-        },
-    ]);
-    let awaiting = project_snapshot(&session, &entries[..6]).unwrap();
-    for count in 7..=entries.len() {
-        assert_eq!(
-            project_snapshot(&session, &entries[..count]).unwrap(),
-            awaiting
-        );
-    }
-}
-
-#[test]
-fn snapshot_creates_finished_card_for_a_validation_failure_without_preview() {
-    let outcome = ToolCallOutcome::Failed {
-        code: "invalid_arguments".into(),
-        message: "expected path".into(),
-    };
-    let journal = records([
-        start("turn", "user", "hello"),
-        propose("turn", "tool", "call", "read"),
-        finish_tool("turn", "tool", outcome.clone()),
-    ]);
-    assert_eq!(
-        project_snapshot(&session("session"), &journal)
-            .unwrap()
-            .items[1],
-        Item::ToolCall {
-            id: "tool".into(),
-            tool_call_id: "call".into(),
-            tool_name: "read".into(),
-            preview: None,
-            status: ToolCallStatus::Finished { outcome },
-        }
-    );
-}
-
-#[test]
 fn approval_and_preparation_entries_round_trip_as_separate_facts() {
     let request = approval("turn", "approval", "tool", "call");
     for (entry, expected) in [
@@ -599,9 +378,12 @@ fn approval_and_preparation_entries_round_trip_as_separate_facts() {
     }
 }
 
-#[test]
-fn snapshot_rejects_missing_or_duplicate_tool_preparation() {
-    let session = session("session");
+#[tokio::test]
+async fn mounting_rejects_missing_or_duplicate_tool_preparation() {
+    let provider = Arc::new(OpenAiChatProvider::new(Default::default()).unwrap());
+    let store = Arc::new(InMemorySessionStore::new());
+    let handle =
+        Harness::builder(provider.clone(), store.clone()).spawn(&tokio::runtime::Handle::current());
     let request = approval("turn", "approval", "tool", "call");
     let proposal = propose("turn", "tool", "call", "write");
     let started = JournalEntry::ToolExecutionStarted {
@@ -616,16 +398,30 @@ fn snapshot_rejects_missing_or_duplicate_tool_preparation() {
         vec![proposal.clone(), started],
         vec![proposal.clone(), prepared(&request), prepared(&request)],
     ];
-    for entries in cases {
-        let journal = records([start("turn", "user", "hello")].into_iter().chain(entries));
+    for (index, entries) in cases.into_iter().enumerate() {
+        let mut session = session(&format!("invalid-{index}"));
+        session.provider = provider.provider_name().into();
+        store.create_session(session.clone()).await.unwrap();
+        let journal = store
+            .append_entries(
+                &session.id,
+                [start("turn", "user", "hello")]
+                    .into_iter()
+                    .chain(entries)
+                    .collect(),
+            )
+            .await
+            .unwrap();
         assert!(
             matches!(
-                project_snapshot(&session, &journal),
+                handle.subscribe(&session.id).await,
                 Err(CoreError::InvalidHistory(_))
             ),
             "{journal:?}"
         );
+        assert_eq!(store.load_journal(&session.id).await.unwrap(), journal);
     }
+    handle.shutdown().await.unwrap();
 }
 
 #[test]

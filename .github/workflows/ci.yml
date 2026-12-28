@@ -47,3 +47,23 @@ jobs:
             echo "Error: crate roots must use private mod + root pub use"
             exit 1
           fi
+
+      - name: Forbid inline cfg(test) code in production files
+        run: |
+          python3 -c '
+          import pathlib, re, sys
+          bad = []
+          for p in sorted(pathlib.Path("crates").glob("*/src/**/*.rs")):
+              if p.name == "tests.rs":
+                  continue
+              lines = p.read_text().splitlines()
+              for i, line in enumerate(lines):
+                  if re.search(r"#\[cfg\([^)]*\btest\b", line):
+                      nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                      if nxt != "mod tests;":
+                          bad.append(f"{p}:{i+1}: {line.strip()} -> {nxt}")
+          if bad:
+              print("Error: production files may only use #[cfg(test)] on `mod tests;`:", file=sys.stderr)
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          '

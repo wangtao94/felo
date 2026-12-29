@@ -7,11 +7,11 @@ use std::{
 
 use async_trait::async_trait;
 use felo_core::{
-    ChatMessage, CoreError, EventReceiver, EventRecvError, Harness, HarnessHandle,
-    InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
-    SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext,
-    ToolError, ToolSpec,
+    ChatMessage, CoreError, EventReceiver, EventRecvError, Harness, InMemorySessionStore,
+    JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
+    PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, SqliteDb,
+    SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
+    ToolSpec,
 };
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, Event, EventEnvelope,
@@ -114,7 +114,7 @@ impl SessionStore for PanicOnUsageStore {
         id: &SessionId,
         entries: Vec<JournalEntry>,
     ) -> Result<Vec<JournalRecord>, CoreError> {
-        // 流生产者和回合任务通过通道隔离，使用用量事件在消费流的任务内注入 panic。
+        // The channel separates the stream producer from the turn task. Use a usage event to inject a panic in the consumer.
         assert!(
             !entries
                 .iter()
@@ -187,7 +187,7 @@ impl Tool for TestTool {
 }
 
 struct Fixture<S = InMemorySessionStore> {
-    handle: HarnessHandle,
+    handle: Harness,
     store: Arc<S>,
     model_call_rx: mpsc::UnboundedReceiver<ModelCall>,
 }
@@ -703,7 +703,7 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
             outcome: TurnOutcome::Completed
         }
     ));
-    // 同一已挂载会话继续启动新 Turn，不换代且 event_seq 持续单调递增。
+    // A new turn in the same mounted session keeps the epoch and continues increasing event_seq.
     fixture.resubmit(&running, "second").await;
     end_stream(fixture.model_call("running", "second").await.stream());
     let second_turn = turn_events(&mut running_events).await;
@@ -1519,7 +1519,7 @@ async fn shutdown_drains_requests_and_all_callers_wait_for_every_turn() {
     let mut first = std::pin::pin!(handle.shutdown());
     let mut queued_shutdown = std::pin::pin!(handle.shutdown());
     let mut queued_list = std::pin::pin!(handle.list_sessions());
-    // 单线程执行器在这三次轮询间不会运行 Actor，三个请求按序入队。
+    // The single-threaded executor leaves the actor idle between these polls, so all three requests queue in order.
     assert_pending(first.as_mut()).await;
     assert_pending(queued_shutdown.as_mut()).await;
     assert_pending(queued_list.as_mut()).await;

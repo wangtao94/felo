@@ -9,6 +9,11 @@ use std::{
 use felo_protocol::{
     Command, EventEnvelope, SessionId, SessionSnapshot, ToolCallOutcome, TurnId, TurnOutcome,
 };
+/// Error receiving a session event from an [`EventReceiver`].
+///
+/// [`EventRecvError::Closed`] means the session event broadcast closed, for example
+/// during session fault isolation or harness shutdown. [`CoreError::HarnessClosed`]
+/// indicates closure of the harness control channel.
 pub use tokio::sync::broadcast::error::RecvError as EventRecvError;
 use tokio::{
     runtime::Handle,
@@ -32,7 +37,7 @@ const EVENT_CAPACITY: usize = 64;
 const MAX_IDLE_RUNTIMES: usize = 16;
 
 /// Background actor with exclusive ownership of session turn slots.
-pub struct Harness {
+struct HarnessActor {
     provider: Arc<dyn ModelProvider>,
     store: Arc<dyn SessionStore>,
     approval_gate: Arc<dyn ApprovalGate>,
@@ -59,14 +64,22 @@ pub struct HarnessBuilder {
     max_steps: usize,
 }
 
-/// Cloneable handle for submitting session requests and commands to the background actor.
+/// Cloneable control handle to a shared multi-session harness.
+///
+/// Cloning this handle shares the same background actor. Calling
+/// [`shutdown`](Self::shutdown) on any clone shuts down the entire harness.
+/// Dropping the last clone initiates asynchronous cleanup without waiting.
+/// Await [`shutdown()`](Self::shutdown) to wait for cleanup to finish.
 #[derive(Clone)]
-pub struct HarnessHandle {
+pub struct Harness {
     request_tx: mpsc::Sender<ActorRequest>,
     shutdown_done_rx: watch::Receiver<bool>,
 }
 
-/// Receives events after the snapshot's watermark. Resubscribe for a fresh snapshot if the receiver lags.
+/// Receives session events after the snapshot's watermark.
+///
+/// Resubscribe for a fresh snapshot if the receiver lags. See [`EventRecvError`]
+/// for the meaning of a closed session broadcast.
 pub type EventReceiver = broadcast::Receiver<EventEnvelope>;
 
 type Reply<T> = oneshot::Sender<Result<T, CoreError>>;
@@ -188,7 +201,7 @@ impl HarnessBuilder {
         self
     }
 
-    pub fn spawn(self, rt: &Handle) -> HarnessHandle {
+    pub fn spawn(self, rt: &Handle) -> Harness {
         let mut runner = TurnRunner::new(
             self.provider.clone(),
             self.store.clone(),
@@ -204,7 +217,7 @@ impl HarnessBuilder {
         let (request_tx, request_rx) = mpsc::channel(REQUEST_CAPACITY);
         let (turn_event_tx, turn_event_rx) = mpsc::unbounded_channel();
         let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
-        let harness = Harness {
+        let actor = HarnessActor {
             provider: self.provider,
             store: self.store,
             approval_gate: self.approval_gate,
@@ -218,15 +231,31 @@ impl HarnessBuilder {
             turn_event_tx,
             shutdown_done_tx,
         };
-        rt.spawn(harness.run(request_rx, turn_event_rx));
-        HarnessHandle {
+        rt.spawn(actor.run(request_rx, turn_event_rx));
+        Harness {
             request_tx,
             shutdown_done_rx,
         }
     }
 }
 
-impl HarnessHandle {
+impl Harness {
+    pub fn builder(
+        provider: Arc<dyn ModelProvider>,
+        store: Arc<dyn SessionStore>,
+    ) -> HarnessBuilder {
+        HarnessBuilder {
+            provider,
+            store,
+            context_builder: Arc::new(FullHistoryContextBuilder),
+            approval_gate: Arc::new(InteractiveApprovalGate::new()),
+            tools: Arc::new(StaticToolProvider::new()),
+            system_prompt: None,
+            global_instruction_file: None,
+            max_steps: DEFAULT_MAX_STEPS,
+        }
+    }
+
     pub async fn create_session(
         &self,
         workspace_path: impl Into<String>,
@@ -288,23 +317,7 @@ impl HarnessHandle {
     }
 }
 
-impl Harness {
-    pub fn builder(
-        provider: Arc<dyn ModelProvider>,
-        store: Arc<dyn SessionStore>,
-    ) -> HarnessBuilder {
-        HarnessBuilder {
-            provider,
-            store,
-            context_builder: Arc::new(FullHistoryContextBuilder),
-            approval_gate: Arc::new(InteractiveApprovalGate::new()),
-            tools: Arc::new(StaticToolProvider::new()),
-            system_prompt: None,
-            global_instruction_file: None,
-            max_steps: DEFAULT_MAX_STEPS,
-        }
-    }
-
+impl HarnessActor {
     async fn run(
         mut self,
         mut request_rx: mpsc::Receiver<ActorRequest>,

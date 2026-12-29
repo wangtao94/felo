@@ -129,6 +129,8 @@ impl TokenUsage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpaqueBlock {
+    /// Identifies the wire-protocol adapter that owns this continuation block.
+    /// `ModelRequest::provider` instead names the configured endpoint route.
     pub provider: String,
     pub schema_version: u32,
     pub data: Value,

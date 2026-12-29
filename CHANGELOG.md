@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Breaking (`felo-core`)**: Renamed `HarnessHandle` to `Harness` (now the public, cloneable control handle with `Harness::builder(...)`) and made the background actor private as `HarnessActor`.
+- **Breaking (`felo-core`)**: Renamed `YoloApproveGate` to `YoloApprovalGate` to align with `ApprovalGate` and `InteractiveApprovalGate`.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added

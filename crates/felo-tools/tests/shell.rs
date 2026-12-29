@@ -532,7 +532,7 @@ mod unix {
     "#;
 
     fn prepare_reaping() {
-        // Linux 容器的 PID 1 可能不回收孤儿，测试进程接管并按 PID 回收测试后代。
+        // PID 1 in a Linux container may leave orphans unreaped. The test process adopts and reaps test descendants by PID.
         #[cfg(target_os = "linux")]
         {
             static INSTALL: std::sync::Once = std::sync::Once::new();

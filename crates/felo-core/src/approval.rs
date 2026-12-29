@@ -209,9 +209,9 @@ impl ApprovalGate for InteractiveApprovalGate {
     }
 }
 
-pub struct YoloApproveGate;
+pub struct YoloApprovalGate;
 
-impl ApprovalGate for YoloApproveGate {
+impl ApprovalGate for YoloApprovalGate {
     fn request(&self, _request: ApprovalRequest) -> Result<PendingApproval, CoreError> {
         Ok(PendingApproval::immediate(ApprovalDecision::AllowOnce))
     }

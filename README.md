@@ -61,7 +61,7 @@ felo/
 | :--- | :--- |
 | **`felo`** | Single-dependency entry point for external Rust apps with `tools` and `providers` enabled by default. |
 | **`felo-protocol`** | Zero-runtime-dependency, JSON-friendly messages separating UI/transport from engine state. |
-| **`felo-core`** | Multi-session `Harness` actor (`HarnessHandle`), single-active-turn state machine, 5 thin capability traits (`ModelProvider`, `ToolProvider`, `ApprovalGate`, `SessionStore`, `ContextBuilder`). |
+| **`felo-core`** | Multi-session `Harness` handle and private `HarnessActor`, single-active-turn state machine, 5 thin capability traits (`ModelProvider`, `ToolProvider`, `ApprovalGate`, `SessionStore`, `ContextBuilder`). |
 | **`felo-providers`** | OpenAI Chat Completions and Anthropic Messages adapters that implement `ModelProvider` and own the HTTP/SSE transport. |
 | **`felo-tools`** | `read`, `glob`, `grep`, `edit`, `write`, and foreground `shell` isolated via dependency inversion. |
 | **`felo-cli`** | Thin reference terminal client demonstrating how to wire and drive `felo`. |
@@ -113,16 +113,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::new(ShellTool::default()),
     ];
 
-    let handle = Harness::builder(provider, Arc::new(InMemorySessionStore::new()))
+    let harness = Harness::builder(provider, Arc::new(InMemorySessionStore::new()))
         .tools(Arc::new(StaticToolProvider::from_tools(tools)))
         .approval_gate(Arc::new(InteractiveApprovalGate::new()))
         .system_prompt("Inspect the workspace, make minimal edits, and verify with tests.")
         .spawn(&tokio::runtime::Handle::current());
 
-    let session = handle.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
-    let (_snapshot, mut events) = handle.subscribe(&session.id).await?;
+    let session = harness.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
+    let (_snapshot, mut events) = harness.subscribe(&session.id).await?;
 
-    handle
+    harness
         .send(Command::Submit {
             command_id: CommandId::new("cmd-1"),
             session_id: session.id.clone(),
@@ -143,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             },
             Err(EventRecvError::Lagged(skipped)) => {
                 eprintln!("Missed {skipped} events. Resubscribing.");
-                let (snapshot, receiver) = handle.subscribe(&session.id).await?;
+                let (snapshot, receiver) = harness.subscribe(&session.id).await?;
                 events = receiver;
                 if snapshot.active_turn.is_none() && snapshot.last_turn.is_some() {
                     break;
@@ -154,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         if let Some(request) = pending_approval {
-            handle
+            harness
                 .send(Command::ResolveApproval {
                     command_id: CommandId::new(format!("resolve-{}", request.approval_id)),
                     approval_id: request.approval_id,
@@ -164,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    handle.shutdown().await?;
+    harness.shutdown().await?;
     Ok(())
 }
 ```

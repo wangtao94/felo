@@ -61,7 +61,7 @@ felo/
 | :--- | :--- |
 | **`felo`** | 外部 Rust 项目的统一依赖入口，默认启用 `tools` 和 `providers` 特性。 |
 | **`felo-protocol`** | 零运行时依赖、纯 JSON 友好消息契约，隔离引擎状态与任何前端或传输壳。 |
-| **`felo-core`** | 多会话 `Harness` Actor（`HarnessHandle`）、单会话活动 Turn 状态机，以及 5 类薄能力边界（`ModelProvider`、`ToolProvider`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）。 |
+| **`felo-core`** | 多会话 `Harness` 句柄与私有 `HarnessActor`、单会话活动 Turn 状态机，以及 5 类薄能力边界（`ModelProvider`、`ToolProvider`、`ApprovalGate`、`SessionStore`、`ContextBuilder`）。 |
 | **`felo-providers`** | 实现 `ModelProvider`，负责 OpenAI Chat Completions 和 Anthropic Messages 的 HTTP/SSE 传输与协议转换。 |
 | **`felo-tools`** | 内置 `read`、`glob`、`grep`、`edit`、`write` 与前景 `shell`，通过依赖倒置与内核隔离。 |
 | **`felo-cli`** | 极薄终端参考壳，既是开箱体验入口，也是外部嵌入的装配范例。 |
@@ -113,16 +113,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Arc::new(ShellTool::default()),
     ];
 
-    let handle = Harness::builder(provider, Arc::new(InMemorySessionStore::new()))
+    let harness = Harness::builder(provider, Arc::new(InMemorySessionStore::new()))
         .tools(Arc::new(StaticToolProvider::from_tools(tools)))
         .approval_gate(Arc::new(InteractiveApprovalGate::new()))
         .system_prompt("先定位相关代码，再做最小修改并运行适当的验证。")
         .spawn(&tokio::runtime::Handle::current());
 
-    let session = handle.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
-    let (_snapshot, mut events) = handle.subscribe(&session.id).await?;
+    let session = harness.create_session(".", OpenAiChatProvider::PROVIDER_NAME, "gpt-4o").await?;
+    let (_snapshot, mut events) = harness.subscribe(&session.id).await?;
 
-    handle
+    harness
         .send(Command::Submit {
             command_id: CommandId::new("cmd-1"),
             session_id: session.id.clone(),
@@ -143,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             },
             Err(EventRecvError::Lagged(skipped)) => {
                 eprintln!("错过 {skipped} 个事件，正在重新订阅。");
-                let (snapshot, receiver) = handle.subscribe(&session.id).await?;
+                let (snapshot, receiver) = harness.subscribe(&session.id).await?;
                 events = receiver;
                 if snapshot.active_turn.is_none() && snapshot.last_turn.is_some() {
                     break;
@@ -154,7 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         if let Some(request) = pending_approval {
-            handle
+            harness
                 .send(Command::ResolveApproval {
                     command_id: CommandId::new(format!("resolve-{}", request.approval_id)),
                     approval_id: request.approval_id,
@@ -164,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    handle.shutdown().await?;
+    harness.shutdown().await?;
     Ok(())
 }
 ```

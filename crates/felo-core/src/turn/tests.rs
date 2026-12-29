@@ -22,7 +22,7 @@ use crate::{
     InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
-    YoloApproveGate,
+    YoloApprovalGate,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -565,7 +565,7 @@ async fn interactive_approval_can_resolve_on_event_across_sessions_with_the_same
 #[tokio::test]
 async fn preparing_cancellation_never_requests_a_model_stream() {
     let fixture = Fixture::new("session", []).await;
-    let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApproveGate)));
+    let runner = Arc::new(fixture.runner(TestTool::read(), Arc::new(YoloApprovalGate)));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let events = fixture
@@ -666,7 +666,7 @@ async fn simultaneous_tool_completion_and_cancellation_preserves_success() {
     let release = Arc::new(Notify::new());
     let runner = Arc::new(fixture.runner(
         TestTool::Racing(entered.clone(), release.clone()),
-        Arc::new(YoloApproveGate),
+        Arc::new(YoloApprovalGate),
     ));
     let cancel = CancellationToken::new();
     let turn = fixture.start(runner.clone(), "turn", cancel.clone());
@@ -713,7 +713,7 @@ async fn unknown_session_returns_core_error_without_events() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let missing = "missing".into();
     let result = fixture
-        .runner(TestTool::read(), Arc::new(YoloApproveGate))
+        .runner(TestTool::read(), Arc::new(YoloApprovalGate))
         .run(
             &missing,
             "turn".into(),
@@ -771,7 +771,7 @@ async fn journal_write_failures_return_the_store_error_from_run() {
             }
             Ok(())
         }));
-        let runner = Arc::new(fixture.runner(TestTool::modify(), Arc::new(YoloApproveGate)));
+        let runner = Arc::new(fixture.runner(TestTool::modify(), Arc::new(YoloApprovalGate)));
         let turn = fixture.start(runner, "turn", CancellationToken::new());
         assert!(
             matches!(timeout(DEADLINE, turn.task).await.unwrap().unwrap(),

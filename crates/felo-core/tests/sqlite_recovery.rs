@@ -9,10 +9,10 @@ use std::{
 
 use async_trait::async_trait;
 use felo_core::{
-    ChatMessage, CoreError, EventRecvError, Harness, HarnessHandle, JournalEntry, JournalRecord,
-    ModelEvent, ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall,
-    ProviderError, Session, SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider,
-    StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
+    ChatMessage, CoreError, EventRecvError, Harness, JournalEntry, JournalRecord, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
+    Session, SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool,
+    ToolAction, ToolContext, ToolError, ToolSpec,
 };
 use felo_protocol::{
     Command, Event, FinishedTurn, Item, SessionId, ToolCallOutcome, ToolCallStatus, ToolOutput,
@@ -346,7 +346,7 @@ fn harness(
     store: Arc<dyn SessionStore>,
     tool: CountingTool,
     recovered_outcome: Option<ToolCallOutcome>,
-) -> HarnessHandle {
+) -> Harness {
     let mut tools = StaticToolProvider::new();
     tools.register(Arc::new(tool));
     Harness::builder(Arc::new(TestProvider { recovered_outcome }), store)

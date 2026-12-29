@@ -126,6 +126,8 @@ async fn run(config: CliConfig) -> MainResult<ExitCode> {
             }
         }
     });
+    let tty = io::stdout().is_terminal();
+    let color = tty && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let result = CliApp {
         handle: &handle,
         input,
@@ -133,7 +135,8 @@ async fn run(config: CliConfig) -> MainResult<ExitCode> {
         out: &mut io::stdout(),
         err: &mut io::stderr(),
         yolo: config.yolo,
-        tty: io::stdout().is_terminal(),
+        tty,
+        color,
     }
     .run(target, config.prompt)
     .await;

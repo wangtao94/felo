@@ -27,7 +27,7 @@ use tokio::{
     time::{self, Interval, MissedTickBehavior},
 };
 
-use crate::render::{BlockKind, TerminalView, format_usage, terminal_text};
+use crate::render::{BlockKind, TerminalView, format_usage, paint, terminal_text};
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -113,6 +113,8 @@ pub struct CliApp<'a> {
     pub err: &'a mut (dyn Write + Send),
     pub yolo: bool,
     pub tty: bool,
+    /// Enables ANSI styling when output is a TTY.
+    pub color: bool,
 }
 
 impl CliApp<'_> {
@@ -139,15 +141,16 @@ impl CliApp<'_> {
         if resumed {
             self.resume_summary(&initial)?;
         } else if prompt.is_none() {
+            let tag = paint(self.tty && self.color, "36", "[session]");
             writeln!(
                 self.out,
-                "[session] {} ({} / {})",
+                "{tag} {} ({} / {})",
                 terminal_text(session_id.as_str()),
                 terminal_text(&initial.provider),
                 terminal_text(&initial.model),
             )?;
         }
-        TerminalView::new(self.out, self.err, self.tty).instructions(
+        TerminalView::new(self.out, self.err, self.tty, self.color).instructions(
             &initial.loaded_instructions,
             &mut seen_instructions,
             false,
@@ -170,7 +173,7 @@ impl CliApp<'_> {
         }
         let mut subscription = Some((initial, events));
         loop {
-            TerminalView::new(self.out, self.err, self.tty).prompt()?;
+            TerminalView::new(self.out, self.err, self.tty, self.color).prompt()?;
             let line = tokio::select! {
                 biased;
                 Some(()) = self.cancel.recv() => break,
@@ -198,9 +201,11 @@ impl CliApp<'_> {
     }
 
     fn resume_summary(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        let color = self.tty && self.color;
+        let tag = paint(color, "36", "[resumed]");
         writeln!(
             self.out,
-            "[resumed] {} ({} / {}) workspace: {}",
+            "{tag} {} ({} / {}) workspace: {}",
             terminal_text(snapshot.session_id.as_str()),
             terminal_text(&snapshot.provider),
             terminal_text(&snapshot.model),
@@ -227,9 +232,10 @@ impl CliApp<'_> {
                 }
             )
         }) {
+            let tag = paint(color, "31", "[warning]");
             writeln!(
                 self.out,
-                "[warning] Interrupted tool side effects were NOT replayed (InterruptedUnknown)."
+                "{tag} Interrupted tool side effects were NOT replayed (InterruptedUnknown)."
             )?;
         }
         Ok(())
@@ -250,7 +256,7 @@ impl CliApp<'_> {
             })
             .await?;
 
-        let view = TerminalView::new(self.out, self.err, self.tty);
+        let view = TerminalView::new(self.out, self.err, self.tty, self.color);
         let mut animation = time::interval(Duration::from_millis(120));
         animation.set_missed_tick_behavior(MissedTickBehavior::Delay);
         TurnLoop {

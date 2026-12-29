@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use felo_protocol::{
     ActiveTurn, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, ItemId,
-    LoadedInstruction, OpaqueBlock, SessionSnapshot, ToolCallStatus, ToolPreview, TurnId,
-    TurnOutcome, TurnPhase,
+    LoadedInstruction, OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallStatus, ToolPreview,
+    TurnId, TurnOutcome, TurnPhase,
 };
 
 use crate::{
@@ -35,6 +35,7 @@ impl SnapshotProjector {
                 pending_approval: None,
                 assistant_draft: None,
                 loaded_instructions: Vec::new(),
+                usage: TokenUsage::default(),
             },
             folded_items: HashMap::new(),
         }
@@ -208,10 +209,10 @@ impl SnapshotProjector {
             JournalEntry::TurnFinished { turn_id, outcome } => {
                 self.finish_turn(Some(turn_id), *outcome)
             }
+            JournalEntry::UsageRecorded { usage, .. } => self.snapshot.usage.accumulate(usage),
             JournalEntry::ToolCallPrepared { .. }
             | JournalEntry::ApprovalRequested { .. }
             | JournalEntry::ToolExecutionStarted { .. }
-            | JournalEntry::UsageRecorded { .. }
             | JournalEntry::ErrorRecorded { item_id: None, .. } => {}
         }
         Ok(())
@@ -297,7 +298,8 @@ impl SnapshotProjector {
                     self.add_instruction(instruction.clone());
                 }
             }
-            Event::UsageUpdated { .. } | Event::ErrorRaised { item_id: None, .. } => {}
+            Event::UsageUpdated { usage } => self.snapshot.usage.accumulate(usage),
+            Event::ErrorRaised { item_id: None, .. } => {}
         }
     }
 

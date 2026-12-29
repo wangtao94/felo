@@ -1,22 +1,24 @@
 use std::{sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use felo_core::{
-    ChatMessage, Harness, InMemorySessionStore, ModelEvent, ModelProvider, ModelRequest,
-    PreparedToolCall, ProposedToolCall, ProviderError, StaticToolProvider, StopReason, Tool,
-    ToolAction, ToolContext, ToolError, ToolSpec,
+    ChatMessage, Harness, JournalEntry, ModelEvent, ModelProvider, ModelRequest, ProposedToolCall,
+    ProviderError, SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason,
+    ToolSpec,
 };
 use felo_protocol::{
-    Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
+    Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, TurnOutcome,
 };
 use felo_providers::{OpenAiChatConfig, OpenAiChatProvider};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/echo.rs"]
+mod echo;
 #[path = "support/mock_http.rs"]
 mod mock_http;
 
+use echo::Echo;
 use mock_http::{
     DEADLINE, SSE, accept_request, assert_disconnected, next, start_chunked, write_chunk,
     write_response,
@@ -371,48 +373,8 @@ async fn cancel_disconnects_with_full_event_channel() {
     assert!(next(&mut stream).await.is_none());
 }
 
-struct Echo;
-
-#[async_trait]
-impl Tool for Echo {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "echo".into(),
-            description: "回传输入".into(),
-            input_schema: json!({"type":"object","properties":{"input":{"type":"string"}}}),
-        }
-    }
-
-    async fn prepare(
-        &self,
-        ctx: &ToolContext,
-        arguments: Value,
-        _cancel: CancellationToken,
-    ) -> Result<PreparedToolCall, ToolError> {
-        let input = arguments["input"].as_str().unwrap().to_owned();
-        Ok(PreparedToolCall::new(
-            ToolPreview {
-                summary: "回传输入".into(),
-                detail: None,
-                cwd: None,
-                file_path: None,
-            },
-            ToolAction::Read {
-                path: ctx.workspace_root.join("echo"),
-            },
-            |_| async move {
-                Ok(ToolOutput {
-                    content: input,
-                    truncated: false,
-                    original_bytes: None,
-                })
-            },
-        ))
-    }
-}
-
 #[tokio::test]
-async fn harness_sends_tool_result_back_on_next_model_step() {
+async fn harness_replays_tool_results_and_persists_usage_across_model_steps() {
     let (listener, provider) = endpoint(None).await;
     let server = tokio::spawn(async move {
         let (mut socket, _, body) = accept_request(&listener).await;
@@ -421,7 +383,18 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
             body["messages"],
             json!([{"role":"user","content":"use echo"}])
         );
-        write_response(&mut socket, "200 OK", SSE, "", &format!("{TOOL}{DONE}")).await;
+        let usage = frame(json!({
+            "choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 3}}
+        }));
+        write_response(
+            &mut socket,
+            "200 OK",
+            SSE,
+            "",
+            &format!("{TOOL}{usage}{DONE}"),
+        )
+        .await;
         let (mut socket, _, body) = accept_request(&listener).await;
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
@@ -437,19 +410,26 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
             messages[2],
             json!({"role":"tool","tool_call_id":"call_0","content":"ok"})
         );
+        let usage = frame(json!({
+            "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 4}
+        }));
         write_response(
             &mut socket,
             "200 OK",
             SSE,
             "",
-            &format!("{TEXT}{STOP}{DONE}"),
+            &format!("{TEXT}{STOP}{usage}{DONE}"),
         )
         .await;
     });
 
     let mut tools = StaticToolProvider::new();
     tools.register(Arc::new(Echo));
-    let harness = Harness::builder(Arc::new(provider), Arc::new(InMemorySessionStore::new()))
+    let data_dir = tempfile::tempdir().unwrap();
+    let path = data_dir.path().join("sessions.sqlite");
+    let store = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let provider = Arc::new(provider);
+    let harness = Harness::builder(provider.clone(), store.clone())
         .tools(Arc::new(tools))
         .spawn(&Handle::current());
     let workspace = tempfile::tempdir().unwrap();
@@ -465,7 +445,7 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
     harness
         .send(Command::Submit {
             command_id: "submit".into(),
-            session_id: session.id,
+            session_id: session.id.clone(),
             text: "use echo".into(),
         })
         .await
@@ -487,7 +467,52 @@ async fn harness_sends_tool_result_back_on_next_model_step() {
     .await
     .unwrap();
     server.await.unwrap();
+    let (live, _) = harness.subscribe(&session.id).await.unwrap();
+    assert_eq!(
+        live.usage,
+        TokenUsage {
+            input_tokens: 20,
+            output_tokens: 6,
+            cache_read_tokens: Some(3),
+            cache_write_tokens: None,
+        }
+    );
     harness.shutdown().await.unwrap();
+    drop(harness);
+    drop(store);
+
+    let reopened = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let recorded: Vec<_> = reopened
+        .load_journal(&session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record.entry {
+            JournalEntry::UsageRecorded { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            TokenUsage {
+                input_tokens: 8,
+                output_tokens: 2,
+                cache_read_tokens: Some(3),
+                cache_write_tokens: None
+            },
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 4,
+                cache_read_tokens: None,
+                cache_write_tokens: None
+            },
+        ]
+    );
+    let restarted = Harness::builder(provider, reopened).spawn(&Handle::current());
+    let (restored, _) = restarted.subscribe(&session.id).await.unwrap();
+    assert_eq!(restored.usage, live.usage);
+    restarted.shutdown().await.unwrap();
 }
 
 fn serialization_request() -> ModelRequest {
@@ -689,6 +714,30 @@ async fn text_then_trailing_usage_before_done() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn preserves_zero_and_omitted_cached_tokens_in_usage_details() {
+    for (details, cached) in [(json!({"cached_tokens": 0}), Some(0)), (json!({}), None)] {
+        let usage = frame(json!({
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "prompt_tokens_details": details}
+        }));
+        assert_eq!(
+            successful(response_events(format!("{STOP}{usage}{DONE}"), None).await),
+            [
+                ModelEvent::Usage(TokenUsage {
+                    input_tokens: 5,
+                    output_tokens: 2,
+                    cache_read_tokens: cached,
+                    cache_write_tokens: None,
+                }),
+                ModelEvent::Done {
+                    stop_reason: StopReason::EndTurn
+                },
+            ]
+        );
+    }
 }
 
 #[tokio::test]

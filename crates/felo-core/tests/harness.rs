@@ -10,7 +10,8 @@ use felo_core::{
     ChatMessage, CoreError, EventReceiver, EventRecvError, Harness, HarnessHandle,
     InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
     ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
-    StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
+    SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext,
+    ToolError, ToolSpec,
 };
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, FinishedTurn, Item,
@@ -181,9 +182,9 @@ impl Tool for TestTool {
     }
 }
 
-struct Fixture {
+struct Fixture<S = InMemorySessionStore> {
     handle: HarnessHandle,
-    store: Arc<InMemorySessionStore>,
+    store: Arc<S>,
     model_call_rx: mpsc::UnboundedReceiver<ModelCall>,
 }
 
@@ -192,10 +193,12 @@ impl Fixture {
         let store = Arc::new(InMemorySessionStore::new());
         Self::with_store(tool, store.clone(), store)
     }
+}
 
+impl<S: SessionStore> Fixture<S> {
     fn with_store(
         tool: Option<TestTool>,
-        store: Arc<InMemorySessionStore>,
+        store: Arc<S>,
         harness_store: Arc<dyn SessionStore>,
     ) -> Self {
         let (model_call_tx, model_call_rx) = mpsc::unbounded_channel();
@@ -796,6 +799,7 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
             pending_approval: None,
             assistant_draft: None,
             loaded_instructions: Vec::new(),
+            usage: TokenUsage::default(),
         }
     );
     let reconciled = fixture.store.load_journal(&session_id).await.unwrap();
@@ -1170,6 +1174,135 @@ async fn resolve_approval_unblocks_a_tool_and_ignores_repeated_or_unknown_ids() 
     );
     fixture.handle.send(allow(approval_id)).await.unwrap();
     fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_usage_accumulates_across_steps_and_survives_cancellation_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.sqlite");
+    let store = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let mut fixture = Fixture::with_store(
+        Some(TestTool {
+            cleanup_started_tx: None,
+        }),
+        store.clone(),
+        store,
+    );
+    let session = fixture.session("a").await;
+    let (initial, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(initial.usage, TokenUsage::default());
+
+    let first = TokenUsage {
+        input_tokens: 9,
+        output_tokens: 2,
+        cache_read_tokens: Some(0),
+        cache_write_tokens: None,
+    };
+    let second = TokenUsage {
+        input_tokens: 15,
+        output_tokens: 4,
+        cache_read_tokens: None,
+        cache_write_tokens: Some(3),
+    };
+    let cancelled = TokenUsage {
+        input_tokens: 6,
+        output_tokens: 1,
+        cache_read_tokens: Some(2),
+        cache_write_tokens: None,
+    };
+    fixture
+        .handle
+        .send(submit(&session, "use tool"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "use tool").await.stream();
+    stream
+        .send(Ok(ModelEvent::Usage(first.clone())))
+        .await
+        .unwrap();
+    propose_tool(stream);
+    let approval = loop {
+        if let Event::ApprovalRequested { request } = next_event(&mut events).await.payload {
+            break request;
+        }
+    };
+    fixture
+        .handle
+        .send(allow(approval.approval_id))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "use tool").await.stream();
+    stream
+        .send(Ok(ModelEvent::Usage(second.clone())))
+        .await
+        .unwrap();
+    end_stream(stream);
+    assert_eq!(
+        turn_events(&mut events).await.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
+    );
+
+    fixture
+        .handle
+        .send(submit(&session, "cancel me"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "cancel me").await.stream();
+    stream
+        .send(Ok(ModelEvent::Usage(cancelled.clone())))
+        .await
+        .unwrap();
+    let turn_id = loop {
+        let event = next_event(&mut events).await;
+        if let Event::UsageUpdated { usage } = event.payload {
+            assert_eq!(usage, cancelled);
+            break event.turn_id.unwrap();
+        }
+    };
+    fixture
+        .handle
+        .send(cancel(&session, &turn_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        turn_events(&mut events).await.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Cancelled
+        }
+    );
+    drop(stream);
+
+    let (live, _) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(
+        live.usage,
+        TokenUsage {
+            input_tokens: 30,
+            output_tokens: 7,
+            cache_read_tokens: Some(2),
+            cache_write_tokens: Some(3),
+        }
+    );
+    fixture.handle.shutdown().await.unwrap();
+    drop(fixture);
+
+    let reopened = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let recorded: Vec<_> = reopened
+        .load_journal(&session)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record.entry {
+            JournalEntry::UsageRecorded { usage, .. } => Some(usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, [first, second, cancelled]);
+    let restarted = Fixture::with_store(None, reopened.clone(), reopened);
+    let (restored, _) = restarted.handle.subscribe(&session).await.unwrap();
+    assert_eq!(restored.usage, live.usage);
+    restarted.handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

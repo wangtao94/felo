@@ -287,8 +287,10 @@ fn session_items_and_full_snapshot_roundtrip() {
     });
     let legacy: SessionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
     assert!(legacy.loaded_instructions.is_empty());
+    assert_eq!(legacy.usage, TokenUsage::default());
     snapshot["loaded_instructions"] =
         json!([{"source": "AGENTS.md", "bytes": 123, "truncated": false}]);
+    snapshot["usage"] = json!({"input_tokens": 20, "output_tokens": 7, "cache_read_tokens": 0, "cache_write_tokens": 4});
     assert_json_roundtrip::<SessionSnapshot>(snapshot);
 }
 
@@ -313,5 +315,62 @@ fn token_usage_roundtrips_with_optional_cache_counts() {
             ..usage
         },
         json!({"input_tokens": 12, "output_tokens": 3, "cache_read_tokens": 0, "cache_write_tokens": 4}),
+    );
+}
+
+#[test]
+fn token_usage_accumulates_reported_cache_counts() {
+    let mut usage = TokenUsage::default();
+    usage.accumulate(&TokenUsage::default());
+    assert_eq!(usage, TokenUsage::default());
+
+    usage.accumulate(&TokenUsage {
+        input_tokens: 6,
+        output_tokens: 1,
+        cache_read_tokens: Some(0),
+        cache_write_tokens: None,
+    });
+    assert_eq!(usage.cache_read_tokens, Some(0));
+    assert_eq!(usage.cache_write_tokens, None);
+
+    usage.accumulate(&TokenUsage {
+        input_tokens: 5,
+        output_tokens: 2,
+        cache_read_tokens: None,
+        cache_write_tokens: Some(0),
+    });
+    assert_eq!(
+        usage,
+        TokenUsage {
+            input_tokens: 11,
+            output_tokens: 3,
+            cache_read_tokens: Some(0),
+            cache_write_tokens: Some(0),
+        }
+    );
+}
+
+#[test]
+fn token_usage_accumulation_saturates_each_count() {
+    let mut usage = TokenUsage {
+        input_tokens: u64::MAX - 1,
+        output_tokens: u64::MAX - 1,
+        cache_read_tokens: Some(u64::MAX - 1),
+        cache_write_tokens: Some(1),
+    };
+    usage.accumulate(&TokenUsage {
+        input_tokens: u64::MAX,
+        output_tokens: 2,
+        cache_read_tokens: Some(2),
+        cache_write_tokens: Some(u64::MAX),
+    });
+    assert_eq!(
+        usage,
+        TokenUsage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            cache_read_tokens: Some(u64::MAX),
+            cache_write_tokens: Some(u64::MAX),
+        }
     );
 }

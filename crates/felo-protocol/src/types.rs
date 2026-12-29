@@ -82,14 +82,34 @@ pub enum ToolCallStatus {
     Finished { outcome: ToolCallOutcome },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Normalized token counts reported by a model provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
+    /// Total input tokens, including cache reads and writes.
     pub input_tokens: u64,
+    /// Total output tokens.
     pub output_tokens: u64,
+    /// Cache read subset of input tokens. `None` means unreported, while `Some(0)` means reported as zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_tokens: Option<u64>,
+    /// Cache write subset of input tokens. `None` means unreported, while `Some(0)` means reported as zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    /// Adds reported counts, saturating at `u64::MAX`.
+    pub fn accumulate(&mut self, other: &TokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        if let Some(read) = other.cache_read_tokens {
+            self.cache_read_tokens = Some(self.cache_read_tokens.unwrap_or(0).saturating_add(read));
+        }
+        if let Some(write) = other.cache_write_tokens {
+            self.cache_write_tokens =
+                Some(self.cache_write_tokens.unwrap_or(0).saturating_add(write));
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -212,6 +212,12 @@ struct FunctionDelta {
 struct Usage {
     prompt_tokens: u64,
     completion_tokens: u64,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Default)]
@@ -253,7 +259,9 @@ impl StreamAssembler for OpenAiChatAssembler {
             self.usage = Some(TokenUsage {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
-                cache_read_tokens: None,
+                cache_read_tokens: usage
+                    .prompt_tokens_details
+                    .and_then(|details| details.cached_tokens),
                 cache_write_tokens: None,
             });
         }

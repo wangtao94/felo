@@ -1,6 +1,6 @@
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, Event, FinishedTurn, Item,
-    OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ActiveTurn, ApprovalDecision, ApprovalRequest, AssistantBlock, ErrorInfo, Event, FinishedTurn,
+    Item, OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
     ToolPreview, TurnOutcome, TurnPhase,
 };
 use serde_json::json;
@@ -31,7 +31,7 @@ fn assistant(turn: &str, item: &str, text: &str, opaque_blocks: Vec<OpaqueBlock>
     JournalEntry::AssistantMessageCommitted {
         turn_id: turn.into(),
         item_id: item.into(),
-        text: text.into(),
+        blocks: vec![AssistantBlock::Text { text: text.into() }],
         opaque_blocks,
     }
 }
@@ -259,7 +259,9 @@ fn snapshot_replays_card_transitions_and_multiple_turns() {
             },
             Item::AssistantMessage {
                 id: "assistant-1".into(),
-                text: "I can help".into(),
+                blocks: vec![AssistantBlock::Text {
+                    text: "I can help".into()
+                }],
                 opaque_blocks: vec![]
             },
             Item::ToolCall {

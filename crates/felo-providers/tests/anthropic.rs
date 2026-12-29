@@ -8,7 +8,9 @@ use felo_core::{
 use felo_protocol::{
     Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, TurnOutcome,
 };
-use felo_providers::{AnthropicConfig, AnthropicProvider, OpenAiChatConfig, OpenAiChatProvider};
+use felo_providers::{
+    AnthropicConfig, AnthropicProvider, AnthropicThinking, OpenAiChatConfig, OpenAiChatProvider,
+};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, runtime::Handle, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -111,6 +113,7 @@ fn validates_configuration_and_redacts_debug() {
     assert_eq!(defaults.base_url, "https://api.anthropic.com/v1");
     assert_eq!(defaults.anthropic_version, "2023-06-01");
     assert_eq!(defaults.max_tokens, 8192);
+    assert_eq!(defaults.thinking, None);
     assert_eq!(defaults.connect_timeout.as_secs(), 15);
     assert_eq!(defaults.read_timeout.as_secs(), 60);
 
@@ -166,6 +169,64 @@ fn validates_configuration_and_redacts_debug() {
     .unwrap_err();
     assert!(matches!(error, ProviderError::Auth(_)));
     assert!(!error.to_string().contains(KEY));
+}
+
+#[test]
+fn thinking_budget_must_be_at_least_1024_and_below_max_tokens() {
+    for budget_tokens in [0, 1023, 2048, 2049] {
+        let error = AnthropicProvider::new(AnthropicConfig {
+            max_tokens: 2048,
+            thinking: Some(AnthropicThinking::Budget { budget_tokens }),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::Protocol(message) if message.contains("budget_tokens"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn sends_budget_and_adaptive_thinking_modes() {
+    for (thinking, expected) in [
+        (
+            AnthropicThinking::Budget {
+                budget_tokens: 1024,
+            },
+            json!({"type": "enabled", "budget_tokens": 1024}),
+        ),
+        (AnthropicThinking::Adaptive, json!({"type": "adaptive"})),
+    ] {
+        let listener = listener().await;
+        let config = AnthropicConfig {
+            base_url: base_url(&listener),
+            max_tokens: 2048,
+            thinking: Some(thinking.clone()),
+            ..Default::default()
+        };
+        assert!(format!("{config:?}").contains(&format!("thinking: Some({thinking:?})")));
+        let provider = AnthropicProvider::new(config).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _, body) = accept_request(&listener).await;
+            assert_eq!(body["thinking"], expected);
+            write_response(&mut socket, "200 OK", SSE, "", &end("end_turn")).await;
+        });
+
+        let events = collect(
+            provider
+                .stream(request(), CancellationToken::new())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            events,
+            [ModelEvent::Done {
+                stop_reason: StopReason::EndTurn
+            }]
+        );
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -439,6 +500,9 @@ async fn replays_thinking_and_multiple_tool_calls_and_groups_results() {
     let token = CancellationToken::new();
     let events = collect(provider.stream(request(), token.clone()).await.unwrap()).await;
     let [
+        ModelEvent::ThinkingRedacted,
+        ModelEvent::ThinkingDelta(initial_thought),
+        ModelEvent::ThinkingDelta(thought_delta),
         ModelEvent::TextDelta(text),
         ModelEvent::OpaqueBlock(first),
         ModelEvent::OpaqueBlock(second),
@@ -452,11 +516,14 @@ async fn replays_thinking_and_multiple_tool_calls_and_groups_results() {
     else {
         panic!("unexpected event batch: {events:?}");
     };
+    assert_eq!(initial_thought, "initial");
+    assert_eq!(thought_delta, " thought");
     for block in [first, second] {
         assert_eq!(block.provider, AnthropicProvider::PROVIDER_NAME);
         assert_eq!(block.schema_version, 1);
     }
     assert_eq!(first.data, expected_thinking);
+    assert_eq!(second.data["type"], "redacted_thinking");
     let foreign = OpaqueBlock {
         provider: "openai_chat".into(),
         ..first.clone()

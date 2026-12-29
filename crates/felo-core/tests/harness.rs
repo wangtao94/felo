@@ -14,9 +14,9 @@ use felo_core::{
     ToolError, ToolSpec,
 };
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalId, Command, Event, EventEnvelope, FinishedTurn, Item,
-    SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
-    ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, Event, EventEnvelope,
+    FinishedTurn, Item, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus,
+    ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -26,6 +26,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+
+fn text_block(text: &str) -> AssistantBlock {
+    AssistantBlock::Text { text: text.into() }
+}
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
@@ -460,7 +464,7 @@ async fn midstream_subscriptions_join_the_draft_and_discard_it_on_cancel() {
     let (mid, mut mid_events) = fixture.handle.subscribe(&session).await.unwrap();
     let draft = mid.assistant_draft.unwrap();
     assert_eq!(&draft.item_id, item_id);
-    assert_eq!(draft.text, "first");
+    assert_eq!(draft.blocks, [text_block("first")]);
     assert_eq!(mid.active_turn.unwrap().phase, TurnPhase::Streaming);
     assert_eq!((mid.stream_epoch, mid.last_event_seq), (1, first.event_seq));
     stream
@@ -477,7 +481,10 @@ async fn midstream_subscriptions_join_the_draft_and_discard_it_on_cancel() {
         }
     );
     let (joined, _) = fixture.handle.subscribe(&session).await.unwrap();
-    assert_eq!(joined.assistant_draft.unwrap().text, "first second");
+    assert_eq!(
+        joined.assistant_draft.unwrap().blocks,
+        [text_block("first second")]
+    );
 
     fixture
         .handle
@@ -550,8 +557,10 @@ async fn racing_subscriptions_each_receive_the_suffix_above_the_snapshot_waterma
             snapshot
                 .assistant_draft
                 .as_ref()
-                .map_or("", |draft| &draft.text),
-            expected_prefix
+                .map_or(&[][..], |draft| draft.blocks.as_slice()),
+            (!expected_prefix.is_empty())
+                .then(|| text_block(&expected_prefix))
+                .as_slice()
         );
         assert_eq!(turn_events(&mut receiver).await, suffix);
     }
@@ -597,13 +606,16 @@ async fn lagged_receiver_resubscribes_with_a_current_snapshot() {
     assert!(matches!(slow.recv().await, Err(EventRecvError::Lagged(skipped)) if skipped > 0));
     let (snapshot, mut resumed) = fixture.handle.subscribe(&session).await.unwrap();
     assert_eq!(snapshot.stream_epoch, 1);
-    assert_eq!(snapshot.assistant_draft.unwrap().text, "x".repeat(128));
+    assert_eq!(
+        snapshot.assistant_draft.unwrap().blocks,
+        [text_block(&"x".repeat(128))]
+    );
     end_stream(stream);
     let tail = turn_events(&mut resumed).await;
     assert_eq!(tail[0].event_seq, snapshot.last_event_seq + 1);
     assert_eq!(tail, turn_events(&mut fast).await);
     assert!(
-        matches!(&tail[0].payload, Event::AssistantMessageCommitted { text, .. } if text == &"x".repeat(128))
+        matches!(&tail[0].payload, Event::AssistantMessageCommitted { blocks, .. } if blocks == &[text_block(&"x".repeat(128))])
     );
     fixture.handle.shutdown().await.unwrap();
     assert_eq!(resumed.recv().await, Err(EventRecvError::Closed));
@@ -746,7 +758,10 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
         (1, delta.event_seq)
     );
     assert_eq!(live.active_turn.unwrap().phase, TurnPhase::Streaming);
-    assert_eq!(live.assistant_draft.unwrap().text, "partial");
+    assert_eq!(
+        live.assistant_draft.unwrap().blocks,
+        [text_block("partial")]
+    );
 
     let before_panic = fixture.store.load_journal(&session_id).await.unwrap();
     assert_eq!(before_panic.len(), 1);
@@ -838,9 +853,9 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
             Event::TurnStarted { .. },
             Event::TurnPhaseChanged { phase: TurnPhase::Streaming },
             Event::TextDelta { delta, .. },
-            Event::AssistantMessageCommitted { text, .. },
+            Event::AssistantMessageCommitted { blocks, .. },
             Event::TurnFinished { outcome: TurnOutcome::Completed },
-        ] if delta == "complete" && text == "complete"
+        ] if delta == "complete" && blocks == &[text_block("complete")]
     ));
     let (finished, _) = fixture.handle.subscribe(&session_id).await.unwrap();
     assert_eq!(
@@ -1576,4 +1591,151 @@ async fn shutdown_drains_requests_and_all_callers_wait_for_every_turn() {
         Err(CoreError::HarnessClosed)
     ));
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_reloads_the_same_ordered_assistant_blocks_as_live_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.sqlite");
+    let store = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let mut fixture = Fixture::with_store(None, store.clone(), store);
+    let session = fixture.session("a").await;
+    let (_, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&session, "think"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "think").await.stream();
+    for event in [
+        ModelEvent::ThinkingDelta(String::new()),
+        ModelEvent::TextDelta(String::new()),
+        ModelEvent::ThinkingDelta("first".into()),
+        ModelEvent::ThinkingDelta(" thought".into()),
+        ModelEvent::TextDelta("first".into()),
+        ModelEvent::TextDelta(" answer".into()),
+        ModelEvent::ThinkingDelta("second thought".into()),
+        ModelEvent::ThinkingRedacted,
+        ModelEvent::ThinkingRedacted,
+        ModelEvent::TextDelta("second answer".into()),
+        ModelEvent::ThinkingDelta("last thought".into()),
+    ] {
+        stream.send(Ok(event)).await.unwrap();
+    }
+
+    let mut visible_events = Vec::new();
+    let item_id = loop {
+        let event = next_event(&mut events).await.payload;
+        match &event {
+            Event::ThinkingDelta { item_id, delta } if delta == "last thought" => {
+                let item_id = item_id.clone();
+                visible_events.push(event);
+                break item_id;
+            }
+            Event::ThinkingDelta { .. }
+            | Event::ThinkingRedacted { .. }
+            | Event::TextDelta { .. } => {
+                visible_events.push(event);
+            }
+            other => assert!(matches!(
+                other,
+                Event::TurnStarted { .. } | Event::TurnPhaseChanged { .. }
+            )),
+        }
+    };
+    let thinking_delta = |delta: &str| Event::ThinkingDelta {
+        item_id: item_id.clone(),
+        delta: delta.into(),
+    };
+    let text_delta = |delta: &str| Event::TextDelta {
+        item_id: item_id.clone(),
+        delta: delta.into(),
+    };
+    assert_eq!(
+        visible_events,
+        [
+            thinking_delta("first"),
+            thinking_delta(" thought"),
+            text_delta("first"),
+            text_delta(" answer"),
+            thinking_delta("second thought"),
+            Event::ThinkingRedacted {
+                item_id: item_id.clone()
+            },
+            text_delta("second answer"),
+            thinking_delta("last thought"),
+        ]
+    );
+
+    let (streaming, _) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(streaming.items.len(), 1);
+    let draft = streaming.assistant_draft.unwrap();
+    assert_eq!(draft.item_id, item_id);
+    let thinking = |text: &str| AssistantBlock::Thinking {
+        text: text.into(),
+        duration_ms: None,
+    };
+    assert_eq!(
+        draft.blocks,
+        [
+            thinking("first thought"),
+            text_block("first answer"),
+            thinking("second thought"),
+            AssistantBlock::RedactedThinking,
+            text_block("second answer"),
+            thinking("last thought"),
+        ]
+    );
+
+    end_stream(stream);
+    let tail = turn_events(&mut events).await;
+    let [
+        Event::AssistantMessageCommitted {
+            item_id: committed_id,
+            blocks,
+            opaque_blocks,
+        },
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        },
+    ] = tail.iter().map(|event| &event.payload).collect::<Vec<_>>()[..]
+    else {
+        panic!("unexpected ending: {tail:?}");
+    };
+    assert_eq!(committed_id, &item_id);
+    assert!(opaque_blocks.is_empty());
+    let mut untimed = blocks.clone();
+    for block in &mut untimed {
+        if let AssistantBlock::Thinking { duration_ms, .. } = block {
+            assert!(duration_ms.take().is_some());
+        }
+    }
+    assert_eq!(untimed, draft.blocks);
+
+    let (live, _) = fixture.handle.subscribe(&session).await.unwrap();
+    assert_eq!(live.assistant_draft, None);
+    assert_eq!(
+        live.items[1],
+        Item::AssistantMessage {
+            id: item_id,
+            blocks: blocks.clone(),
+            opaque_blocks: vec![],
+        }
+    );
+    fixture.handle.shutdown().await.unwrap();
+    drop(fixture);
+
+    let reopened = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let journal = reopened.load_journal(&session).await.unwrap();
+    assert!(matches!(journal.as_slice(), [
+        JournalRecord { entry: JournalEntry::TurnStarted { .. }, .. },
+        JournalRecord { entry: JournalEntry::AssistantMessageCommitted { blocks: recorded, .. }, .. },
+        JournalRecord { entry: JournalEntry::TurnFinished { .. }, .. },
+    ] if recorded == blocks));
+    let restarted = Fixture::with_store(None, reopened.clone(), reopened);
+    let (mut restored, _) = restarted.handle.subscribe(&session).await.unwrap();
+    restored.stream_epoch = live.stream_epoch;
+    restored.last_event_seq = live.last_event_seq;
+    assert_eq!(restored, live);
+    restarted.handle.shutdown().await.unwrap();
 }

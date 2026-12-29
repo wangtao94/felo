@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalRequest, ErrorInfo, ItemId, LoadedInstruction, OpaqueBlock, SessionId, TokenUsage,
-    ToolCallId, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalRequest, AssistantBlock, ErrorInfo, ItemId, LoadedInstruction, OpaqueBlock, SessionId,
+    TokenUsage, ToolCallId, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,13 +24,20 @@ pub enum Event {
     TurnPhaseChanged {
         phase: TurnPhase,
     },
+    ThinkingDelta {
+        item_id: ItemId,
+        delta: String,
+    },
+    ThinkingRedacted {
+        item_id: ItemId,
+    },
     TextDelta {
         item_id: ItemId,
         delta: String,
     },
     AssistantMessageCommitted {
         item_id: ItemId,
-        text: String,
+        blocks: Vec<AssistantBlock>,
         opaque_blocks: Vec<OpaqueBlock>,
     },
     ToolCallUpdated {

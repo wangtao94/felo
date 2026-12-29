@@ -7,7 +7,7 @@ use felo_core::{
     ChatMessage, ModelEvent, ModelProvider, ModelRequest, ModelStream, ProposedToolCall,
     ProviderError, StopReason,
 };
-use felo_protocol::TokenUsage;
+use felo_protocol::{OpaqueBlock, TokenUsage};
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +18,8 @@ use crate::{
     sse::SseEvent,
     tool_result_content,
 };
+
+const OPAQUE_SCHEMA_VERSION: u32 = 1;
 
 /// Endpoint, authentication, and timeouts for connecting and reading.
 #[derive(Clone)]
@@ -132,10 +134,17 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
     if let Some(prompt) = request.system_prompt.filter(|prompt| !prompt.is_empty()) {
         messages.push(json!({"role": "system", "content": prompt}));
     }
-    messages.extend(request.messages.into_iter().map(|message| match message {
+    let last_user_idx = request
+        .messages
+        .iter()
+        .rposition(|message| matches!(message, ChatMessage::User { .. }));
+    let history = request.messages.into_iter().enumerate();
+    messages.extend(history.map(|(idx, message)| match message {
         ChatMessage::User { text } => json!({"role": "user", "content": text}),
         ChatMessage::Assistant {
-            text, tool_calls, ..
+            text,
+            tool_calls,
+            opaque_blocks,
         } => {
             let content = (!text.is_empty() || tool_calls.is_empty()).then_some(text);
             let mut message = json!({"role": "assistant", "content": content});
@@ -150,6 +159,12 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
                         })
                         .collect(),
                 );
+            }
+            if last_user_idx.is_some_and(|user_idx| idx > user_idx)
+                && let Some((field, text)) =
+                    opaque_blocks.iter().rev().find_map(continuation_reasoning)
+            {
+                message[field] = Value::String(text.to_owned());
             }
             message
         }
@@ -176,6 +191,18 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
     body
 }
 
+fn continuation_reasoning(block: &OpaqueBlock) -> Option<(&str, &str)> {
+    if block.provider != OpenAiChatProvider::PROVIDER_NAME
+        || block.schema_version != OPAQUE_SCHEMA_VERSION
+    {
+        return None;
+    }
+    let field = block.data.get("field")?.as_str()?;
+    let text = block.data.get("text")?.as_str()?;
+    (matches!(field, "reasoning_content" | "reasoning" | "reasoning_text") && !text.is_empty())
+        .then_some((field, text))
+}
+
 #[derive(Deserialize)]
 struct Chunk {
     #[serde(default)]
@@ -191,6 +218,9 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct Delta {
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
+    reasoning_text: Option<String>,
     content: Option<String>,
     tool_calls: Option<Vec<ToolDelta>>,
 }
@@ -229,6 +259,8 @@ struct PendingToolCall {
 
 #[derive(Default)]
 struct OpenAiChatAssembler {
+    reasoning_field: Option<&'static str>,
+    reasoning_text: String,
     tools: BTreeMap<u32, PendingToolCall>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
@@ -283,14 +315,26 @@ impl StreamAssembler for OpenAiChatAssembler {
                 pending.arguments.push_str(&arguments);
             }
         }
-        Ok(StreamStep::Continue(
-            delta
-                .content
+        let mut events = Vec::new();
+        if let Some((field, value)) = [
+            ("reasoning_content", delta.reasoning_content),
+            ("reasoning", delta.reasoning),
+            ("reasoning_text", delta.reasoning_text),
+        ]
+        .into_iter()
+        .find_map(|(field, value)| {
+            value
                 .filter(|text| !text.is_empty())
-                .map(ModelEvent::TextDelta)
-                .into_iter()
-                .collect(),
-        ))
+                .map(|text| (field, text))
+        }) {
+            self.reasoning_field.get_or_insert(field);
+            self.reasoning_text.push_str(&value);
+            events.push(ModelEvent::ThinkingDelta(value));
+        }
+        if let Some(content) = delta.content.filter(|text| !text.is_empty()) {
+            events.push(ModelEvent::TextDelta(content));
+        }
+        Ok(StreamStep::Continue(events))
     }
 
     fn finish(self) -> Result<Vec<ModelEvent>, ProviderError> {
@@ -336,6 +380,15 @@ impl StreamAssembler for OpenAiChatAssembler {
             Some(other) => StopReason::Other(other.into()),
         };
         events.extend(self.usage.map(ModelEvent::Usage));
+        if let Some(field) = self.reasoning_field
+            && !self.reasoning_text.is_empty()
+        {
+            events.push(ModelEvent::OpaqueBlock(OpaqueBlock {
+                provider: OpenAiChatProvider::PROVIDER_NAME.into(),
+                schema_version: OPAQUE_SCHEMA_VERSION,
+                data: json!({"field": field, "text": self.reasoning_text}),
+            }));
+        }
         events.push(ModelEvent::Done { stop_reason });
         Ok(events)
     }

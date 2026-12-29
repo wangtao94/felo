@@ -7,6 +7,21 @@ use serde_json::Value;
 
 use crate::{ApprovalId, ItemId, ToolCallId, TurnId};
 
+/// A visible block in an assistant draft or committed message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantBlock {
+    Thinking {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    RedactedThinking,
+    Text {
+        text: String,
+    },
+}
+
 /// Metadata for a loaded project instruction file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedInstruction {

@@ -7,8 +7,8 @@ use std::{
 
 use async_trait::async_trait;
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, ErrorInfo, ItemId, OpaqueBlock, SessionId, TokenUsage,
-    ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, AssistantBlock, ErrorInfo, ItemId, OpaqueBlock, SessionId,
+    TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,7 +54,7 @@ pub enum JournalEntry {
     AssistantMessageCommitted {
         turn_id: TurnId,
         item_id: ItemId,
-        text: String,
+        blocks: Vec<AssistantBlock>,
         opaque_blocks: Vec<OpaqueBlock>,
     },
     ToolCallProposed {

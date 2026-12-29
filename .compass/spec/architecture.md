@@ -27,7 +27,7 @@ felo/
 
 | 能力边界 | 最小职责 | 核心实现 | 演进方向 |
 | :--- | :--- | :--- | :--- |
-| `ModelProvider` | 声明支持的 `provider` 标识并发起流式请求，输出统一 `ModelEvent`（正文增量、完整工具调用、用量、终止原因）；协议适配器自行封装与认领 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` [M1]、`ModelProviderRouter` [M1] | `OpenAiResponsesProvider`（按需） |
+| `ModelProvider` | 声明支持的 `provider` 标识并发起流式请求，输出统一 `ModelEvent`（思考增量/脱敏占位、正文增量、完整工具调用、用量、终止原因）；协议适配器自行封装与认领 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` [M1]、`ModelProviderRouter` [M1] | `OpenAiResponsesProvider`（按需） |
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
 | `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
@@ -60,7 +60,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 任意活动阶段 ──(可结算错误)──→ 清理并落盘 ────────────────────────────→ TurnFinished(Failed)    ──→ [Session 空闲]
 ```
 
-- **对象归属分离**：`SessionSnapshot` 区分 `active_turn: Option<ActiveTurn>`、`last_turn: Option<FinishedTurn>`、`pending_approval: Option<ApprovalRequest>` 与 `assistant_draft: Option<AssistantDraft>`；通过类型分离 `TurnPhase` 与 `TurnOutcome`，由投影维护跨字段一致性。
+- **对象归属分离**：`SessionSnapshot` 区分 `active_turn: Option<ActiveTurn>`、`last_turn: Option<FinishedTurn>`、`pending_approval: Option<ApprovalRequest>` 与 `assistant_draft: Option<AssistantDraft>`；通过类型分离 `TurnPhase` 与 `TurnOutcome`，由投影维护跨字段一致性。`AssistantDraft` 与 `Item::AssistantMessage` 共用有序 `blocks: Vec<AssistantBlock>`（`Thinking { text, duration_ms }` / `RedactedThinking` / `Text`），单步内无 `start/end` 流式生命周期，按相邻同类型自动合并并由单调时钟记录可见思考耗时。
 - **工具调用完整性与配对**：
   - 流解码器须组装出完整工具调用与合法 JSON 后才触发 `prepare` 与审批；仅在 `EndTurn`（无工具）或 `ToolUse`（有工具且批内 `ToolCallId` 非空唯一）时提交本模型步。
   - 提案、准备、审批与执行记录以 `ItemId` 关联；`ToolCallId` 仅用于模型协议配对且可跨步复用。上下文投影校验提案与结果一一配对，快照投影校验活动 Turn 前置事实完整性。
@@ -79,7 +79,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 无论未来前端技术栈如何，均遵循同一桥接约束：
 
 - **所有权隔离**：`Harness` 独占业务状态与异步 I/O；前端仅维护只读视图投影 `SessionView`。
-- **双优先级与合批**：密集 `TextDelta` 按 `item_id` 合批刷新（不破坏水位与终态顺序）；`Cancel` 及 `ApprovalRequested` / `TurnFinished` 不受渲染积压阻塞；慢消费者 `Lagged` 时直接从 `SessionSnapshot` 重同步。
+- **双优先级与合批**：密集 `TextDelta` / `ThinkingDelta` 按 `item_id` 合批刷新（不破坏水位与终态顺序）；`Cancel` 及 `ApprovalRequested` / `TurnFinished` 不受渲染积压阻塞；慢消费者 `Lagged` 时直接从 `SessionSnapshot` 重同步。
 - **生命周期解耦**：关窗/切会话仅结束订阅；显式停止或应用退出由 `Harness` 统一取消并回收受管资源。
 
 ## 5. 内置工具、乐观锁与 Shell 执行
@@ -105,12 +105,12 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 ## 6. SQLite 持久化与配置边界 [M1]（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
 - **配置与事务分离**：端点、密钥与偏好归 `Config`（不入库）；会话与账本由共享 `SqliteDb`（`rusqlite` bundled + WAL）承载，对外暴露 `SessionStore`。
-- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`，含按需加载的子目录指令 `ScopedInstructionsLoaded` 以支持跨重启去重）；流式正文 delta 不落盘。
+- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`，含 `AssistantMessageCommitted` 的 `blocks` 与 `opaque_blocks`、以及按需加载的子目录指令 `ScopedInstructionsLoaded` 以支持跨重启去重）；流式 `TextDelta` / `ThinkingDelta` 不落盘。
 - **原子追加与意图先落盘**：同步跃迁经 `append_entries` 原子追加并在提交后发事件。`ToolCallPrepared` 每调用至多落盘一次，与首次审批、执行意图或提前终结同批提交；工具执行前必先提交 `ToolExecutionStarted`，结束后独立提交结果。
 - **恢复不变量**：加载时校验 `schema_version` 与 `record_seq` 连续性；未结算提案中，有 `ToolExecutionStarted` 无结果的补写 `InterruptedUnknown`（**禁自动重放副作用**），无执行意图的补写 `CancelledBeforeExecution`，并关闭未终结 Turn。
 
 ## 7. Provider 协议适配器隔离
 
 - **端点路由与线协议分离**：`Session.provider` 与 `ModelRequest.provider` 表示配置端点/路由名（如 `"openai"`、`"deepseek"`、`"anthropic"`），由静态组合路由器 `ModelProviderRouter`（实现 `ModelProvider`）按名转发；底层线协议适配器（`OpenAiChatProvider` 负责 `/v1/chat/completions`，`AnthropicProvider` [M1] 负责 `/v1/messages`）只关心各自线协议编解码，同一协议可挂多个端点。
-- **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与线协议标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 原样透传，各协议适配器在请求序列化边界自行筛选可识别的 `OpaqueBlock` 并按本线协议清洗消息结构（如 Anthropic 合并相邻 `User`/`ToolResult`、跳过过滤后的空 `Assistant`），`TurnRunner` 与 UI 不解析其内部结构。
+- **不透明续传块（`OpaqueBlock`）**：适配器随 assistant 消息附带带版本号与线协议标识的私有续传数据，`SessionStore` 原样存取、`ContextBuilder` 仅提取 `AssistantBlock::Text` 作为模型正文并原样透传 `OpaqueBlock`（绝不将 `Thinking` 混入正文）。各协议适配器在请求序列化边界自行筛选可识别的 `OpaqueBlock` 并按本线协议清洗消息结构（如 Anthropic 原样回传 `thinking`/`redacted_thinking`、支持可选 `AnthropicThinking` 请求配置、合并相邻 `User`/`ToolResult`、跳过过滤后的空 `Assistant`；`OpenAiChatProvider` 按 `reasoning_content` → `reasoning` → `reasoning_text` 解析思考流且同 chunk 先于 `content` 发出，并仅对当前 Turn 即最后一个 `User` 之后的工具续轮回填 `reasoning_content`），`TurnRunner` 与 UI 不解析其内部结构。
 - **三层错误隔离**：区分回传模型自愈的 `ToolError`、终止当前回合的 `ProviderError` 与内核控制/账本错误 `CoreError`。

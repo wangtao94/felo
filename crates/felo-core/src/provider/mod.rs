@@ -56,6 +56,8 @@ pub enum StopReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEvent {
+    ThinkingDelta(String),
+    ThinkingRedacted,
     TextDelta(String),
     ToolCallComplete(ProposedToolCall),
     OpaqueBlock(OpaqueBlock),

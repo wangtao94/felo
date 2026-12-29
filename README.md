@@ -80,7 +80,7 @@ Add these dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-felo = "0.1"
+felo = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -172,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 The `tools` and `providers` features are enabled by default. To supply your own tools and model providers, disable both defaults. You can also enable either feature individually with Cargo's `features` list.
 
 ```toml
-felo = { version = "0.1", default-features = false }
+felo = { version = "0.2", default-features = false }
 ```
 
 ## Quick Start (CLI)
@@ -224,7 +224,7 @@ Resume uses the saved workspace, provider, and model by default. For Anthropic, 
 See [`.compass/spec/roadmap.md`](./.compass/spec/roadmap.md) for detailed milestone definitions and acceptance criteria.
 
 - [x] **v0.1 (M0)** — Core Agent Loop, 6 Built-in Tools, Approval & Cancel, OpenAI Chat Completions, Embeddable `felo` Crate & CLI
-- [ ] **v0.2 (M1)** — SQLite WAL Crash Recovery (`InterruptedUnknown`), Anthropic Messages, Two-Layer Project Instructions, Thinking and Token Usage, CLI Session Resume and Model Switching
+- [x] **v0.2 (M1)** — SQLite WAL Crash Recovery (`InterruptedUnknown`), Anthropic Messages, Two-Layer Project Instructions, Thinking and Token Usage, CLI Session Resume and Model Switching
 - [ ] **v0.3 (M2)** — Managed Background Tasks (Non-Blocking Long-Running Shell, Bounded Logs, Independent Stop)
 - [ ] **v0.4 (M3)** — Interactive UI (`felo-app`) with Watermarked Subscriptions, Delta Batching & Inline Approvals
 - [ ] **v0.5 (M4)** — Context Engineering & Dogfooding: Compaction, Progressive Markdown Instructions, Skills (`SKILL.md`), Message Queueing, Parallel Read-Only Tools, Scoped Approvals

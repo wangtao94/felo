@@ -278,7 +278,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "felo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "felo-core",
  "felo-protocol",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "felo-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "directories",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "felo-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "felo-protocol",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "felo-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "felo-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "felo-core",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "felo-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "felo-core",

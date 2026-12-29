@@ -80,7 +80,7 @@ felo/
 
 ```toml
 [dependencies]
-felo = "0.1"
+felo = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -172,7 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 `tools` 和 `providers` 默认启用。若使用自定义工具和模型适配器，可关闭默认特性，也可通过 Cargo 的 `features` 列表单独启用其中一项。
 
 ```toml
-felo = { version = "0.1", default-features = false }
+felo = { version = "0.2", default-features = false }
 ```
 
 ## 快速开始（CLI）
@@ -224,7 +224,7 @@ cargo run -p felo-cli -- --session "$SESSION_ID" --provider openai --model gpt-4
 详细里程碑边界与出口验收标准见 [`.compass/spec/roadmap.md`](./.compass/spec/roadmap.md)。
 
 - [x] **v0.1 (M0)** — 内核最小闭环、6 个内置工具、审批与取消、OpenAI Chat Completions、可嵌入 `felo` 库与 CLI
-- [ ] **v0.2 (M1)** — SQLite WAL 崩溃恢复（`InterruptedUnknown` 禁重放）、Anthropic Messages、两层项目指令、思考与 Token 统计、CLI 会话恢复与模型切换
+- [x] **v0.2 (M1)** — SQLite WAL 崩溃恢复（`InterruptedUnknown` 禁重放）、Anthropic Messages、两层项目指令、思考与 Token 统计、CLI 会话恢复与模型切换
 - [ ] **v0.3 (M2)** — 受管后台任务（非阻塞长时 Shell、有界受管日志、独立停止与完成通知）
 - [ ] **v0.4 (M3)** — 交互前端闭环（`felo-app`）：带水位订阅、delta 合批、内联审批与后台任务视图
 - [ ] **v0.5 (M4)** — 上下文工程与日常自举：上下文压缩、渐进式指令 `.md` 加载、Skills（`SKILL.md`）、用户消息排队、只读工具并行与窄范围会话级授权

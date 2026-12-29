@@ -172,6 +172,74 @@ fn validates_configuration_and_redacts_debug() {
 }
 
 #[test]
+fn suggests_adaptive_thinking_for_claude_4_6() {
+    for model in [
+        "claude-opus-4-6",
+        "claude-sonnet-4-6-20260217",
+        "claude-sonnet-4.6-v2",
+        " \tCLAUDE-Opus-4.6-20260205-V1\r\n",
+    ] {
+        assert_eq!(
+            AnthropicThinking::suggested_for_model(model),
+            Some(AnthropicThinking::Adaptive),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn suggests_budget_thinking_for_older_thinking_models() {
+    for model in [
+        "claude-3-7-sonnet-latest",
+        "ClAuDe-3.7-SoNnEt-20250219",
+        "claude-sonnet-4-20250514",
+        "claude-sonnet-4-0",
+        "claude-opus-4.0-20250514",
+        "claude-opus-4-1-20250805",
+        "claude-opus-4.1",
+        "claude-sonnet-4-5-20250929",
+        "claude-opus-4.5-20251101",
+        " claude-HAIKU-4-5-20251001 ",
+        "claude-haiku-4.5",
+    ] {
+        assert_eq!(
+            AnthropicThinking::suggested_for_model(model),
+            Some(AnthropicThinking::Budget {
+                budget_tokens: 4096
+            }),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn skips_non_thinking_and_unrecognized_model_ids() {
+    for model in [
+        "",
+        "claude-3-5-sonnet-20241022",
+        "Claude-3-Opus-20240229",
+        "claude-3-haiku-20240307",
+        "claude-3-5-haiku-latest",
+        "claude-opus-4-7",
+        "claude-haiku-4-6",
+        "claude-sonnet-4-6-custom",
+        "claude-sonnet-4-60",
+        "claude-opus-4-6-20260205-v1:0",
+        "anthropic/claude-sonnet-4.6",
+        "us.anthropic.claude-sonnet-4-6",
+        "claude-3-7-sonnet@20250219",
+        "\u{a0}claude-opus-4-6",
+        "gpt-5",
+    ] {
+        assert_eq!(
+            AnthropicThinking::suggested_for_model(model),
+            None,
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn thinking_budget_must_be_at_least_1024_and_below_max_tokens() {
     for budget_tokens in [0, 1023, 2048, 2049] {
         let error = AnthropicProvider::new(AnthropicConfig {
@@ -244,7 +312,7 @@ async fn sends_messages_request_and_streams_text_and_updated_cache_usage() {
         assert_eq!(
             body,
             json!({
-                "model": "claude-mock", "max_tokens": 2048, "stream": true, "system": "Be concise",
+                "model": "claude-sonnet-4-6", "max_tokens": 2048, "stream": true, "system": "Be concise",
                 "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
                 "tools": [{"name": "read", "description": "Read a file", "input_schema": {"type": "object"}}],
             })
@@ -276,6 +344,7 @@ async fn sends_messages_request_and_streams_text_and_updated_cache_usage() {
     });
     let request = ModelRequest {
         provider: "custom-anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
         system_prompt: Some("Be concise".into()),
         tools: vec![ToolSpec {
             name: "read".into(),

@@ -160,6 +160,29 @@ impl SessionStore for SqliteSessionStore {
             .await
     }
 
+    async fn update_session_model(
+        &self,
+        session_id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError> {
+        let id = session_id.clone();
+        self.db
+            .run(move |conn| {
+                conn.query_row(
+                    "UPDATE sessions SET provider = ?1, model = ?2, updated_at_ms = ?3
+                     WHERE session_id = ?4
+                     RETURNING session_id, workspace_path, provider, model, created_at_ms, updated_at_ms",
+                    params![provider, model, now_ms()?, id.as_str()],
+                    read_session,
+                )
+                .optional()
+                .map_err(store_error)?
+                .ok_or(CoreError::SessionNotFound(id))
+            })
+            .await
+    }
+
     async fn append_entries(
         &self,
         session_id: &SessionId,

@@ -17,6 +17,10 @@ pub struct EventEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    SessionModelUpdated {
+        provider: String,
+        model: String,
+    },
     TurnStarted {
         user_item_id: ItemId,
         text: String,

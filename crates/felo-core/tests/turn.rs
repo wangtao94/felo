@@ -109,6 +109,15 @@ impl SessionStore for RecordingStore {
         self.inner.list_sessions().await
     }
 
+    async fn update_session_model(
+        &self,
+        id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError> {
+        self.inner.update_session_model(id, provider, model).await
+    }
+
     async fn load_journal(&self, id: &SessionId) -> Result<Vec<JournalRecord>, CoreError> {
         self.inner.load_journal(id).await
     }

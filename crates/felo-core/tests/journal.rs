@@ -105,9 +105,36 @@ async fn sqlite_session_store_contract() {
 
 async fn session_store_contract(new_store: impl Fn() -> Arc<dyn SessionStore>) {
     keeps_session_metadata_and_independent_sequences(new_store().as_ref()).await;
+    updates_session_model_metadata(new_store().as_ref()).await;
     empty_batch_requires_a_session_and_preserves_its_metadata(new_store().as_ref()).await;
     concurrent_batches_allocate_contiguous_sequences_without_interleaving(new_store()).await;
     round_trips_every_journal_entry(new_store().as_ref()).await;
+}
+
+async fn updates_session_model_metadata(store: &dyn SessionStore) {
+    let original = session("switch-model");
+    assert!(matches!(
+        store.update_session_model(&original.id, "provider-b".into(), "new-model".into()).await,
+        Err(CoreError::SessionNotFound(id)) if id == original.id
+    ));
+    store.create_session(original.clone()).await.unwrap();
+
+    let updated = store
+        .update_session_model(&original.id, "provider-b".into(), "new-model".into())
+        .await
+        .unwrap();
+    assert!(updated.updated_at_ms > original.updated_at_ms);
+    assert_eq!(
+        updated,
+        Session {
+            provider: "provider-b".into(),
+            model: "new-model".into(),
+            updated_at_ms: updated.updated_at_ms,
+            ..original
+        }
+    );
+    assert_eq!(store.get_session(&updated.id).await.unwrap(), updated);
+    assert_eq!(store.list_sessions().await.unwrap(), [updated]);
 }
 
 async fn keeps_session_metadata_and_independent_sequences(store: &dyn SessionStore) {

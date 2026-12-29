@@ -223,6 +223,15 @@ impl SessionStore for FaultInjectingStore {
         self.inner.list_sessions().await
     }
 
+    async fn update_session_model(
+        &self,
+        id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError> {
+        self.inner.update_session_model(id, provider, model).await
+    }
+
     async fn append_entries(
         &self,
         id: &SessionId,

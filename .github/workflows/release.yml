@@ -77,15 +77,42 @@ jobs:
     needs: build-cli
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v6
+
       - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["TAG"].lstrip("v")
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          if match and match.group(1).strip():
+              pathlib.Path("release-notes.md").write_text(
+                  match.group(1).strip() + "\n", encoding="utf-8"
+              )
+          PY
+
       - name: Create Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" artifacts/* --generate-notes
+        run: |
+          if [ -s release-notes.md ]; then
+            gh release create "${{ github.ref_name }}" artifacts/* --repo "${{ github.repository }}" --notes-file release-notes.md
+          else
+            gh release create "${{ github.ref_name }}" artifacts/* --repo "${{ github.repository }}" --generate-notes
+          fi
 
   publish-crates:
     name: Publish to crates.io

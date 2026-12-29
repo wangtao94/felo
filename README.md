@@ -179,7 +179,7 @@ felo = { version = "0.1", default-features = false }
 
 ### Prerequisites
 - Rust toolchain supporting **Edition 2024** (`rustup update stable`)
-- An OpenAI Chat Completions–compatible endpoint and API key (OpenAI, DeepSeek, OpenRouter, Ollama, vLLM, etc.)
+- An OpenAI Chat Completions–compatible or Anthropic Messages–compatible endpoint, plus an API key if required
 
 ### Run from Source
 
@@ -199,14 +199,32 @@ cargo run --package felo-cli --bin felo -- --workspace .
 cargo run --package felo-cli --bin felo -- --workspace . --prompt "Summarize this repository structure"
 ```
 
-Run `felo --help` for all flags (`--workspace`, `--model`, `--base-url`, `--api-key`, `--yolo`, `--prompt`).
+Use `--provider openai_chat` (default, alias `openai`) or `--provider anthropic`. Set `OPENAI_MODEL` / `OPENAI_API_KEY` for OpenAI Chat Completions or `ANTHROPIC_MODEL` / `ANTHROPIC_API_KEY` for Anthropic Messages. To configure endpoints, use `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, or `--base-url`.
+
+Sessions use in-memory SQLite by default. Use `--persist` to save sessions to `sessions.db` in the platform's local data directory. Use `--db PATH` or `FELO_DB_PATH` for a custom database and specify the same path when listing or resuming.
+
+```bash
+# Save an Anthropic session and enable thinking for recognized models
+export ANTHROPIC_API_KEY="your-api-key"
+export ANTHROPIC_MODEL="claude-sonnet-4-6"
+cargo run -p felo-cli -- --provider anthropic --thinking auto --persist
+
+# List saved sessions, then set SESSION_ID to one of the listed IDs
+cargo run -p felo-cli -- --list-sessions
+cargo run -p felo-cli -- --session "$SESSION_ID"
+
+# Resume with a different provider and model
+cargo run -p felo-cli -- --session "$SESSION_ID" --provider openai --model gpt-4o
+```
+
+Resume uses the saved workspace, provider, and model by default. For Anthropic, `--thinking adaptive` and `--thinking BUDGET_TOKENS` select a mode explicitly, and `--max-tokens N` sets the output limit. The CLI loads `AGENTS.md` from the platform config directory if present. Use `--global-instructions PATH` or `FELO_GLOBAL_INSTRUCTIONS` to select a different file. Run `felo --help` for all flags and environment variables.
 
 ## Roadmap
 
 See [`.compass/spec/roadmap.md`](./.compass/spec/roadmap.md) for detailed milestone definitions and acceptance criteria.
 
 - [x] **v0.1 (M0)** — Core Agent Loop, 6 Built-in Tools, Approval & Cancel, OpenAI Chat Completions, Embeddable `felo` Crate & CLI
-- [ ] **v0.2 (M1)** — SQLite WAL Crash-Safe Persistence (`InterruptedUnknown`), Anthropic Messages Provider, Root `AGENTS.md` Loader, Token Usage
+- [ ] **v0.2 (M1)** — SQLite WAL Crash Recovery (`InterruptedUnknown`), Anthropic Messages, Two-Layer Project Instructions, Thinking and Token Usage, CLI Session Resume and Model Switching
 - [ ] **v0.3 (M2)** — Managed Background Tasks (Non-Blocking Long-Running Shell, Bounded Logs, Independent Stop)
 - [ ] **v0.4 (M3)** — Interactive UI (`felo-app`) with Watermarked Subscriptions, Delta Batching & Inline Approvals
 - [ ] **v0.5 (M4)** — Context Engineering & Dogfooding: Compaction, Progressive Markdown Instructions, Skills (`SKILL.md`), Message Queueing, Parallel Read-Only Tools, Scoped Approvals

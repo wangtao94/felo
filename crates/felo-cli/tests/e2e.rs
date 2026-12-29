@@ -11,12 +11,16 @@ use std::{
 
 use async_trait::async_trait;
 use felo::core::{
-    ChatMessage, Harness, InMemorySessionStore, InteractiveApprovalGate, ModelEvent, ModelProvider,
-    ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
+    ChatMessage, Harness, InMemorySessionStore, InteractiveApprovalGate, JournalEntry, ModelEvent,
+    ModelProvider, ModelProviderRouter, ModelRequest, ModelStream, PreparedToolCall,
+    ProposedToolCall, ProviderError, Session, SessionStore, SqliteDb, SqliteSessionStore,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
 };
-use felo::protocol::{TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnPhase};
-use felo_cli::{CliApp, build_harness};
+use felo::protocol::{
+    AssistantBlock, Command, Item, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ToolPreview, TurnPhase,
+};
+use felo_cli::{CliApp, SessionTarget, build_harness};
 use serde_json::{Value, json};
 use tokio::{
     runtime::Handle,
@@ -230,7 +234,14 @@ async fn run_app(
     drive: impl AsyncFnOnce(Terminal),
 ) -> String {
     let script = Arc::new(Script(Mutex::new(steps.into())));
-    let handle = build_harness(script.clone(), workspace, yolo, &Handle::current());
+    let handle = build_harness(
+        script.clone(),
+        Arc::new(InMemorySessionStore::new()),
+        workspace,
+        None,
+        yolo,
+        &Handle::current(),
+    );
     let (input_tx, input) = mpsc::unbounded_channel();
     let (cancel_tx, cancel) = mpsc::unbounded_channel();
     let (changes_tx, changes) = mpsc::unbounded_channel();
@@ -259,7 +270,14 @@ async fn run_app(
             yolo,
             tty,
         }
-        .run(&workspace, "script", "script-model", prompt)
+        .run(
+            SessionTarget::New {
+                workspace: &workspace,
+                provider: "script",
+                model: "script-model",
+            },
+            prompt,
+        )
         .await;
         (result, out.bytes, err)
     });
@@ -295,7 +313,9 @@ async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_on
     });
     let handle = build_harness(
         Arc::new(Script(Mutex::new(VecDeque::from([step])))),
+        Arc::new(InMemorySessionStore::new()),
         workspace.path(),
+        None,
         false,
         &Handle::current(),
     );
@@ -311,9 +331,11 @@ async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_on
         tty: false,
     }
     .run(
-        workspace.path(),
-        "script",
-        "script-model",
+        SessionTarget::New {
+            workspace: workspace.path(),
+            provider: "script",
+            model: "script-model",
+        },
         Some("try a turn".into()),
     )
     .await
@@ -429,9 +451,11 @@ async fn approval_escapes_control_characters_in_every_preview_field() {
     let (exit_code, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(
             app.run(
-                workspace.path(),
-                "script",
-                "script-model",
+                SessionTarget::New {
+                    workspace: workspace.path(),
+                    provider: "script",
+                    model: "script-model"
+                },
                 Some("run".into())
             ),
             approve
@@ -499,9 +523,11 @@ async fn error_output_escapes_terminal_controls_and_keeps_newlines_and_tabs() {
             tty: false,
         }
         .run(
-            workspace.path(),
-            "script",
-            "script-model",
+            SessionTarget::New {
+                workspace: workspace.path(),
+                provider: "script",
+                model: "script-model",
+            },
             Some("run".into()),
         ),
     )
@@ -1237,6 +1263,654 @@ async fn idle_repl_exits_on_cancel_or_eof() {
             },
         )
         .await;
-        assert_eq!(output, "> ");
+        let (header, prompt) = output.split_once('\n').unwrap();
+        assert!(header.starts_with("[session] "));
+        assert!(header.ends_with(" (script / script-model)"));
+        assert_eq!(prompt, "> ");
     }
+}
+
+async fn one_turn(handle: &Harness, target: SessionTarget<'_>, prompt: &str) -> String {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit = timeout(
+        Duration::from_secs(5),
+        CliApp {
+            handle,
+            input: mpsc::unbounded_channel().1,
+            cancel: mpsc::unbounded_channel().1,
+            out: &mut out,
+            err: &mut err,
+            yolo: true,
+            tty: false,
+        }
+        .run(target, Some(prompt.into())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(exit, ExitCode::SUCCESS);
+    String::from_utf8(out).unwrap()
+}
+
+fn sqlite_store(path: &Path) -> Arc<SqliteSessionStore> {
+    Arc::new(SqliteSessionStore::new(SqliteDb::open(path).unwrap()))
+}
+
+#[tokio::test]
+async fn sqlite_restart_resumes_history_usage_and_warns_about_unreplayed_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = sqlite_store(&path);
+    let handle = build_harness(
+        Arc::new(Script(Mutex::new([step(|_| report("Saved reply"))].into()))),
+        store.clone(),
+        dir.path(),
+        None,
+        true,
+        &Handle::current(),
+    );
+    let output = one_turn(
+        &handle,
+        SessionTarget::New {
+            workspace: dir.path(),
+            provider: "script",
+            model: "script-model",
+        },
+        "Save this",
+    )
+    .await;
+    assert_eq!(output, "● Saved reply\n[Completed] tokens: 3 in, 2 out\n");
+    let session = handle.list_sessions().await.unwrap().pop().unwrap();
+    handle.shutdown().await.unwrap();
+
+    // Simulate a crash after the execution intent reached disk, before its result was recorded.
+    let turn_id = felo::protocol::TurnId::new("crashed-turn");
+    let item_id = felo::protocol::ItemId::new("crashed-tool");
+    store
+        .append_entries(
+            &session.id,
+            vec![
+                JournalEntry::TurnStarted {
+                    turn_id: turn_id.clone(),
+                    user_item_id: "crashed-user".into(),
+                    text: "Write a file".into(),
+                },
+                JournalEntry::ToolCallProposed {
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    tool_call_id: "write".into(),
+                    tool_name: "write".into(),
+                    arguments: json!({"path": "side-effect.txt", "content": "must not replay"}),
+                },
+                JournalEntry::ToolCallPrepared {
+                    turn_id: turn_id.clone(),
+                    item_id: item_id.clone(),
+                    preview: ToolPreview {
+                        summary: "Write side-effect.txt".into(),
+                        file_path: None,
+                        cwd: None,
+                        detail: None,
+                    },
+                },
+                JournalEntry::ToolExecutionStarted { turn_id, item_id },
+            ],
+        )
+        .await
+        .unwrap();
+    drop(store);
+
+    let handle = build_harness(
+        Arc::new(Script(Mutex::new([step(|request| {
+            assert!(request.messages.iter().any(|message| matches!(message, ChatMessage::User { text } if text == "Save this")));
+            assert!(request.messages.iter().any(|message| matches!(message, ChatMessage::Assistant { text, .. } if text == "Saved reply")));
+            assert!(request.messages.iter().any(|message| matches!(message, ChatMessage::ToolResult { outcome: ToolCallOutcome::InterruptedUnknown, .. })));
+            assert!(matches!(request.messages.last(), Some(ChatMessage::User { text }) if text == "Continue"));
+            report("Continued")
+        })].into()))),
+        sqlite_store(&path), dir.path(), None, true, &Handle::current(),
+    );
+    let output = one_turn(
+        &handle,
+        SessionTarget::Resume(session.id.clone()),
+        "Continue",
+    )
+    .await;
+    assert!(output.starts_with(&format!(
+        "[resumed] {} (script / script-model) workspace: {}",
+        session.id,
+        dir.path().display()
+    )));
+    assert!(output.contains("[history] 4 items | session: 3 in, 2 out"));
+    assert!(output.contains(
+        "[warning] Interrupted tool side effects were NOT replayed (InterruptedUnknown)."
+    ));
+    assert!(output.contains("● Continued\n[Completed] tokens: 3 in, 2 out | session: 6 in, 4 out"));
+    assert!(!dir.path().join("side-effect.txt").exists());
+    let (snapshot, _) = handle.subscribe(&session.id).await.unwrap();
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        Item::ToolCall {
+            status: ToolCallStatus::Finished {
+                outcome: ToolCallOutcome::InterruptedUnknown
+            },
+            ..
+        }
+    )));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_session_switches_provider_and_routes_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let openai = Arc::new(Script(Mutex::new(
+        [step(|request| {
+            assert_eq!(request.provider, "openai_chat");
+            assert_eq!(request.model, "first-model");
+            report("From OpenAI")
+        })]
+        .into(),
+    )));
+    let router = ModelProviderRouter::new().with_provider("openai_chat", openai);
+    let handle = build_harness(
+        Arc::new(router),
+        sqlite_store(&path),
+        dir.path(),
+        None,
+        true,
+        &Handle::current(),
+    );
+    let output = one_turn(
+        &handle,
+        SessionTarget::New {
+            workspace: dir.path(),
+            provider: "openai_chat",
+            model: "first-model",
+        },
+        "First",
+    )
+    .await;
+    assert!(output.contains("● From OpenAI"));
+    let session = handle.list_sessions().await.unwrap().pop().unwrap();
+    handle.shutdown().await.unwrap();
+
+    let anthropic = Arc::new(Script(Mutex::new([step(|request| {
+        assert_eq!(request.provider, "anthropic");
+        assert_eq!(request.model, "second-model");
+        assert!(request.messages.iter().any(|message| matches!(message, ChatMessage::Assistant { text, .. } if text == "From OpenAI")));
+        report("From Anthropic")
+    })].into())));
+    let router = ModelProviderRouter::new().with_provider("anthropic", anthropic);
+    let store = sqlite_store(&path);
+    let handle = build_harness(
+        Arc::new(router),
+        store.clone(),
+        dir.path(),
+        None,
+        true,
+        &Handle::current(),
+    );
+    handle
+        .send(Command::UpdateSessionModel {
+            command_id: "switch".into(),
+            session_id: session.id.clone(),
+            provider: "anthropic".into(),
+            model: "second-model".into(),
+        })
+        .await
+        .unwrap();
+    let output = one_turn(&handle, SessionTarget::Resume(session.id.clone()), "Second").await;
+    assert!(output.starts_with(&format!(
+        "[resumed] {} (anthropic / second-model)",
+        session.id
+    )));
+    assert!(output.contains("● From Anthropic"));
+    let saved = store.get_session(&session.id).await.unwrap();
+    assert_eq!(
+        (saved.provider.as_str(), saved.model.as_str()),
+        ("anthropic", "second-model")
+    );
+    assert_eq!(store.list_sessions().await.unwrap().len(), 1);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn renders_base_and_scoped_instructions_once_per_source() {
+    let dir = project();
+    fs::write(dir.path().join("AGENTS.md"), "Base rule").unwrap();
+    fs::write(dir.path().join("src/AGENTS.md"), "Scoped rule").unwrap();
+    let global = dir.path().join("global.md");
+    fs::write(&global, "Global rule").unwrap();
+    let steps = [
+        step(|request| {
+            let system = request.system_prompt.unwrap();
+            assert!(system.contains("Base rule"));
+            assert!(system.contains("Global rule"));
+            read("first")
+        }),
+        step(|request| {
+            assert!(success(&request, "read").contains("Scoped rule"));
+            read("second")
+        }),
+        step(|request| {
+            assert!(!success(&request, "read").contains("Scoped rule"));
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(
+                        message, ChatMessage::ToolResult {
+                            outcome: ToolCallOutcome::Succeeded { output }, ..
+                        } if output.content.contains("Scoped rule")
+                    ))
+                    .count(),
+                1
+            );
+            report("Read twice")
+        }),
+    ];
+    let handle = build_harness(
+        Arc::new(Script(Mutex::new(steps.into()))),
+        Arc::new(InMemorySessionStore::new()),
+        dir.path(),
+        Some(global.clone()),
+        true,
+        &Handle::current(),
+    );
+    let output = one_turn(
+        &handle,
+        SessionTarget::New {
+            workspace: dir.path(),
+            provider: "script",
+            model: "script-model",
+        },
+        "Read twice",
+    )
+    .await;
+    assert!(output.starts_with(&format!(
+        "[instructions] {} (11 B), AGENTS.md (9 B)\n",
+        global.display()
+    )));
+    assert_eq!(output.matches("[instructions]").count(), 2);
+    assert_eq!(
+        output
+            .matches("│ [instructions] src/AGENTS.md (11 B)")
+            .count(),
+        1
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interleaved_thinking_and_text_match_the_committed_blocks() {
+    for tty in [false, true] {
+        let dir = project();
+        let steps = vec![step(|_| {
+            vec![
+                ModelEvent::ThinkingDelta("Plan".into()),
+                ModelEvent::ThinkingDelta(" carefully".into()),
+                ModelEvent::TextDelta("First".into()),
+                ModelEvent::ThinkingRedacted,
+                ModelEvent::ThinkingRedacted,
+                ModelEvent::ThinkingDelta("Check".into()),
+                ModelEvent::TextDelta("Second".into()),
+                ModelEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        })];
+        let output = run_app(
+            dir.path(),
+            steps,
+            true,
+            tty,
+            None,
+            Some("Run"),
+            async |_| {},
+        )
+        .await;
+        let expected = if tty {
+            concat!(
+                "\x1b[2m◌ Plan\x1b[0m\x1b[2m carefully\x1b[0m\n",
+                "● First\n\x1b[2m◌ [redacted thinking]\x1b[0m\n",
+                "\x1b[2m◌ Check\x1b[0m\n● Second\n",
+            )
+        } else {
+            "◌ Plan carefully\n● First\n◌ [redacted thinking]\n◌ Check\n● Second\n"
+        };
+        assert_eq!(
+            output,
+            format!("{expected}[Completed] tokens: 0 in, 0 out\n")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_thinking_leaves_no_active_terminal_style() {
+    let dir = project();
+    let think = Box::new(|_: ModelRequest, cancel: CancellationToken| {
+        let (tx, rx) = mpsc::channel(2);
+        for delta in ["Plan", "\x1b[31m\r more"] {
+            tx.try_send(Ok(ModelEvent::ThinkingDelta(delta.into())))
+                .unwrap();
+        }
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            drop(tx);
+        });
+        rx
+    });
+    let output = run_app(
+        dir.path(),
+        vec![think],
+        true,
+        true,
+        None,
+        Some("Run"),
+        async |mut terminal| {
+            terminal.see(" more\x1b[0m").await;
+            terminal.cancel.send(()).unwrap();
+            terminal.see("[Cancelled]").await;
+        },
+    )
+    .await;
+    assert_eq!(
+        output,
+        concat!(
+            "\x1b[2m◌ Plan\x1b[0m\x1b[2m\\u{1b}[31m\\r more\x1b[0m\n",
+            "[cancelling...]\n[Cancelled] tokens: 0 in, 0 out\n",
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn lagged_thinking_restores_draft_and_commit_without_duplicate_blocks() {
+    let dir = project();
+    let (resume, pause) = std::sync::mpsc::channel();
+    let (release, start_burst) = oneshot::channel();
+    let (finish, can_finish) = oneshot::channel();
+    let (draft_ready, wait_for_draft) = oneshot::channel();
+    let stream = Box::new(move |_: ModelRequest, _: CancellationToken| {
+        let (tx, rx) = mpsc::channel(32);
+        tx.try_send(Ok(ModelEvent::ThinkingDelta("lag-anchor".into())))
+            .unwrap();
+        tokio::spawn(async move {
+            start_burst.await.unwrap();
+            for _ in 0..512 {
+                tx.send(Ok(ModelEvent::ThinkingDelta("é".into())))
+                    .await
+                    .unwrap();
+            }
+            for event in [
+                ModelEvent::TextDelta("Draft text".into()),
+                ModelEvent::ThinkingRedacted,
+                ModelEvent::ThinkingDelta("Next thought".into()),
+                ModelEvent::Usage(TokenUsage {
+                    input_tokens: 9,
+                    output_tokens: 1,
+                    cache_read_tokens: Some(4),
+                    cache_write_tokens: None,
+                }),
+            ] {
+                tx.send(Ok(event)).await.unwrap();
+            }
+            draft_ready.send(()).unwrap();
+            can_finish.await.unwrap();
+            tx.send(Ok(ModelEvent::ThinkingDelta(" continued".into())))
+                .await
+                .unwrap();
+            for event in report("Final text") {
+                tx.send(Ok(event)).await.unwrap();
+            }
+        });
+        rx
+    });
+    let output = run(dir.path(), vec![stream], true, Some(pause), async |mut terminal| {
+        terminal.see("◌ lag-anchor").await;
+        release.send(()).unwrap();
+        wait_for_draft.await.unwrap();
+        let session = terminal.handle.list_sessions().await.unwrap().pop().unwrap();
+        loop {
+            let (snapshot, _) = terminal.handle.subscribe(&session.id).await.unwrap();
+            if snapshot.usage.input_tokens == 9
+                && snapshot.assistant_draft.is_some_and(|draft| matches!(
+                    draft.blocks.last(), Some(AssistantBlock::Thinking { text, .. }) if text == "Next thought"
+                ))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        resume.send(()).unwrap();
+        assert!(terminal.see("◌ Next thought").await.contains("[resyncing after"));
+        finish.send(()).unwrap();
+        terminal.see("[Completed]").await;
+    }).await;
+    for text in [
+        "lag-anchor",
+        "Draft text",
+        "[redacted thinking]",
+        "Next thought",
+        " continued",
+        "Final text",
+    ] {
+        assert_eq!(output.matches(text).count(), 1, "{text} in {output}");
+    }
+    assert_eq!(output.matches('é').count(), 512);
+    assert!(output.contains(&format!(
+        "\n◌ {}\n● Draft text\n◌ [redacted thinking]\n",
+        "é".repeat(512)
+    )));
+    assert!(output.contains(
+        "[Completed] observed tokens: 3 in, 2 out | session: 12 in (cache: 4 read), 3 out"
+    ));
+}
+
+#[tokio::test]
+async fn cache_usage_accumulates_across_turns_with_reported_zero_counts() {
+    let dir = project();
+    let steps = vec![
+        step(|_| {
+            with_usage(
+                "First",
+                TokenUsage {
+                    input_tokens: 11,
+                    output_tokens: 4,
+                    cache_read_tokens: None,
+                    cache_write_tokens: Some(5),
+                },
+            )
+        }),
+        step(|_| {
+            with_usage(
+                "Second",
+                TokenUsage {
+                    input_tokens: 20,
+                    output_tokens: 6,
+                    cache_read_tokens: Some(0),
+                    cache_write_tokens: Some(2),
+                },
+            )
+        }),
+    ];
+    let output = run_app(
+        dir.path(),
+        steps,
+        true,
+        false,
+        None,
+        None,
+        async |mut terminal| {
+            for prompt in ["first", "second"] {
+                terminal.see("> ").await;
+                terminal.type_line(prompt);
+            }
+            terminal.see("> ").await;
+            terminal.type_line("/exit");
+        },
+    )
+    .await;
+    assert!(output.contains("[Completed] tokens: 11 in (cache: 5 write), 4 out\n"));
+    assert!(output.contains("[Completed] tokens: 20 in (cache: 0 read, 2 write), 6 out | session: 31 in (cache: 0 read, 7 write), 10 out\n"));
+}
+
+fn with_usage(text: &str, usage: TokenUsage) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta(text.into()),
+        ModelEvent::Usage(usage),
+        ModelEvent::Done {
+            stop_reason: StopReason::EndTurn,
+        },
+    ]
+}
+
+#[tokio::test]
+async fn binary_lists_saved_sessions_and_does_not_create_a_missing_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let list = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_felo"))
+            .env_remove("FELO_DB_PATH")
+            .args(["--list-sessions", "--db", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(list(), "No sessions found.\n");
+    assert!(!path.exists());
+    let store = sqlite_store(&path);
+    assert_eq!(list(), "No sessions found.\n");
+    store
+        .create_session(Session {
+            id: "known-session".into(),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            workspace_path: dir.path().to_str().unwrap().into(),
+            created_at_ms: 0,
+            updated_at_ms: 951_827_696_999,
+        })
+        .await
+        .unwrap();
+    let output = list();
+    let mut lines = output.lines();
+    let header = lines.next().unwrap();
+    let row = lines.next().unwrap();
+    for (column, value) in [
+        ("SESSION_ID", "known-session"),
+        ("UPDATED_AT", "2000-02-29 12:34:56Z"),
+        ("PROVIDER", "anthropic"),
+        ("MODEL", "claude"),
+        ("WORKSPACE", dir.path().to_str().unwrap()),
+    ] {
+        assert!(
+            row[header.find(column).unwrap()..].starts_with(value),
+            "{output}"
+        );
+    }
+    assert!(lines.next().is_none());
+}
+
+#[tokio::test]
+async fn prints_and_escapes_model_update_events() {
+    let dir = project();
+    let output = run_app(
+        dir.path(),
+        vec![step(|request| {
+            assert_eq!(request.model, "model\x1b[2K");
+            report("Updated")
+        })],
+        true,
+        false,
+        None,
+        None,
+        async |mut terminal| {
+            terminal.see("> ").await;
+            let session = terminal
+                .handle
+                .list_sessions()
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            terminal
+                .handle
+                .send(Command::UpdateSessionModel {
+                    command_id: "switch".into(),
+                    session_id: session.id,
+                    provider: "script".into(),
+                    model: "model\x1b[2K".into(),
+                })
+                .await
+                .unwrap();
+            terminal.type_line("Run");
+            terminal.see("> ").await;
+            terminal.type_line("/quit");
+        },
+    )
+    .await;
+    assert_eq!(
+        output.matches("[model] script / model\\u{1b}[2K\n").count(),
+        1
+    );
+    assert!(output.contains("● Updated"));
+}
+
+#[tokio::test]
+async fn binary_resumes_and_switches_providers_before_mounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data").join("sessions.db");
+    let global = dir.path().join("global.md");
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_felo"))
+            .current_dir(dir.path())
+            .env("FELO_PROVIDER", "ignored")
+            .env("FELO_DB_PATH", &db)
+            .env("FELO_GLOBAL_INSTRUCTIONS", &global)
+            .env("OPENAI_BASE_URL", "https://openai.example/v1")
+            .env("ANTHROPIC_BASE_URL", "https://anthropic.example/v1")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("ANTHROPIC_MODEL", "custom-claude")
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{err}");
+        (String::from_utf8(output.stdout).unwrap(), err)
+    };
+    assert!(!db.exists());
+    let (out, err) = run(&["--provider", "openai", "--model", "first"]);
+    assert!(err.is_empty());
+    assert!(out.starts_with("[session] "));
+    let store = sqlite_store(&db);
+    let session = store.list_sessions().await.unwrap().pop().unwrap();
+    assert_eq!(session.provider, "openai_chat");
+    let (out, err) = run(&[
+        "--session",
+        session.id.as_str(),
+        "--provider",
+        "anthropic",
+        "--thinking",
+        "auto",
+    ]);
+    assert!(out.starts_with(&format!(
+        "[resumed] {} (anthropic / custom-claude)",
+        session.id
+    )));
+    assert_eq!(
+        err,
+        "[thinking] unrecognized model \"custom-claude\"; omitting thinking parameter (use --thinking adaptive|<tokens> to force)\n"
+    );
+    let saved = store.get_session(&session.id).await.unwrap();
+    assert_eq!(
+        (saved.provider.as_str(), saved.model.as_str()),
+        ("anthropic", "custom-claude")
+    );
 }

@@ -5,6 +5,7 @@
 ## 1. 文档与发布维护
 
 - **索引同步**：新增、重命名或删除 `.compass/` 下任何正式文档时，同步更新 [INDEX.md](INDEX.md)。
+- **外部对标口径**：核心竞品限定为 5 个 Top-level Agent —— 白盒源码对标 **Codex CLI**、**Pi**、**dsh**、**OpenCode**，黑盒产品/文档对标 **Claude Code**（仅参考官方文档、CLI 协议与公开交互，不引用泄露源码）。不维护静态调研报告，设计具体模块时按需实时调研。
 - **ADR 纪律**：涉及高影响或难以逆转的技术选型时，参照 [adr/0000-template.md](adr/0000-template.md) 按编号新增记录。已落地代码的决策只增不改（替代时标 `Superseded`）；尚未编码的设计变更直接修订或移除废案。
 - **分支与发布节奏**：功能与修复从 `feat/<topic>` 或 `fix/<topic>` 分支发起 PR，CI 全绿后合入 `main`（常规单主题 PR 用 Squash Merge；多阶段且每提交均原子可编译的大 PR 用 Rebase and merge，统一保持主干线性），随后删除分支。里程碑验收后，经 PR 将 `CHANGELOG.md` 更新合入 `main`，再在该提交打 SemVer tag（`v0.x.y`）。
 

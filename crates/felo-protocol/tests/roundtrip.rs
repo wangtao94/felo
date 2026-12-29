@@ -1,9 +1,10 @@
 use std::fmt::Debug;
 
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalId, Command, CommandId, ErrorInfo, Event, EventEnvelope,
-    FinishedTurn, Item, ItemId, OpaqueBlock, SessionId, SessionSnapshot, TokenUsage, ToolCallId,
-    ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, AssistantDraft, Command, CommandId,
+    ErrorInfo, Event, EventEnvelope, FinishedTurn, Item, ItemId, OpaqueBlock, SessionId,
+    SessionSnapshot, TokenUsage, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome,
+    TurnPhase,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -209,9 +210,11 @@ fn every_event_roundtrips_in_an_envelope() {
     for payload in [
         json!({"type": "turn_started", "user_item_id": "i1", "text": "你好"}),
         json!({"type": "turn_phase_changed", "phase": "streaming"}),
+        json!({"type": "thinking_delta", "item_id": "i1", "delta": "Planning"}),
+        json!({"type": "thinking_redacted", "item_id": "i1"}),
         json!({"type": "text_delta", "item_id": "i1", "delta": "你好"}),
         json!({
-            "type": "assistant_message_committed", "item_id": "i1", "text": "你好",
+            "type": "assistant_message_committed", "item_id": "i1", "blocks": assistant_blocks_json(),
             "opaque_blocks": [opaque_block_json()]
         }),
         json!({
@@ -259,7 +262,7 @@ fn session_items_and_full_snapshot_roundtrip() {
     let items = [
         json!({"type": "user_message", "id": "i1", "text": "Update the greeting"}),
         json!({
-            "type": "assistant_message", "id": "i2", "text": "I can update it",
+            "type": "assistant_message", "id": "i2", "blocks": assistant_blocks_json(),
             "opaque_blocks": [opaque_block_json()]
         }),
         json!({
@@ -272,6 +275,10 @@ fn session_items_and_full_snapshot_roundtrip() {
     for item in &items {
         assert_json_roundtrip::<Item>(item.clone());
     }
+    let draft = json!({"item_id": "i5", "blocks": [
+        {"type": "thinking", "text": "Continuing…"}
+    ]});
+    assert_json_roundtrip::<AssistantDraft>(draft.clone());
     let mut snapshot = json!({
         "session_id": "s1",
         "workspace_path": "/workspace",
@@ -283,7 +290,7 @@ fn session_items_and_full_snapshot_roundtrip() {
         "last_turn": {"id": "t0", "outcome": "completed"},
         "items": items,
         "pending_approval": request,
-        "assistant_draft": {"item_id": "i5", "text": "Continuing…"}
+        "assistant_draft": draft
     });
     let legacy: SessionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
     assert!(legacy.loaded_instructions.is_empty());
@@ -372,5 +379,27 @@ fn token_usage_accumulation_saturates_each_count() {
             cache_read_tokens: Some(u64::MAX),
             cache_write_tokens: Some(u64::MAX),
         }
+    );
+}
+
+fn assistant_blocks_json() -> Value {
+    json!([
+        {"type": "thinking", "text": "Planning", "duration_ms": 24},
+        {"type": "redacted_thinking"},
+        {"type": "text", "text": "你好"}
+    ])
+}
+
+#[test]
+fn assistant_blocks_roundtrip_with_optional_duration() {
+    for block in assistant_blocks_json().as_array().unwrap() {
+        assert_json_roundtrip::<AssistantBlock>(block.clone());
+    }
+    assert_roundtrip(
+        &AssistantBlock::Thinking {
+            text: "Planning".into(),
+            duration_ms: None,
+        },
+        json!({"type": "thinking", "text": "Planning"}),
     );
 }

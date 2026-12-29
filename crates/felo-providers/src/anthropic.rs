@@ -21,13 +21,21 @@ use crate::{
 
 const OPAQUE_SCHEMA_VERSION: u32 = 1;
 
-/// Endpoint, authentication, output limit, and timeouts for Anthropic Messages.
+/// Thinking mode requested from Anthropic Messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnthropicThinking {
+    Budget { budget_tokens: u32 },
+    Adaptive,
+}
+
+/// Endpoint, authentication, output limit, thinking mode, and timeouts for Anthropic Messages.
 #[derive(Clone)]
 pub struct AnthropicConfig {
     pub api_key: Option<String>,
     pub base_url: String,
     pub anthropic_version: String,
     pub max_tokens: u32,
+    pub thinking: Option<AnthropicThinking>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
 }
@@ -39,6 +47,7 @@ impl Default for AnthropicConfig {
             base_url: "https://api.anthropic.com/v1".into(),
             anthropic_version: "2023-06-01".into(),
             max_tokens: 8192,
+            thinking: None,
             connect_timeout: Duration::from_secs(15),
             read_timeout: Duration::from_secs(60),
         }
@@ -50,6 +59,7 @@ impl fmt::Debug for AnthropicConfig {
         f.debug_struct("AnthropicConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("max_tokens", &self.max_tokens)
+            .field("thinking", &self.thinking)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
             .finish_non_exhaustive()
@@ -79,6 +89,14 @@ impl AnthropicProvider {
         if config.max_tokens == 0 {
             return Err(ProviderError::Protocol(
                 "Anthropic max_tokens must be positive".into(),
+            ));
+        }
+        if let Some(AnthropicThinking::Budget { budget_tokens }) = &config.thinking
+            && !(1024..config.max_tokens).contains(budget_tokens)
+        {
+            return Err(ProviderError::Protocol(
+                "Anthropic thinking budget_tokens must be at least 1024 and less than max_tokens"
+                    .into(),
             ));
         }
         let version = config.anthropic_version.trim();
@@ -134,7 +152,7 @@ impl ModelProvider for AnthropicProvider {
         http::start_sse_stream(
             self.client
                 .post(self.endpoint.clone())
-                .json(&request_body(request, self.config.max_tokens)),
+                .json(&request_body(request, &self.config)),
             cancel,
             "Anthropic",
             self.config.api_key.clone(),
@@ -144,7 +162,7 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
-fn request_body(request: ModelRequest, max_tokens: u32) -> Value {
+fn request_body(request: ModelRequest, config: &AnthropicConfig) -> Value {
     let mut messages = Vec::new();
     let mut user_content = Vec::new();
     for message in request.messages {
@@ -196,7 +214,15 @@ fn request_body(request: ModelRequest, max_tokens: u32) -> Value {
     if !user_content.is_empty() {
         messages.push(json!({"role": "user", "content": user_content}));
     }
-    let mut body = json!({"model": request.model, "max_tokens": max_tokens, "stream": true, "messages": messages});
+    let mut body = json!({"model": request.model, "max_tokens": config.max_tokens, "stream": true, "messages": messages});
+    if let Some(thinking) = &config.thinking {
+        body["thinking"] = match thinking {
+            AnthropicThinking::Budget { budget_tokens } => {
+                json!({"type": "enabled", "budget_tokens": budget_tokens})
+            }
+            AnthropicThinking::Adaptive => json!({"type": "adaptive"}),
+        };
+    }
     if let Some(prompt) = request.system_prompt.filter(|prompt| !prompt.is_empty()) {
         body["system"] = json!(prompt);
     }
@@ -355,11 +381,17 @@ impl AnthropicAssembler {
             ContentBlock::Thinking {
                 thinking,
                 signature,
-            } => Block::Thinking {
-                thinking,
-                signature,
-            },
+            } => {
+                if !thinking.is_empty() {
+                    events.push(ModelEvent::ThinkingDelta(thinking.clone()));
+                }
+                Block::Thinking {
+                    thinking,
+                    signature,
+                }
+            }
             ContentBlock::RedactedThinking { mut fields } => {
+                events.push(ModelEvent::ThinkingRedacted);
                 fields.insert("type".into(), json!("redacted_thinking"));
                 Block::RedactedThinking(Value::Object(fields))
             }
@@ -391,7 +423,10 @@ impl AnthropicAssembler {
                 tool.partial_json.push_str(&partial_json)
             }
             (Block::Thinking { thinking, .. }, ContentDelta::ThinkingDelta { thinking: delta }) => {
-                thinking.push_str(&delta)
+                thinking.push_str(&delta);
+                if !delta.is_empty() {
+                    events.push(ModelEvent::ThinkingDelta(delta));
+                }
             }
             (
                 Block::Thinking { signature, .. },

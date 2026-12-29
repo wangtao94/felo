@@ -17,8 +17,8 @@ use felo::core::{
     YoloApproveGate,
 };
 use felo::protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope, Item,
-    SessionId, TokenUsage, ToolCallStatus, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, Command, CommandId, Event,
+    EventEnvelope, Item, SessionId, TokenUsage, ToolCallStatus, TurnId, TurnOutcome,
 };
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use tokio::{
@@ -271,12 +271,13 @@ impl TurnLoop<'_> {
         self.watermark = (snapshot.stream_epoch, snapshot.last_event_seq);
 
         for item in snapshot.items.into_iter().skip(self.initial_items) {
-            if let Item::AssistantMessage { id, text, .. } = item {
-                self.view.restore_text(id, &text)?;
+            if let Item::AssistantMessage { id, blocks, .. } = item {
+                self.view.restore_text(id, &assistant_text(blocks))?;
             }
         }
         if let Some(draft) = snapshot.assistant_draft {
-            self.view.restore_text(draft.item_id, &draft.text)?;
+            self.view
+                .restore_text(draft.item_id, &assistant_text(draft.blocks))?;
         }
         self.active = snapshot.active_turn.map(|turn| turn.id);
         if self.active.is_none()
@@ -377,8 +378,10 @@ impl TurnLoop<'_> {
         match envelope.payload {
             Event::TurnStarted { .. } => self.active = envelope.turn_id,
             Event::TextDelta { item_id, delta } => self.view.text_delta(item_id, &delta)?,
-            Event::AssistantMessageCommitted { item_id, text, .. } => {
-                self.view.commit_text(item_id, &text)?;
+            Event::AssistantMessageCommitted {
+                item_id, blocks, ..
+            } => {
+                self.view.commit_text(item_id, &assistant_text(blocks))?;
             }
             Event::ToolCallUpdated {
                 item_id,
@@ -418,12 +421,24 @@ impl TurnLoop<'_> {
             }
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
             Event::TurnFinished { outcome } => return Ok(Some(outcome)),
-            Event::TurnPhaseChanged { .. }
+            Event::ThinkingDelta { .. }
+            | Event::ThinkingRedacted { .. }
+            | Event::TurnPhaseChanged { .. }
             | Event::ApprovalRequested { .. }
             | Event::InstructionsLoaded { .. } => {}
         }
         Ok(None)
     }
+}
+
+fn assistant_text(blocks: Vec<AssistantBlock>) -> String {
+    blocks
+        .into_iter()
+        .filter_map(|block| match block {
+            AssistantBlock::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect()
 }
 
 fn is_allow(answer: &str) -> bool {

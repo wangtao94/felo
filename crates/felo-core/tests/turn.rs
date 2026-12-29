@@ -18,9 +18,9 @@ use felo_core::{
     ToolContext, ToolError, ToolSpec, YoloApproveGate,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, AssistantDraft, Command, ErrorInfo, Event, FinishedTurn,
-    Item, OpaqueBlock, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus,
-    ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalDecision, ApprovalRequest, AssistantBlock, AssistantDraft, Command, ErrorInfo, Event,
+    FinishedTurn, Item, OpaqueBlock, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome,
+    ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -472,10 +472,17 @@ fn delta(id: &str, text: &str) -> Event {
     }
 }
 
+fn text_blocks(text: &str) -> Vec<AssistantBlock> {
+    (!text.is_empty())
+        .then(|| AssistantBlock::Text { text: text.into() })
+        .into_iter()
+        .collect()
+}
+
 fn committed(item: &str, text: &str, opaque_blocks: Vec<OpaqueBlock>) -> Event {
     Event::AssistantMessageCommitted {
         item_id: item.into(),
-        text: text.into(),
+        blocks: text_blocks(text),
         opaque_blocks,
     }
 }
@@ -510,7 +517,7 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
             snapshot.assistant_draft,
             Some(AssistantDraft {
                 item_id: item(2).into(),
-                text: text.into()
+                blocks: text_blocks(text)
             })
         );
         assert_eq!(snapshot.items.len(), 1);
@@ -558,7 +565,7 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
             JournalEntry::AssistantMessageCommitted {
                 turn_id: turn_id.clone(),
                 item_id: item(2).into(),
-                text: "one two".into(),
+                blocks: text_blocks("one two"),
                 opaque_blocks: vec![],
             },
             JournalEntry::TurnFinished {
@@ -691,13 +698,13 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
         JournalEntry::ApprovalResolved { approval_id, item_id: resolved, decision: ApprovalDecision::AllowOnce, .. },
         JournalEntry::ToolExecutionStarted { item_id: write_start, .. },
         JournalEntry::ToolExecutionFinished { item_id: write_finish, outcome: second_result, .. },
-        JournalEntry::AssistantMessageCommitted { item_id: opaque_item, text: opaque_text, opaque_blocks, .. },
+        JournalEntry::AssistantMessageCommitted { item_id: opaque_item, blocks: opaque_visible, opaque_blocks, .. },
         JournalEntry::ToolCallProposed { item_id: denied_item, tool_call_id: denied_id, .. },
         JournalEntry::ToolCallPrepared { item_id: denied_prepared, preview: denied_preview, .. },
         JournalEntry::ApprovalRequested { item_id: denied_requested, approval_id: denied_request_id, .. },
         JournalEntry::ApprovalResolved { item_id: denied_resolved, approval_id: denied_resolution_id, decision: ApprovalDecision::Deny { reason: None }, .. },
         JournalEntry::ToolExecutionFinished { item_id: denied_finished, outcome: third_result, .. },
-        JournalEntry::AssistantMessageCommitted { item_id, text, .. },
+        JournalEntry::AssistantMessageCommitted { item_id, blocks, .. },
         JournalEntry::TurnFinished { outcome: TurnOutcome::Completed, .. }
     ] if read_item.as_str() == item(3) && write_item.as_str() == item(4)
         && read_proposed == &read.id && read_start == read_item && read_finish == read_item
@@ -707,14 +714,14 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
         && requested == write_item && requested_id == &approval.approval_id
         && approval_id == &approval.approval_id && resolved == write_item
         && first_result == &read_result && second_result == &write_result
-        && opaque_item.as_str() == item(5) && opaque_text.is_empty()
+        && opaque_item.as_str() == item(5) && opaque_visible.is_empty()
         && opaque_blocks == std::slice::from_ref(&opaque)
         && denied_item == &denied_approval.item_id && denied_id == &denied.id
         && denied_prepared == denied_item && denied_preview == &denied_approval.preview
         && denied_requested == denied_item && denied_request_id == &denied_approval.approval_id
         && denied_resolved == denied_item && denied_resolution_id == denied_request_id
         && denied_finished == denied_item && third_result == &denied_result
-        && item_id.as_str() == item(7) && text == "all done"));
+        && item_id.as_str() == item(7) && blocks == &text_blocks("all done")));
     let update = |item_id: &str, call: &ProposedToolCall, preview, status| Event::ToolCallUpdated {
         item_id: item_id.into(),
         tool_call_id: call.id.clone(),
@@ -1645,13 +1652,13 @@ async fn streaming_cancellation_preserves_the_previous_model_step() {
         live.assistant_draft,
         Some(AssistantDraft {
             item_id: format!("{}:item-4", turn.id).into(),
-            text: "partial draft".into(),
+            blocks: text_blocks("partial draft"),
         })
     );
     let retained_items = live.items;
     assert!(
-        matches!(&retained_items[1], Item::AssistantMessage { id, text, .. }
-        if id.as_str() == format!("{}:item-2", turn.id) && text == "checking")
+        matches!(&retained_items[1], Item::AssistantMessage { id, blocks, .. }
+        if id.as_str() == format!("{}:item-2", turn.id) && blocks == &text_blocks("checking"))
     );
     assert_eq!(retained_items.len(), 3);
     turn.cancel().await;
@@ -1671,13 +1678,13 @@ async fn streaming_cancellation_preserves_the_previous_model_step() {
     assert_eq!(snapshot.assistant_draft, None);
     assert_eq!(snapshot.items, retained_items);
     assert!(matches!(&journal[1..], [
-        JournalEntry::AssistantMessageCommitted { text, .. },
+        JournalEntry::AssistantMessageCommitted { blocks, .. },
         JournalEntry::ToolCallProposed { tool_call_id, .. },
         JournalEntry::ToolCallPrepared { .. },
         JournalEntry::ToolExecutionStarted { .. },
         JournalEntry::ToolExecutionFinished { .. },
         JournalEntry::TurnFinished { outcome: TurnOutcome::Cancelled, .. },
-    ] if text == "checking" && tool_call_id.as_str() == "first"));
+    ] if blocks == &text_blocks("checking") && tool_call_id.as_str() == "first"));
 }
 
 #[tokio::test]
@@ -2198,4 +2205,92 @@ async fn failed_model_batch_write_does_not_publish_the_assistant_commit() {
             },]
         ));
     }
+}
+
+#[tokio::test]
+async fn thinking_only_tool_step_commits_without_a_text_block() {
+    let fixture = Fixture::new([
+        response(
+            [
+                ModelEvent::ThinkingDelta("Need a file".into()),
+                proposal("first"),
+            ],
+            StopReason::ToolUse,
+        ),
+        response([], StopReason::EndTurn),
+    ])
+    .await;
+    let builder = fixture.builder([Arc::new(TestTool::read()) as Arc<dyn Tool>]);
+    let (snapshot, events, journal) = fixture.run(builder).await;
+    assert_eq!(snapshot.last_turn.unwrap().outcome, TurnOutcome::Completed);
+    let JournalEntry::AssistantMessageCommitted {
+        item_id,
+        blocks,
+        opaque_blocks,
+        ..
+    } = &journal[1]
+    else {
+        panic!("expected assistant commit, got {journal:?}");
+    };
+    assert!(
+        matches!(blocks.as_slice(), [AssistantBlock::Thinking { text, duration_ms: Some(_) }]
+        if text == "Need a file")
+    );
+    assert!(opaque_blocks.is_empty());
+    assert!(events.contains(&Event::AssistantMessageCommitted {
+        item_id: item_id.clone(),
+        blocks: blocks.clone(),
+        opaque_blocks: vec![],
+    }));
+    let requests = fixture.provider.requests.lock().unwrap();
+    assert!(
+        matches!(&requests[1].messages[1], ChatMessage::Assistant { text, tool_calls, .. }
+        if text.is_empty() && tool_calls.len() == 1)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_discards_streamed_thinking_without_journaling_it() {
+    let (tx, rx) = mpsc::channel(1);
+    let fixture = Fixture::new([Ok(rx)]).await;
+    let mut turn = fixture.start(fixture.builder([])).await;
+    tx.send(Ok(ModelEvent::ThinkingDelta("partial".into())))
+        .await
+        .unwrap();
+    let Event::ThinkingDelta { item_id, .. } = turn
+        .until(|event| matches!(event, Event::ThinkingDelta { .. }))
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        turn.snapshot().await.assistant_draft,
+        Some(AssistantDraft {
+            item_id,
+            blocks: vec![AssistantBlock::Thinking {
+                text: "partial".into(),
+                duration_ms: None
+            }],
+        })
+    );
+
+    turn.cancel().await;
+    let (snapshot, events, journal) = fixture.finish(turn).await;
+    assert_cancelled(&events);
+    assert!(tx.is_closed());
+    assert_eq!(snapshot.assistant_draft, None);
+    assert!(matches!(
+        snapshot.items.as_slice(),
+        [Item::UserMessage { .. }]
+    ));
+    assert!(matches!(
+        journal.as_slice(),
+        [
+            JournalEntry::TurnStarted { .. },
+            JournalEntry::TurnFinished {
+                outcome: TurnOutcome::Cancelled,
+                ..
+            },
+        ]
+    ));
 }

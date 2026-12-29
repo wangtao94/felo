@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-use felo_protocol::{OpaqueBlock, ToolCallOutcome};
+use felo_protocol::{AssistantBlock, OpaqueBlock, ToolCallOutcome};
 
 use crate::{
     ProjectInstruction,
@@ -81,12 +81,16 @@ impl ContextBuilder for FullHistoryContextBuilder {
                     messages.push(ChatMessage::User { text: text.clone() });
                 }
                 JournalEntry::AssistantMessageCommitted {
-                    text,
+                    blocks,
                     opaque_blocks,
                     ..
                 } => {
                     let message = assistant.get_or_insert_with(AssistantMessage::default);
-                    message.text.push_str(text);
+                    for block in blocks {
+                        if let AssistantBlock::Text { text } = block {
+                            message.text.push_str(text);
+                        }
+                    }
                     message.opaque_blocks.extend(opaque_blocks.iter().cloned());
                 }
                 JournalEntry::ToolCallProposed {

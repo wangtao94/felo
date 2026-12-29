@@ -11,9 +11,10 @@ use std::{
 };
 
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, ErrorInfo, Event, ItemId, OpaqueBlock,
+    ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, ErrorInfo, Event, ItemId,
     SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -122,14 +123,7 @@ impl TurnRunner {
         for _ in 0..self.max_steps {
             let step = self.collect_model_step(turn, session, &cancel).await?;
             check_cancel(&cancel)?;
-            let assistant =
-                step.assistant_item_id
-                    .map(|item_id| JournalEntry::AssistantMessageCommitted {
-                        turn_id: turn.id.clone(),
-                        item_id,
-                        text: step.text,
-                        opaque_blocks: step.opaque_blocks,
-                    });
+            let assistant = step.assistant;
 
             let error = match (step.stop_reason, step.tool_calls.is_empty()) {
                 (StopReason::EndTurn, true) => return Ok(assistant),
@@ -202,9 +196,10 @@ impl TurnRunner {
         check_cancel(cancel)?;
         let mut stream = stream.map_err(|error| TurnStop::Failed(error.to_error_info()))?;
         turn.phase(TurnPhase::Streaming);
-        // Buffer text and tool calls until the finish reason is validated, then commit them together.
+        // Buffer assistant blocks and tool calls until the finish reason is validated.
         let mut assistant_item_id = None;
-        let mut text = String::new();
+        let mut blocks = Vec::new();
+        let mut thinking_started = None;
         let mut opaque_blocks = Vec::new();
         let mut tool_calls = Vec::new();
         let stop_reason = loop {
@@ -220,16 +215,51 @@ impl TurnRunner {
                 ))
             });
             match event {
-                Ok(ModelEvent::TextDelta(delta)) if !delta.is_empty() => {
+                Ok(ModelEvent::ThinkingDelta(delta)) if !delta.is_empty() => {
                     let item_id = assistant_item_id
                         .get_or_insert_with(|| turn.next_item())
                         .clone();
-                    text.push_str(&delta);
+                    if let Some(AssistantBlock::Thinking { text, .. }) = blocks.last_mut() {
+                        text.push_str(&delta);
+                    } else {
+                        blocks.push(AssistantBlock::Thinking {
+                            text: delta.clone(),
+                            duration_ms: None,
+                        });
+                        thinking_started = Some(Instant::now());
+                    }
+                    turn.emit(Event::ThinkingDelta { item_id, delta });
+                }
+                Ok(ModelEvent::ThinkingRedacted) => {
+                    finalize_thinking(&mut thinking_started, &mut blocks);
+                    let item_id = assistant_item_id.get_or_insert_with(|| turn.next_item());
+                    if !matches!(blocks.last(), Some(AssistantBlock::RedactedThinking)) {
+                        blocks.push(AssistantBlock::RedactedThinking);
+                        turn.emit(Event::ThinkingRedacted {
+                            item_id: item_id.clone(),
+                        });
+                    }
+                }
+                Ok(ModelEvent::TextDelta(delta)) if !delta.is_empty() => {
+                    finalize_thinking(&mut thinking_started, &mut blocks);
+                    let item_id = assistant_item_id
+                        .get_or_insert_with(|| turn.next_item())
+                        .clone();
+                    if let Some(AssistantBlock::Text { text }) = blocks.last_mut() {
+                        text.push_str(&delta);
+                    } else {
+                        blocks.push(AssistantBlock::Text {
+                            text: delta.clone(),
+                        });
+                    }
                     turn.emit(Event::TextDelta { item_id, delta });
                 }
-                Ok(ModelEvent::TextDelta(_)) => {}
+                Ok(ModelEvent::ThinkingDelta(_) | ModelEvent::TextDelta(_)) => {}
                 Ok(ModelEvent::OpaqueBlock(block)) => opaque_blocks.push(block),
-                Ok(ModelEvent::ToolCallComplete(call)) => tool_calls.push(call),
+                Ok(ModelEvent::ToolCallComplete(call)) => {
+                    finalize_thinking(&mut thinking_started, &mut blocks);
+                    tool_calls.push(call);
+                }
                 Ok(ModelEvent::Usage(usage)) => {
                     turn.record(JournalEntry::UsageRecorded {
                         turn_id: turn.id.clone(),
@@ -239,17 +269,23 @@ impl TurnRunner {
                     .map_err(TurnStop::from_store)?;
                     turn.emit(Event::UsageUpdated { usage });
                 }
-                Ok(ModelEvent::Done { stop_reason }) => break stop_reason,
+                Ok(ModelEvent::Done { stop_reason }) => {
+                    finalize_thinking(&mut thinking_started, &mut blocks);
+                    break stop_reason;
+                }
                 Err(error) => return Err(TurnStop::Failed(error.to_error_info())),
             }
         };
-        if !opaque_blocks.is_empty() {
-            assistant_item_id.get_or_insert_with(|| turn.next_item());
-        }
+        let assistant = (!blocks.is_empty() || !opaque_blocks.is_empty()).then(|| {
+            JournalEntry::AssistantMessageCommitted {
+                turn_id: turn.id.clone(),
+                item_id: assistant_item_id.unwrap_or_else(|| turn.next_item()),
+                blocks,
+                opaque_blocks,
+            }
+        });
         Ok(ModelStep {
-            assistant_item_id,
-            text,
-            opaque_blocks,
+            assistant,
             tool_calls,
             stop_reason,
         })
@@ -514,10 +550,16 @@ impl PendingToolCall {
     }
 }
 
+fn finalize_thinking(thinking_started: &mut Option<Instant>, blocks: &mut [AssistantBlock]) {
+    if let Some(started) = thinking_started.take()
+        && let Some(AssistantBlock::Thinking { duration_ms, .. }) = blocks.last_mut()
+    {
+        *duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    }
+}
+
 struct ModelStep {
-    assistant_item_id: Option<ItemId>,
-    text: String,
-    opaque_blocks: Vec<OpaqueBlock>,
+    assistant: Option<JournalEntry>,
     tool_calls: Vec<ProposedToolCall>,
     stop_reason: StopReason,
 }
@@ -596,18 +638,18 @@ impl TurnExecution<'_> {
 
     async fn record_batch(&self, entries: Vec<JournalEntry>) -> Result<(), CoreError> {
         let records = self.store.append_entries(self.session_id, entries).await?;
-        // Commit the text in the same batch as the proposals or completed turn before publishing events.
+        // Commit the assistant message in the same batch as the proposals or completed turn before publishing events.
         for record in records {
             if let JournalEntry::AssistantMessageCommitted {
                 item_id,
-                text,
+                blocks,
                 opaque_blocks,
                 ..
             } = record.entry
             {
                 self.emit(Event::AssistantMessageCommitted {
                     item_id,
-                    text,
+                    blocks,
                     opaque_blocks,
                 });
             }

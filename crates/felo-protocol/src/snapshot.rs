@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActiveTurn, ApprovalRequest, ErrorInfo, FinishedTurn, ItemId, LoadedInstruction, OpaqueBlock,
-    SessionId, TokenUsage, ToolCallId, ToolCallStatus, ToolPreview,
+    ActiveTurn, ApprovalRequest, AssistantBlock, ErrorInfo, FinishedTurn, ItemId,
+    LoadedInstruction, OpaqueBlock, SessionId, TokenUsage, ToolCallId, ToolCallStatus, ToolPreview,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,7 +14,7 @@ pub enum Item {
     },
     AssistantMessage {
         id: ItemId,
-        text: String,
+        blocks: Vec<AssistantBlock>,
         opaque_blocks: Vec<OpaqueBlock>,
     },
     ToolCall {
@@ -33,7 +33,7 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssistantDraft {
     pub item_id: ItemId,
-    pub text: String,
+    pub blocks: Vec<AssistantBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

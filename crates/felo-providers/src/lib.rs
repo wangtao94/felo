@@ -7,7 +7,7 @@ mod http;
 mod openai_chat;
 mod sse;
 
-pub use anthropic::{AnthropicConfig, AnthropicProvider};
+pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicThinking};
 pub use openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 
 use felo_protocol::ToolCallOutcome;

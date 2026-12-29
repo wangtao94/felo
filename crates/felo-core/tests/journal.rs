@@ -8,8 +8,8 @@ use felo_core::{
     SqliteSessionStore, ToolSpec,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, ErrorInfo, OpaqueBlock, TokenUsage, ToolCallOutcome,
-    ToolOutput, ToolPreview, TurnOutcome,
+    ApprovalDecision, ApprovalRequest, AssistantBlock, ErrorInfo, OpaqueBlock, TokenUsage,
+    ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,7 @@ fn assistant(turn: &str, item: &str, text: &str, opaque_blocks: Vec<OpaqueBlock>
     JournalEntry::AssistantMessageCommitted {
         turn_id: turn.into(),
         item_id: item.into(),
-        text: text.into(),
+        blocks: vec![AssistantBlock::Text { text: text.into() }],
         opaque_blocks,
     }
 }
@@ -466,7 +466,7 @@ fn turn_finished_entry_round_trips_with_the_outcome() {
 }
 
 #[test]
-fn full_history_merges_tool_calls_and_preserves_opaque_blocks() {
+fn full_history_merges_tool_calls_and_text_only_and_preserves_opaque_blocks() {
     let own = OpaqueBlock {
         provider: "provider-a".into(),
         schema_version: 2,
@@ -484,12 +484,21 @@ fn full_history_merges_tool_calls_and_preserves_opaque_blocks() {
     };
     let journal = records([
         start("first", "user-1", "hello"),
-        assistant(
-            "first",
-            "assistant-1",
-            "Checking ",
-            vec![foreign.clone(), own.clone()],
-        ),
+        JournalEntry::AssistantMessageCommitted {
+            turn_id: "first".into(),
+            item_id: "assistant-1".into(),
+            blocks: vec![
+                AssistantBlock::Thinking {
+                    text: "Keep internal".into(),
+                    duration_ms: Some(20),
+                },
+                AssistantBlock::Text {
+                    text: "Checking ".into(),
+                },
+                AssistantBlock::RedactedThinking,
+            ],
+            opaque_blocks: vec![foreign.clone(), own.clone()],
+        },
         assistant("first", "assistant-2", "the file", vec![]),
         propose("first", "tool-1", "call", "read"),
         propose("first", "tool-2", "other-call", "search"),

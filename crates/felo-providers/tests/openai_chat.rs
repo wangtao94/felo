@@ -387,12 +387,13 @@ async fn harness_replays_tool_results_and_persists_usage_across_model_steps() {
             "choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 2,
                 "prompt_tokens_details": {"cached_tokens": 3}}
         }));
+        let reasoning = frame(json!({"choices": [{"delta": {"reasoning_content": "Need echo"}}]}));
         write_response(
             &mut socket,
             "200 OK",
             SSE,
             "",
-            &format!("{TOOL}{usage}{DONE}"),
+            &format!("{reasoning}{TOOL}{usage}{DONE}"),
         )
         .await;
         let (mut socket, _, body) = accept_request(&listener).await;
@@ -401,7 +402,8 @@ async fn harness_replays_tool_results_and_persists_usage_across_model_steps() {
         assert_eq!(
             messages[1],
             json!({
-                "role":"assistant","content":null,"tool_calls":[{"id":"call_0","type":"function",
+                "role":"assistant","content":null,"reasoning_content":"Need echo",
+                "tool_calls":[{"id":"call_0","type":"function",
                     "function":{"name":"echo","arguments":"{\"input\":\"ok\"}"}
                 }]
             })
@@ -1045,5 +1047,127 @@ async fn preserves_the_base_url_prefix_and_query_in_request_targets() {
             head.lines().next().unwrap(),
             format!("POST {target} HTTP/1.1")
         );
+    }
+}
+
+#[tokio::test]
+async fn streams_first_nonempty_reasoning_field_before_content_and_preserves_the_first_alias() {
+    let delta = |fields| frame(json!({"choices": [{"delta": fields}]}));
+    let wire = delta(json!({
+        "reasoning_content": "first", "reasoning": "duplicate", "reasoning_text": "duplicate",
+        "content": "answer",
+    })) + &delta(json!({
+        "reasoning_content": "", "reasoning": " second", "reasoning_text": "duplicate",
+    })) + &delta(json!({
+        "reasoning_content": null, "reasoning": "", "reasoning_text": " third",
+    })) + &delta(json!({
+        "reasoning_content": "", "reasoning": "", "reasoning_text": "",
+    })) + STOP
+        + DONE;
+    let opaque = |field, text| {
+        ModelEvent::OpaqueBlock(OpaqueBlock {
+            provider: OpenAiChatProvider::PROVIDER_NAME.into(),
+            schema_version: 1,
+            data: json!({"field": field, "text": text}),
+        })
+    };
+    let done = ModelEvent::Done {
+        stop_reason: StopReason::EndTurn,
+    };
+    assert_eq!(
+        successful(response_events(wire, None).await),
+        [
+            ModelEvent::ThinkingDelta("first".into()),
+            ModelEvent::TextDelta("answer".into()),
+            ModelEvent::ThinkingDelta(" second".into()),
+            ModelEvent::ThinkingDelta(" third".into()),
+            opaque("reasoning_content", "first second third"),
+            done.clone(),
+        ]
+    );
+
+    for field in ["reasoning", "reasoning_text"] {
+        let wire = delta(json!({(field): "only"})) + STOP + DONE;
+        assert_eq!(
+            successful(response_events(wire, None).await),
+            [
+                ModelEvent::ThinkingDelta("only".into()),
+                opaque(field, "only"),
+                done.clone()
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn replays_only_the_last_valid_current_turn_reasoning_block() {
+    let opaque = |field: &str, text: Value| OpaqueBlock {
+        provider: OpenAiChatProvider::PROVIDER_NAME.into(),
+        schema_version: 1,
+        data: json!({"field": field, "text": text}),
+    };
+    let assistant = |opaque_blocks| ChatMessage::Assistant {
+        text: String::new(),
+        tool_calls: vec![ProposedToolCall {
+            id: "call_0".into(),
+            name: "echo".into(),
+            arguments: json!({}),
+        }],
+        opaque_blocks,
+    };
+    let user = |text: &str| ChatMessage::User { text: text.into() };
+    let result = || ChatMessage::ToolResult {
+        tool_call_id: "call_0".into(),
+        tool_name: "echo".into(),
+        outcome: ToolCallOutcome::Succeeded {
+            output: ToolOutput {
+                content: "ok".into(),
+                truncated: false,
+                original_bytes: None,
+            },
+        },
+    };
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        let messages = vec![
+            user("old turn"),
+            assistant(vec![opaque(
+                "reasoning_content",
+                json!("historical reasoning"),
+            )]),
+            result(),
+            user("current turn"),
+            assistant(vec![
+                opaque("reasoning_content", json!("superseded")),
+                opaque(field, json!("current reasoning")),
+                OpaqueBlock {
+                    provider: "anthropic".into(),
+                    ..opaque(field, json!("foreign"))
+                },
+                OpaqueBlock {
+                    schema_version: 2,
+                    ..opaque(field, json!("future"))
+                },
+                opaque("content", json!("invalid field")),
+                opaque(field, json!(12)),
+                opaque(field, json!("")),
+            ]),
+            result(),
+        ];
+        let body = capture_request(
+            ModelRequest {
+                messages,
+                ..request()
+            },
+            false,
+        )
+        .await;
+        let expected_assistant = json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "echo", "arguments": "{}"}}],
+        });
+        assert_eq!(body["messages"][1], expected_assistant);
+        let mut expected_current = expected_assistant;
+        expected_current[field] = json!("current reasoning");
+        assert_eq!(body["messages"][4], expected_current);
     }
 }

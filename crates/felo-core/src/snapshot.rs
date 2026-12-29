@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use felo_protocol::{
-    ActiveTurn, ApprovalRequest, AssistantDraft, Event, FinishedTurn, Item, ItemId,
+    ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, Event, FinishedTurn, Item, ItemId,
     LoadedInstruction, OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallStatus, ToolPreview,
     TurnId, TurnOutcome, TurnPhase,
 };
@@ -63,11 +63,11 @@ impl SnapshotProjector {
             }
             JournalEntry::AssistantMessageCommitted {
                 item_id,
-                text,
+                blocks,
                 opaque_blocks,
                 ..
             } => {
-                self.commit_message(item_id, text, opaque_blocks);
+                self.commit_message(item_id, blocks, opaque_blocks);
             }
             JournalEntry::ToolCallProposed {
                 item_id,
@@ -228,27 +228,40 @@ impl SnapshotProjector {
             }
             _ if turn_id.is_some() && !self.is_active(turn_id) => {}
             Event::TurnPhaseChanged { phase } => self.set_turn_phase(*phase),
-            Event::TextDelta { item_id, delta } => {
-                if let Some(draft) = self
-                    .snapshot
-                    .assistant_draft
-                    .as_mut()
-                    .filter(|draft| draft.item_id == *item_id)
-                {
-                    draft.text.push_str(delta);
+            Event::ThinkingDelta { item_id, delta } if !delta.is_empty() => {
+                let blocks = self.draft_blocks(item_id);
+                if let Some(AssistantBlock::Thinking { text, .. }) = blocks.last_mut() {
+                    text.push_str(delta);
                 } else {
-                    self.snapshot.assistant_draft = Some(AssistantDraft {
-                        item_id: item_id.clone(),
+                    blocks.push(AssistantBlock::Thinking {
+                        text: delta.clone(),
+                        duration_ms: None,
+                    });
+                }
+            }
+            Event::ThinkingRedacted { item_id } => {
+                let blocks = self.draft_blocks(item_id);
+                if !matches!(blocks.last(), Some(AssistantBlock::RedactedThinking)) {
+                    blocks.push(AssistantBlock::RedactedThinking);
+                }
+            }
+            Event::TextDelta { item_id, delta } if !delta.is_empty() => {
+                let blocks = self.draft_blocks(item_id);
+                if let Some(AssistantBlock::Text { text }) = blocks.last_mut() {
+                    text.push_str(delta);
+                } else {
+                    blocks.push(AssistantBlock::Text {
                         text: delta.clone(),
                     });
                 }
             }
+            Event::ThinkingDelta { .. } | Event::TextDelta { .. } => {}
             Event::AssistantMessageCommitted {
                 item_id,
-                text,
+                blocks,
                 opaque_blocks,
             } => {
-                self.commit_message(item_id, text, opaque_blocks);
+                self.commit_message(item_id, blocks, opaque_blocks);
             }
             Event::ToolCallUpdated {
                 item_id,
@@ -361,11 +374,32 @@ impl SnapshotProjector {
         }
     }
 
-    fn commit_message(&mut self, item_id: &ItemId, text: &str, opaque_blocks: &[OpaqueBlock]) {
+    fn draft_blocks(&mut self, item_id: &ItemId) -> &mut Vec<AssistantBlock> {
+        let draft = &mut self.snapshot.assistant_draft;
+        if draft
+            .as_ref()
+            .is_some_and(|draft| draft.item_id != *item_id)
+        {
+            *draft = None;
+        }
+        &mut draft
+            .get_or_insert_with(|| AssistantDraft {
+                item_id: item_id.clone(),
+                blocks: Vec::new(),
+            })
+            .blocks
+    }
+
+    fn commit_message(
+        &mut self,
+        item_id: &ItemId,
+        blocks: &[AssistantBlock],
+        opaque_blocks: &[OpaqueBlock],
+    ) {
         self.snapshot.assistant_draft = None;
         self.snapshot.items.push(Item::AssistantMessage {
             id: item_id.clone(),
-            text: text.into(),
+            blocks: blocks.to_vec(),
             opaque_blocks: opaque_blocks.to_vec(),
         });
     }

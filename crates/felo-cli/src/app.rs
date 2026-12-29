@@ -1,8 +1,9 @@
 //! Assembles the harness and drives the terminal through commands and events.
 
 use std::{
-    io::Write,
-    path::Path,
+    collections::HashSet,
+    io::{self, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -12,13 +13,12 @@ use std::{
 };
 
 use felo::core::{
-    ApprovalGate, EventReceiver, EventRecvError, Harness, InMemorySessionStore,
-    InteractiveApprovalGate, ModelProvider, StaticToolProvider, Tool, ToolProvider,
-    YoloApprovalGate,
+    ApprovalGate, EventReceiver, EventRecvError, Harness, InteractiveApprovalGate, ModelProvider,
+    SessionStore, StaticToolProvider, Tool, ToolProvider, YoloApprovalGate,
 };
 use felo::protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, Command, CommandId, Event,
-    EventEnvelope, Item, SessionId, TokenUsage, ToolCallStatus, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope, Item,
+    SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome,
 };
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use tokio::{
@@ -27,7 +27,7 @@ use tokio::{
     time::{self, Interval, MissedTickBehavior},
 };
 
-use crate::render::TerminalView;
+use crate::render::{BlockKind, TerminalView, format_usage, terminal_text};
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -59,7 +59,7 @@ fn default_tool_provider() -> Arc<dyn ToolProvider> {
 
 fn default_system_prompt(workspace: &Path) -> String {
     format!(
-        "工作区：{}。先定位相关代码，再做最小修改并运行适当的验证。尊重用户拒绝，说明结果。",
+        "Workspace: {}. Locate the relevant code, make minimal changes, and run appropriate checks. Respect denied approvals and report the results.",
         workspace.display()
     )
 }
@@ -67,7 +67,9 @@ fn default_system_prompt(workspace: &Path) -> String {
 /// Assembles the in-process harness used by the CLI.
 pub fn build_harness(
     provider: Arc<dyn ModelProvider>,
+    store: Arc<dyn SessionStore>,
     workspace: &Path,
+    global_instruction_file: Option<PathBuf>,
     yolo: bool,
     rt: &Handle,
 ) -> Harness {
@@ -76,17 +78,30 @@ pub fn build_harness(
     } else {
         Arc::new(InteractiveApprovalGate::new())
     };
-    Harness::builder(provider, Arc::new(InMemorySessionStore::new()))
+    let mut builder = Harness::builder(provider, store)
         .tools(default_tool_provider())
         .approval_gate(gate)
-        .system_prompt(default_system_prompt(workspace))
-        .spawn(rt)
+        .system_prompt(default_system_prompt(workspace));
+    if let Some(path) = global_instruction_file {
+        builder = builder.global_instruction_file(path);
+    }
+    builder.spawn(rt)
 }
 
 fn command_id() -> CommandId {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     CommandId::new(format!("cmd-{seq}"))
+}
+
+/// Selects a new session or mounts a saved one.
+pub enum SessionTarget<'a> {
+    New {
+        workspace: &'a Path,
+        provider: &'a str,
+        model: &'a str,
+    },
+    Resume(SessionId),
 }
 
 /// Drives one session through injectable terminal channels.
@@ -104,19 +119,56 @@ impl CliApp<'_> {
     /// Runs a single turn with a startup prompt, or reads prompts interactively.
     pub async fn run(
         mut self,
-        workspace: &Path,
-        provider: &str,
-        model: &str,
+        target: SessionTarget<'_>,
         prompt: Option<String>,
     ) -> AppResult<ExitCode> {
-        let path = workspace.to_str().ok_or("Workspace path must be UTF-8")?;
-        let session = self.handle.create_session(path, provider, model).await?;
-        if let Some(prompt) = prompt {
-            return Ok(match self.turn(&session.id, prompt).await? {
-                TurnOutcome::Completed => ExitCode::SUCCESS,
-                TurnOutcome::Failed | TurnOutcome::Cancelled => ExitCode::FAILURE,
-            });
+        let resumed = matches!(target, SessionTarget::Resume(_));
+        let session_id = match target {
+            SessionTarget::New {
+                workspace,
+                provider,
+                model,
+            } => {
+                let path = workspace.to_str().ok_or("Workspace path must be UTF-8")?;
+                self.handle.create_session(path, provider, model).await?.id
+            }
+            SessionTarget::Resume(session_id) => session_id,
+        };
+        let (initial, events) = self.handle.subscribe(&session_id).await?;
+        let mut seen_instructions = HashSet::new();
+        if resumed {
+            self.resume_summary(&initial)?;
+        } else if prompt.is_none() {
+            writeln!(
+                self.out,
+                "[session] {} ({} / {})",
+                terminal_text(session_id.as_str()),
+                terminal_text(&initial.provider),
+                terminal_text(&initial.model),
+            )?;
         }
+        TerminalView::new(self.out, self.err, self.tty).instructions(
+            &initial.loaded_instructions,
+            &mut seen_instructions,
+            false,
+        )?;
+        if let Some(prompt) = prompt {
+            return Ok(
+                match self
+                    .turn(
+                        &session_id,
+                        prompt,
+                        (initial, events),
+                        &mut seen_instructions,
+                    )
+                    .await?
+                {
+                    TurnOutcome::Completed => ExitCode::SUCCESS,
+                    TurnOutcome::Failed | TurnOutcome::Cancelled => ExitCode::FAILURE,
+                },
+            );
+        }
+        let mut subscription = Some((initial, events));
         loop {
             TerminalView::new(self.out, self.err, self.tty).prompt()?;
             let line = tokio::select! {
@@ -128,15 +180,68 @@ impl CliApp<'_> {
                 None | Some("/exit" | "/quit") => break,
                 Some("") => {}
                 Some(prompt) => {
-                    self.turn(&session.id, prompt.into()).await?;
+                    let subscribed = match subscription.take() {
+                        Some(subscribed) => subscribed,
+                        None => self.handle.subscribe(&session_id).await?,
+                    };
+                    self.turn(
+                        &session_id,
+                        prompt.into(),
+                        subscribed,
+                        &mut seen_instructions,
+                    )
+                    .await?;
                 }
             }
         }
         Ok(ExitCode::SUCCESS)
     }
 
-    async fn turn(&mut self, session: &SessionId, text: String) -> AppResult<TurnOutcome> {
-        let (initial, events) = self.handle.subscribe(session).await?;
+    fn resume_summary(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        writeln!(
+            self.out,
+            "[resumed] {} ({} / {}) workspace: {}",
+            terminal_text(snapshot.session_id.as_str()),
+            terminal_text(&snapshot.provider),
+            terminal_text(&snapshot.model),
+            terminal_text(&snapshot.workspace_path),
+        )?;
+        write!(self.out, "[history] {} items", snapshot.items.len())?;
+        let usage = &snapshot.usage;
+        if usage.input_tokens != 0
+            || usage.output_tokens != 0
+            || usage.cache_read_tokens.unwrap_or(0) != 0
+            || usage.cache_write_tokens.unwrap_or(0) != 0
+        {
+            write!(self.out, " | session: {}", format_usage(usage))?;
+        }
+        writeln!(self.out)?;
+        if snapshot.items.iter().any(|item| {
+            matches!(
+                item,
+                Item::ToolCall {
+                    status: ToolCallStatus::Finished {
+                        outcome: ToolCallOutcome::InterruptedUnknown
+                    },
+                    ..
+                }
+            )
+        }) {
+            writeln!(
+                self.out,
+                "[warning] Interrupted tool side effects were NOT replayed (InterruptedUnknown)."
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn turn(
+        &mut self,
+        session: &SessionId,
+        text: String,
+        (initial, events): (SessionSnapshot, EventReceiver),
+        seen_instructions: &mut HashSet<String>,
+    ) -> AppResult<TurnOutcome> {
         self.handle
             .send(Command::Submit {
                 command_id: command_id(),
@@ -164,12 +269,9 @@ impl CliApp<'_> {
             cancel_requested: false,
             cancelling: false,
             lagged: false,
-            usage: TokenUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-            },
+            turn_usage: TokenUsage::default(),
+            session_usage: initial.usage,
+            seen_instructions,
             view,
             animation,
         }
@@ -194,7 +296,9 @@ struct TurnLoop<'a> {
     cancel_requested: bool,
     cancelling: bool,
     lagged: bool,
-    usage: TokenUsage,
+    turn_usage: TokenUsage,
+    session_usage: TokenUsage,
+    seen_instructions: &'a mut HashSet<String>,
     view: TerminalView<'a>,
     animation: Interval,
 }
@@ -240,7 +344,8 @@ impl TurnLoop<'_> {
                 let _ = self.cancel.try_recv();
             }
         }
-        self.view.finish_turn(outcome, &self.usage, self.lagged)?;
+        self.view
+            .finish_turn(outcome, &self.turn_usage, &self.session_usage, self.lagged)?;
         Ok(outcome)
     }
 
@@ -270,14 +375,16 @@ impl TurnLoop<'_> {
         self.events = receiver;
         self.watermark = (snapshot.stream_epoch, snapshot.last_event_seq);
 
+        self.session_usage = snapshot.usage;
+        self.view
+            .instructions(&snapshot.loaded_instructions, self.seen_instructions, true)?;
         for item in snapshot.items.into_iter().skip(self.initial_items) {
             if let Item::AssistantMessage { id, blocks, .. } = item {
-                self.view.restore_text(id, &assistant_text(blocks))?;
+                self.view.restore_assistant(id, &blocks)?;
             }
         }
         if let Some(draft) = snapshot.assistant_draft {
-            self.view
-                .restore_text(draft.item_id, &assistant_text(draft.blocks))?;
+            self.view.restore_assistant(draft.item_id, &draft.blocks)?;
         }
         self.active = snapshot.active_turn.map(|turn| turn.id);
         if self.active.is_none()
@@ -377,11 +484,22 @@ impl TurnLoop<'_> {
         self.watermark.1 = envelope.event_seq;
         match envelope.payload {
             Event::TurnStarted { .. } => self.active = envelope.turn_id,
-            Event::TextDelta { item_id, delta } => self.view.text_delta(item_id, &delta)?,
+            Event::TextDelta { item_id, delta } => {
+                self.view
+                    .assistant_delta(item_id, BlockKind::Text, &delta)?;
+            }
+            Event::ThinkingDelta { item_id, delta } => {
+                self.view
+                    .assistant_delta(item_id, BlockKind::Thinking, &delta)?;
+            }
+            Event::ThinkingRedacted { item_id } => {
+                self.view
+                    .assistant_delta(item_id, BlockKind::Redacted, "[redacted thinking]")?;
+            }
             Event::AssistantMessageCommitted {
                 item_id, blocks, ..
             } => {
-                self.view.commit_text(item_id, &assistant_text(blocks))?;
+                self.view.commit_assistant(item_id, &blocks)?;
             }
             Event::ToolCallUpdated {
                 item_id,
@@ -416,30 +534,22 @@ impl TurnLoop<'_> {
                 self.approval = Some(ApprovalPrompt::Decision(request));
             }
             Event::UsageUpdated { usage: delta } => {
-                self.usage.input_tokens += delta.input_tokens;
-                self.usage.output_tokens += delta.output_tokens;
+                self.turn_usage.accumulate(&delta);
+                self.session_usage.accumulate(&delta);
+            }
+            Event::InstructionsLoaded { instructions } => {
+                self.view
+                    .instructions(&instructions, self.seen_instructions, true)?;
+            }
+            Event::SessionModelUpdated { provider, model } => {
+                self.view.model_updated(&provider, &model)?;
             }
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
             Event::TurnFinished { outcome } => return Ok(Some(outcome)),
-            Event::ThinkingDelta { .. }
-            | Event::ThinkingRedacted { .. }
-            | Event::TurnPhaseChanged { .. }
-            | Event::ApprovalRequested { .. }
-            | Event::InstructionsLoaded { .. }
-            | Event::SessionModelUpdated { .. } => {}
+            Event::TurnPhaseChanged { .. } | Event::ApprovalRequested { .. } => {}
         }
         Ok(None)
     }
-}
-
-fn assistant_text(blocks: Vec<AssistantBlock>) -> String {
-    blocks
-        .into_iter()
-        .filter_map(|block| match block {
-            AssistantBlock::Text { text } => Some(text),
-            _ => None,
-        })
-        .collect()
 }
 
 fn is_allow(answer: &str) -> bool {

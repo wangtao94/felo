@@ -1,13 +1,13 @@
 //! Renders terminal output, deduplicates text, and updates TTY lines in place.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, Write},
 };
 
 use felo::protocol::{
-    ApprovalRequest, ErrorInfo, ItemId, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolPreview,
-    TurnOutcome,
+    ApprovalRequest, AssistantBlock, ErrorInfo, ItemId, LoadedInstruction, TokenUsage,
+    ToolCallOutcome, ToolCallStatus, ToolPreview, TurnOutcome,
 };
 
 const APPROVAL_PROMPT: &str = "│ Approve? [y/n]: ";
@@ -21,11 +21,23 @@ pub(crate) struct TerminalView<'a> {
     tty: bool,
     open_line: Option<OpenLine>,
     approved_item: Option<ItemId>,
-    printed: HashMap<ItemId, usize>,
+    printed: HashMap<ItemId, Vec<BlockProgress>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockKind {
+    Text,
+    Thinking,
+    Redacted,
+}
+
+struct BlockProgress {
+    kind: BlockKind,
+    bytes: usize,
 }
 
 enum OpenLine {
-    Text(ItemId),
+    Assistant(ItemId),
     Tool {
         item_id: ItemId,
         label: String,
@@ -54,42 +66,133 @@ impl<'a> TerminalView<'a> {
         self.out.flush()
     }
 
-    pub(crate) fn text_delta(&mut self, item_id: ItemId, delta: &str) -> io::Result<()> {
+    pub(crate) fn assistant_delta(
+        &mut self,
+        item_id: ItemId,
+        kind: BlockKind,
+        delta: &str,
+    ) -> io::Result<()> {
         if delta.is_empty() {
             return Ok(());
         }
-        self.approved_item = None;
-        if !matches!(&self.open_line, Some(OpenLine::Text(id)) if *id == item_id) {
-            self.end_line()?;
+        let blocks = self.printed.entry(item_id.clone()).or_default();
+        let starts_block = blocks.last().is_none_or(|block| block.kind != kind);
+        if starts_block {
+            blocks.push(BlockProgress { kind, bytes: 0 });
+        } else if kind == BlockKind::Redacted {
+            return Ok(());
         }
-        write_text(
-            self.out,
-            self.printed.entry(item_id.clone()).or_default(),
-            delta,
-        )?;
-        self.out.flush()?;
-        self.open_line = (!delta.ends_with('\n')).then_some(OpenLine::Text(item_id));
-        Ok(())
+        blocks.last_mut().expect("current block").bytes += delta.len();
+        self.write_assistant(&item_id, kind, starts_block, delta)
     }
 
-    pub(crate) fn commit_text(&mut self, item_id: ItemId, text: &str) -> io::Result<()> {
+    pub(crate) fn commit_assistant(
+        &mut self,
+        item_id: ItemId,
+        blocks: &[AssistantBlock],
+    ) -> io::Result<()> {
         self.end_line()?;
-        self.restore_text(item_id, text)
+        self.restore_assistant(item_id, blocks)
     }
 
-    pub(crate) fn restore_text(&mut self, item_id: ItemId, text: &str) -> io::Result<()> {
-        // Deltas and snapshots share the same text. Print only the UTF-8 suffix missed by the subscriber.
-        let seen = self.printed.get(&item_id).copied().unwrap_or_default();
-        let suffix = text.get(seen..).unwrap_or("");
-        if !suffix.is_empty() {
-            self.end_line()?;
-            self.approved_item = None;
-            write_text(self.out, self.printed.entry(item_id).or_default(), suffix)?;
-            if !suffix.ends_with('\n') {
-                writeln!(self.out)?;
+    pub(crate) fn restore_assistant(
+        &mut self,
+        item_id: ItemId,
+        blocks: &[AssistantBlock],
+    ) -> io::Result<()> {
+        // The core coalesces adjacent deltas of the same kind into one block.
+        for (index, block) in blocks.iter().enumerate() {
+            let (kind, text) = match block {
+                AssistantBlock::Text { text } => (BlockKind::Text, text.as_str()),
+                AssistantBlock::Thinking { text, .. } => (BlockKind::Thinking, text.as_str()),
+                AssistantBlock::RedactedThinking => (BlockKind::Redacted, "[redacted thinking]"),
+            };
+            let printed = self.printed.entry(item_id.clone()).or_default();
+            let seen = printed.get(index).map_or(0, |block| block.bytes);
+            if let Some(suffix) = text.get(seen..).filter(|suffix| !suffix.is_empty()) {
+                if seen == 0 {
+                    printed.push(BlockProgress {
+                        kind,
+                        bytes: text.len(),
+                    });
+                } else {
+                    printed[index].bytes = text.len();
+                }
+                self.write_assistant(&item_id, kind, seen == 0, suffix)?;
             }
         }
+        self.end_line()
+    }
+
+    fn write_assistant(
+        &mut self,
+        item_id: &ItemId,
+        kind: BlockKind,
+        starts_block: bool,
+        delta: &str,
+    ) -> io::Result<()> {
+        self.approved_item = None;
+        let same_line = matches!(&self.open_line, Some(OpenLine::Assistant(id)) if id == item_id);
+        if starts_block || !same_line {
+            self.end_line()?;
+        }
+        let delta = terminal_text(delta);
+        if kind == BlockKind::Text {
+            if starts_block {
+                self.out.write_all("● ".as_bytes())?;
+            }
+            self.out.write_all(delta.as_bytes())?;
+        } else {
+            let prefix = if starts_block || !same_line {
+                "◌ "
+            } else {
+                ""
+            };
+            if self.tty {
+                write!(self.out, "\x1b[2m{prefix}{delta}\x1b[0m")?;
+            } else {
+                write!(self.out, "{prefix}{delta}")?;
+            }
+        }
+        self.open_line = (!delta.ends_with('\n')).then(|| OpenLine::Assistant(item_id.clone()));
+        self.out.flush()
+    }
+
+    pub(crate) fn instructions(
+        &mut self,
+        instructions: &[LoadedInstruction],
+        seen: &mut HashSet<String>,
+        during_turn: bool,
+    ) -> io::Result<()> {
+        let summaries: Vec<_> = instructions
+            .iter()
+            .filter(|instruction| seen.insert(instruction.source.clone()))
+            .map(|instruction| {
+                let source = terminal_text(&instruction.source).replace('\n', "\\n");
+                let truncated = if instruction.truncated {
+                    ", truncated"
+                } else {
+                    ""
+                };
+                format!("{source} ({} B{truncated})", instruction.bytes)
+            })
+            .collect();
+        if !summaries.is_empty() {
+            self.end_line()?;
+            let prefix = if during_turn { "│ " } else { "" };
+            writeln!(self.out, "{prefix}[instructions] {}", summaries.join(", "))?;
+        }
         Ok(())
+    }
+
+    pub(crate) fn model_updated(&mut self, provider: &str, model: &str) -> io::Result<()> {
+        self.end_line()?;
+        writeln!(
+            self.out,
+            "[model] {} / {}",
+            terminal_text(provider),
+            terminal_text(model)
+        )
     }
 
     pub(crate) fn tool_updated(
@@ -268,16 +371,21 @@ impl<'a> TerminalView<'a> {
     pub(crate) fn finish_turn(
         &mut self,
         outcome: TurnOutcome,
-        usage: &TokenUsage,
+        turn_usage: &TokenUsage,
+        session_usage: &TokenUsage,
         lagged: bool,
     ) -> io::Result<()> {
         self.end_line()?;
         let coverage = if lagged { "observed " } else { "" };
-        writeln!(
+        write!(
             self.out,
-            "[{outcome:?}] {coverage}tokens: {} in, {} out",
-            usage.input_tokens, usage.output_tokens
+            "[{outcome:?}] {coverage}tokens: {}",
+            format_usage(turn_usage)
         )?;
+        if session_usage != turn_usage {
+            write!(self.out, " | session: {}", format_usage(session_usage))?;
+        }
+        writeln!(self.out)?;
         self.out.flush()
     }
 
@@ -289,7 +397,7 @@ impl<'a> TerminalView<'a> {
     }
 }
 
-fn terminal_text(text: &str) -> String {
+pub(crate) fn terminal_text(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() && !matches!(c, '\n' | '\t') {
@@ -301,13 +409,23 @@ fn terminal_text(text: &str) -> String {
     escaped
 }
 
-fn write_text(out: &mut dyn Write, seen: &mut usize, text: &str) -> io::Result<()> {
-    if *seen == 0 {
-        out.write_all("● ".as_bytes())?;
+pub(crate) fn format_usage(usage: &TokenUsage) -> String {
+    let mut cache = Vec::new();
+    if let Some(read) = usage.cache_read_tokens {
+        cache.push(format!("{read} read"));
     }
-    out.write_all(text.as_bytes())?;
-    *seen += text.len();
-    Ok(())
+    if let Some(write) = usage.cache_write_tokens {
+        cache.push(format!("{write} write"));
+    }
+    let cache = if cache.is_empty() {
+        String::new()
+    } else {
+        format!(" (cache: {})", cache.join(", "))
+    };
+    format!(
+        "{} in{cache}, {} out",
+        usage.input_tokens, usage.output_tokens
+    )
 }
 
 fn tool_status_line(line: &str, max_chars: usize) -> String {

@@ -18,6 +18,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+directories = "6"
 felo.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 

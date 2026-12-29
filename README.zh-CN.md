@@ -179,7 +179,7 @@ felo = { version = "0.1", default-features = false }
 
 ### 环境要求
 - 支持 **Rust Edition 2024** 的工具链（`rustup update stable`）
-- 任意兼容 OpenAI Chat Completions 协议的模型端点与 API Key（OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等）
+- 兼容 OpenAI Chat Completions 或 Anthropic Messages 协议的模型端点，以及端点要求的 API 密钥
 
 ### 从源码运行
 
@@ -199,14 +199,32 @@ cargo run --package felo-cli --bin felo -- --workspace .
 cargo run --package felo-cli --bin felo -- --workspace . --prompt "总结这个仓库的架构分层"
 ```
 
-使用 `felo --help` 查看完整参数（`--workspace`、`--model`、`--base-url`、`--api-key`、`--yolo`、`--prompt`）。
+使用 `--provider openai_chat`（默认值，别名为 `openai`）或 `--provider anthropic` 选择协议。OpenAI Chat Completions 使用 `OPENAI_MODEL` 和 `OPENAI_API_KEY`，Anthropic Messages 使用 `ANTHROPIC_MODEL` 和 `ANTHROPIC_API_KEY`。可通过 `OPENAI_BASE_URL`、`ANTHROPIC_BASE_URL` 或 `--base-url` 指定端点。
+
+默认使用内存 SQLite。传入 `--persist` 可将会话保存到平台本地数据目录下的 `sessions.db`。若通过 `--db PATH` 或 `FELO_DB_PATH` 自定义数据库，列出或恢复会话时也需使用同一路径。
+
+```bash
+# 保存 Anthropic 会话，并为可识别的模型启用思考
+export ANTHROPIC_API_KEY="your-api-key"
+export ANTHROPIC_MODEL="claude-sonnet-4-6"
+cargo run -p felo-cli -- --provider anthropic --thinking auto --persist
+
+# 列出已保存的会话，再把所选会话的 ID 赋给 SESSION_ID
+cargo run -p felo-cli -- --list-sessions
+cargo run -p felo-cli -- --session "$SESSION_ID"
+
+# 恢复时切换协议和模型
+cargo run -p felo-cli -- --session "$SESSION_ID" --provider openai --model gpt-4o
+```
+
+恢复时默认沿用已保存的工作区、协议和模型。Anthropic 可通过 `--thinking adaptive` 或 `--thinking BUDGET_TOKENS` 显式指定思考模式，并用 `--max-tokens N` 设置输出上限。CLI 会加载平台配置目录中的 `AGENTS.md`（若存在），也可用 `--global-instructions PATH` 或 `FELO_GLOBAL_INSTRUCTIONS` 指定其他文件。使用 `felo --help` 查看完整参数与环境变量。
 
 ## 路线图
 
 详细里程碑边界与出口验收标准见 [`.compass/spec/roadmap.md`](./.compass/spec/roadmap.md)。
 
 - [x] **v0.1 (M0)** — 内核最小闭环、6 个内置工具、审批与取消、OpenAI Chat Completions、可嵌入 `felo` 库与 CLI
-- [ ] **v0.2 (M1)** — SQLite WAL 崩溃安全持久化（`InterruptedUnknown` 禁重放）、Anthropic Messages、项目根 `AGENTS.md` 加载与 Token 统计
+- [ ] **v0.2 (M1)** — SQLite WAL 崩溃恢复（`InterruptedUnknown` 禁重放）、Anthropic Messages、两层项目指令、思考与 Token 统计、CLI 会话恢复与模型切换
 - [ ] **v0.3 (M2)** — 受管后台任务（非阻塞长时 Shell、有界受管日志、独立停止与完成通知）
 - [ ] **v0.4 (M3)** — 交互前端闭环（`felo-app`）：带水位订阅、delta 合批、内联审批与后台任务视图
 - [ ] **v0.5 (M4)** — 上下文工程与日常自举：上下文压缩、渐进式指令 `.md` 加载、Skills（`SKILL.md`）、用户消息排队、只读工具并行与窄范围会话级授权

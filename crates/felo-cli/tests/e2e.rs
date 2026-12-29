@@ -35,6 +35,35 @@ const FIXED: &str = "pub fn answer() -> u32 { 42 }";
 const APPROVE: &str = "│ Approve? [y/n]: ";
 const REASON: &str = "│ Reason (optional): ";
 const REWRITE: &str = "\r\x1b[2K";
+const COLOR_APPROVE: &str = "│ \x1b[33mApprove? [y/n]: \x1b[0m";
+const COLOR_COMPLETED: &str = "\x1b[32m[Completed]\x1b[0m";
+
+fn strip_sgr(output: &str) -> String {
+    let mut plain = String::new();
+    let mut styled = false;
+    let mut parts = output.split("\x1b[");
+    plain.push_str(parts.next().unwrap());
+    for part in parts {
+        if let Some(rest) = part.strip_prefix("2K") {
+            assert!(!styled, "line rewritten with an active style");
+            plain.push_str("\x1b[2K");
+            plain.push_str(rest);
+            continue;
+        }
+        let (code, rest) = part.split_once('m').expect("invalid SGR sequence");
+        match code {
+            "0" => assert!(styled, "reset without an active style"),
+            "2" | "31" | "32" | "33" | "35" | "36" | "1;33" | "1;36" => {
+                assert!(!styled, "nested styles")
+            }
+            _ => panic!("unexpected SGR code {code}"),
+        }
+        styled = code != "0";
+        plain.push_str(rest);
+    }
+    assert!(!styled, "style left active");
+    plain
+}
 
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -216,7 +245,7 @@ async fn run(
         workspace,
         steps,
         yolo,
-        false,
+        (false, false),
         pause,
         Some("Fix and verify the project"),
         drive,
@@ -228,7 +257,7 @@ async fn run_app(
     workspace: &Path,
     steps: Vec<Step>,
     yolo: bool,
-    tty: bool,
+    (tty, color): (bool, bool),
     pause: Option<std::sync::mpsc::Receiver<()>>,
     prompt: Option<&str>,
     drive: impl AsyncFnOnce(Terminal),
@@ -269,6 +298,7 @@ async fn run_app(
             err: &mut err,
             yolo,
             tty,
+            color,
         }
         .run(
             SessionTarget::New {
@@ -298,6 +328,9 @@ async fn run_app(
     if !tty {
         assert!(!output.contains(['\r', '\x1b']));
         assert!(!output.contains(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c)));
+    }
+    if color {
+        strip_sgr(&output);
     }
     output
 }
@@ -329,6 +362,7 @@ async fn single_turn_failure_returns_a_nonzero_exit_code_and_prints_the_error_on
         err: &mut err,
         yolo: false,
         tty: false,
+        color: false,
     }
     .run(
         SessionTarget::New {
@@ -440,6 +474,7 @@ async fn approval_escapes_control_characters_in_every_preview_field() {
         err: &mut err,
         yolo: false,
         tty: false,
+        color: false,
     };
     let approve = async {
         let mut observed = String::new();
@@ -521,6 +556,7 @@ async fn error_output_escapes_terminal_controls_and_keeps_newlines_and_tabs() {
             err: &mut err,
             yolo: false,
             tty: false,
+            color: false,
         }
         .run(
             SessionTarget::New {
@@ -671,26 +707,28 @@ async fn tty_rewrites_tool_status_and_preserves_approval_and_assistant_text() {
         dir.path(),
         steps,
         false,
-        true,
+        (true, true),
         None,
         Some("Run the check"),
         async |mut terminal| {
-            let approval = terminal.see(APPROVE).await;
-            assert!(approval.starts_with("? [shell] Run `true true`"));
+            let approval = terminal.see(COLOR_APPROVE).await;
+            assert!(approval.starts_with("\x1b[1;33m? [shell]\x1b[0m Run `true true`"));
             let cwd = cwd.replace('\n', "\n│ ");
             assert!(approval.contains(&format!(
-                "\n│ Directory: {cwd}\n│ true\n│   true\n{APPROVE}"
+                "\n│ Directory: {cwd}\n│ true\n│   true\n{COLOR_APPROVE}"
             )));
-            assert!(!approval.contains("\x1b["));
             terminal.type_line("y");
-            terminal.see(APPROVE).await;
+            terminal.see(COLOR_APPROVE).await;
             terminal.type_line("y");
-            terminal.see("[Completed]").await;
+            terminal.see(COLOR_COMPLETED).await;
         },
     )
     .await;
-    let mut approvals = output.split(APPROVE).skip(1);
-    for next in ["? [shell] Run `true`", "● Verified.\n[Completed]"] {
+    let mut approvals = output.split(COLOR_APPROVE).skip(1);
+    for next in [
+        "\x1b[1;33m? [shell]\x1b[0m Run `true`",
+        "\x1b[32m●\x1b[0m Verified.\n\x1b[32m[Completed]\x1b[0m",
+    ] {
         let block = approvals.next().unwrap();
         let (running, finished) = block.rsplit_once(REWRITE).unwrap();
         assert!(running.starts_with("\n│ ⠋ running"));
@@ -987,7 +1025,7 @@ async fn yolo_edits_without_terminal_confirmation() {
 
 #[tokio::test]
 async fn only_tty_animates_a_running_tool_and_rewrites_its_title() {
-    for tty in [true, false] {
+    for (tty, color) in [(true, true), (true, false), (false, false)] {
         let dir = project();
         let cwd = format!("two\n\twords-{}", "界".repeat(60));
         fs::create_dir(dir.path().join(&cwd)).unwrap();
@@ -1004,13 +1042,18 @@ async fn only_tty_animates_a_running_tool_and_rewrites_its_title() {
             dir.path(),
             steps,
             true,
-            tty,
+            (tty, color),
             None,
             Some("Run the check"),
             async |mut terminal| {
                 if tty {
-                    terminal.see("│ ⠋ [shell]").await;
-                    terminal.see(&format!("{REWRITE}│ ⠙ [shell]")).await;
+                    let tag = if color {
+                        "\x1b[1;36m[shell]\x1b[0m"
+                    } else {
+                        "[shell]"
+                    };
+                    terminal.see(&format!("│ ⠋ {tag} Run ")).await;
+                    terminal.see(&format!("{REWRITE}│ ⠙ {tag} Run ")).await;
                 } else {
                     terminal.see("│ [shell ...]").await;
                     sleep(Duration::from_millis(170)).await;
@@ -1020,6 +1063,15 @@ async fn only_tty_animates_a_running_tool_and_rewrites_its_title() {
             },
         )
         .await;
+        if color {
+            assert!(output.contains("\x1b[1;36m[shell]\x1b[0m Run "));
+            let (_, finished) = output.rsplit_once(REWRITE).unwrap();
+            assert!(finished.starts_with("│ \x1b[1;36m[shell]\x1b[0m Run "));
+            assert!(output.contains(COLOR_COMPLETED));
+        } else {
+            assert!(!output.replace(REWRITE, "").contains('\x1b'));
+        }
+        let output = strip_sgr(&output);
         let (title, rest) = if tty {
             let (animated, finished) = output.rsplit_once(REWRITE).unwrap();
             let mut frames = animated.split(REWRITE);
@@ -1197,7 +1249,7 @@ async fn repl_runs_multiple_turns_and_discards_input_before_approval() {
         dir.path(),
         steps,
         false,
-        false,
+        (false, false),
         None,
         None,
         async |mut terminal| {
@@ -1249,7 +1301,7 @@ async fn idle_repl_exits_on_cancel_or_eof() {
             dir.path(),
             vec![],
             false,
-            false,
+            (false, false),
             None,
             None,
             async |mut terminal| {
@@ -1283,6 +1335,7 @@ async fn one_turn(handle: &Harness, target: SessionTarget<'_>, prompt: &str) -> 
             err: &mut err,
             yolo: true,
             tty: false,
+            color: false,
         }
         .run(target, Some(prompt.into())),
     )
@@ -1371,6 +1424,35 @@ async fn sqlite_restart_resumes_history_usage_and_warns_about_unreplayed_side_ef
         })].into()))),
         sqlite_store(&path), dir.path(), None, true, &Handle::current(),
     );
+    let mut colored = Vec::new();
+    let mut err = Vec::new();
+    let (_, input) = mpsc::unbounded_channel();
+    let exit = timeout(
+        Duration::from_secs(5),
+        CliApp {
+            handle: &handle,
+            input,
+            cancel: mpsc::unbounded_channel().1,
+            out: &mut colored,
+            err: &mut err,
+            yolo: true,
+            tty: true,
+            color: true,
+        }
+        .run(SessionTarget::Resume(session.id.clone()), None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert!(err.is_empty());
+    let colored = String::from_utf8(colored).unwrap();
+    assert!(colored.starts_with("\x1b[36m[resumed]\x1b[0m "));
+    assert!(colored.contains(concat!(
+        "\n\x1b[31m[warning]\x1b[0m Interrupted tool side effects were NOT replayed (InterruptedUnknown).\n",
+        "\x1b[32m>\x1b[0m ",
+    )));
+    strip_sgr(&colored);
     let output = one_turn(
         &handle,
         SessionTarget::Resume(session.id.clone()),
@@ -1545,7 +1627,7 @@ async fn renders_base_and_scoped_instructions_once_per_source() {
 
 #[tokio::test]
 async fn interleaved_thinking_and_text_match_the_committed_blocks() {
-    for tty in [false, true] {
+    for (tty, color) in [(false, false), (true, false), (true, true)] {
         let dir = project();
         let steps = vec![step(|_| {
             vec![
@@ -1565,24 +1647,29 @@ async fn interleaved_thinking_and_text_match_the_committed_blocks() {
             dir.path(),
             steps,
             true,
-            tty,
+            (tty, color),
             None,
             Some("Run"),
             async |_| {},
         )
         .await;
-        let expected = if tty {
+        let expected = if color {
             concat!(
                 "\x1b[2m◌ Plan\x1b[0m\x1b[2m carefully\x1b[0m\n",
-                "● First\n\x1b[2m◌ [redacted thinking]\x1b[0m\n",
-                "\x1b[2m◌ Check\x1b[0m\n● Second\n",
+                "\x1b[32m●\x1b[0m First\n\x1b[2m◌ [redacted thinking]\x1b[0m\n",
+                "\x1b[2m◌ Check\x1b[0m\n\x1b[32m●\x1b[0m Second\n",
             )
         } else {
             "◌ Plan carefully\n● First\n◌ [redacted thinking]\n◌ Check\n● Second\n"
         };
+        let completed = if color {
+            COLOR_COMPLETED
+        } else {
+            "[Completed]"
+        };
         assert_eq!(
             output,
-            format!("{expected}[Completed] tokens: 0 in, 0 out\n")
+            format!("{expected}{completed} tokens: 0 in, 0 out\n")
         );
     }
 }
@@ -1606,13 +1693,13 @@ async fn cancelling_thinking_leaves_no_active_terminal_style() {
         dir.path(),
         vec![think],
         true,
-        true,
+        (true, true),
         None,
         Some("Run"),
         async |mut terminal| {
             terminal.see(" more\x1b[0m").await;
             terminal.cancel.send(()).unwrap();
-            terminal.see("[Cancelled]").await;
+            terminal.see("\x1b[33m[Cancelled]\x1b[0m").await;
         },
     )
     .await;
@@ -1620,7 +1707,7 @@ async fn cancelling_thinking_leaves_no_active_terminal_style() {
         output,
         concat!(
             "\x1b[2m◌ Plan\x1b[0m\x1b[2m\\u{1b}[31m\\r more\x1b[0m\n",
-            "[cancelling...]\n[Cancelled] tokens: 0 in, 0 out\n",
+            "\x1b[33m[cancelling...]\x1b[0m\n\x1b[33m[Cancelled]\x1b[0m tokens: 0 in, 0 out\n",
         )
     );
 }
@@ -1739,7 +1826,7 @@ async fn cache_usage_accumulates_across_turns_with_reported_zero_counts() {
         dir.path(),
         steps,
         true,
-        false,
+        (false, false),
         None,
         None,
         async |mut terminal| {
@@ -1827,7 +1914,7 @@ async fn prints_and_escapes_model_update_events() {
             report("Updated")
         })],
         true,
-        false,
+        (false, false),
         None,
         None,
         async |mut terminal| {

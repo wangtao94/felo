@@ -1,6 +1,7 @@
 //! Renders terminal output, deduplicates text, and updates TTY lines in place.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, Write},
 };
@@ -10,7 +11,6 @@ use felo::protocol::{
     ToolCallOutcome, ToolCallStatus, ToolPreview, TurnOutcome,
 };
 
-const APPROVAL_PROMPT: &str = "│ Approve? [y/n]: ";
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const REWRITE_LINE: &str = "\r\x1b[2K";
 const MAX_TOOL_LINE_CHARS: usize = 100;
@@ -19,6 +19,7 @@ pub(crate) struct TerminalView<'a> {
     out: &'a mut (dyn Write + Send),
     err: &'a mut (dyn Write + Send),
     tty: bool,
+    color: bool,
     open_line: Option<OpenLine>,
     approved_item: Option<ItemId>,
     printed: HashMap<ItemId, Vec<BlockProgress>>,
@@ -50,19 +51,26 @@ impl<'a> TerminalView<'a> {
         out: &'a mut (dyn Write + Send),
         err: &'a mut (dyn Write + Send),
         tty: bool,
+        color: bool,
     ) -> Self {
         Self {
             out,
             err,
             tty,
+            color: tty && color,
             open_line: None,
             approved_item: None,
             printed: HashMap::new(),
         }
     }
 
+    fn paint<'text>(&self, sgr: &str, text: &'text str) -> Cow<'text, str> {
+        paint(self.color, sgr, text)
+    }
+
     pub(crate) fn prompt(&mut self) -> io::Result<()> {
-        write!(self.out, "> ")?;
+        let marker = self.paint("32", ">");
+        write!(self.out, "{marker} ")?;
         self.out.flush()
     }
 
@@ -139,7 +147,8 @@ impl<'a> TerminalView<'a> {
         let delta = terminal_text(delta);
         if kind == BlockKind::Text {
             if starts_block {
-                self.out.write_all("● ".as_bytes())?;
+                let marker = self.paint("32", "●");
+                write!(self.out, "{marker} ")?;
             }
             self.out.write_all(delta.as_bytes())?;
         } else {
@@ -148,8 +157,10 @@ impl<'a> TerminalView<'a> {
             } else {
                 ""
             };
-            if self.tty {
-                write!(self.out, "\x1b[2m{prefix}{delta}\x1b[0m")?;
+            if self.color {
+                let text = format!("{prefix}{delta}");
+                let thinking = self.paint("2", &text);
+                self.out.write_all(thinking.as_bytes())?;
             } else {
                 write!(self.out, "{prefix}{delta}")?;
             }
@@ -180,16 +191,18 @@ impl<'a> TerminalView<'a> {
         if !summaries.is_empty() {
             self.end_line()?;
             let prefix = if during_turn { "│ " } else { "" };
-            writeln!(self.out, "{prefix}[instructions] {}", summaries.join(", "))?;
+            let tag = self.paint("35", "[instructions]");
+            writeln!(self.out, "{prefix}{tag} {}", summaries.join(", "))?;
         }
         Ok(())
     }
 
     pub(crate) fn model_updated(&mut self, provider: &str, model: &str) -> io::Result<()> {
         self.end_line()?;
+        let tag = self.paint("36", "[model]");
         writeln!(
             self.out,
-            "[model] {} / {}",
+            "{tag} {} / {}",
             terminal_text(provider),
             terminal_text(model)
         )
@@ -226,7 +239,7 @@ impl<'a> TerminalView<'a> {
                 let label = if approved {
                     "running".to_owned()
                 } else {
-                    tool_status_line(&format!("[{tool_name}] {summary}"), MAX_TOOL_LINE_CHARS - 4)
+                    self.tty_tool_label(&tool_name, &summary, MAX_TOOL_LINE_CHARS - 4)
                 };
                 write!(self.out, "│ {} {label}", SPINNER_FRAMES[0])?;
                 self.open_line = Some(OpenLine::Tool {
@@ -247,16 +260,14 @@ impl<'a> TerminalView<'a> {
             ToolCallStatus::Finished { outcome } => {
                 self.approved_item = None;
                 if !approved {
-                    let title = format!("│ [{tool_name}] {summary}");
-                    let title = if self.tty {
-                        tool_status_line(&title, MAX_TOOL_LINE_CHARS)
+                    let label = if self.tty {
+                        self.tty_tool_label(&tool_name, &summary, MAX_TOOL_LINE_CHARS - 2)
                     } else {
-                        title.replace('\n', "\n│ ")
+                        format!("[{tool_name}] {summary}").replace('\n', "\n│ ")
                     };
-                    writeln!(self.out, "{title}")?;
+                    writeln!(self.out, "│ {label}")?;
                 }
-                let finished = render_tool_outcome(outcome);
-                if let Some(line) = finished.as_deref() {
+                if let Some(line) = render_tool_outcome(outcome, self.color) {
                     writeln!(self.out, "{line}")?;
                 } else if approved && replacing {
                     writeln!(self.out, "│ done")?;
@@ -265,6 +276,25 @@ impl<'a> TerminalView<'a> {
             ToolCallStatus::AwaitingApproval => unreachable!(),
         }
         Ok(())
+    }
+
+    fn tty_tool_label(&self, tool_name: &str, summary: &str, max_chars: usize) -> String {
+        let mut label = tool_status_line(&format!("[{tool_name}] {summary}"), max_chars);
+        if !self.color {
+            return label;
+        }
+        let tag = tool_status_line(&format!("[{tool_name}]"), max_chars);
+        // Truncate the visible label before adding escape codes. A long tag can fill the line.
+        let tag_end = if label.starts_with(&tag) {
+            tag.len()
+        } else {
+            label.len()
+        };
+        let styled = self.paint("1;36", &label[..tag_end]);
+        if let Cow::Owned(styled) = styled {
+            label.replace_range(..tag_end, &styled);
+        }
+        label
     }
 
     pub(crate) fn is_spinning(&self) -> bool {
@@ -293,7 +323,9 @@ impl<'a> TerminalView<'a> {
         let preview = &request.preview;
         let summary = terminal_text(&preview.summary).replace('\n', "\n│ ");
         let tool_name = terminal_text(&request.tool_name).replace('\n', "\n│ ");
-        writeln!(self.out, "? [{tool_name}] {summary}")?;
+        let header = format!("? [{tool_name}]");
+        let header = self.paint("1;33", &header);
+        writeln!(self.out, "{header} {summary}")?;
         if let Some(path) = &preview.file_path {
             writeln!(
                 self.out,
@@ -310,6 +342,17 @@ impl<'a> TerminalView<'a> {
         }
         if let Some(detail) = &preview.detail {
             for line in terminal_text(detail).lines() {
+                let line = if line.starts_with("--- ") || line.starts_with("+++ ") {
+                    self.paint("2", line)
+                } else if line.starts_with("@@ ") {
+                    self.paint("36", line)
+                } else if line.starts_with('+') {
+                    self.paint("32", line)
+                } else if line.starts_with('-') {
+                    self.paint("31", line)
+                } else {
+                    Cow::Borrowed(line)
+                };
                 writeln!(self.out, "│ {line}")?;
             }
         }
@@ -317,12 +360,14 @@ impl<'a> TerminalView<'a> {
     }
 
     pub(crate) fn reprompt_approval(&mut self) -> io::Result<()> {
-        self.out.write_all(APPROVAL_PROMPT.as_bytes())?;
+        let prompt = self.paint("33", "Approve? [y/n]: ");
+        write!(self.out, "│ {prompt}")?;
         self.out.flush()
     }
 
     pub(crate) fn prompt_deny_reason(&mut self) -> io::Result<()> {
-        write!(self.out, "│ Reason (optional): ")?;
+        let prompt = self.paint("33", "Reason (optional): ");
+        write!(self.out, "│ {prompt}")?;
         self.out.flush()
     }
 
@@ -335,7 +380,8 @@ impl<'a> TerminalView<'a> {
         if approval_pending {
             self.close_approval_prompt()?;
         }
-        writeln!(self.out, "[cancelling...]")?;
+        let tag = self.paint("33", "[cancelling...]");
+        writeln!(self.out, "{tag}")?;
         self.out.flush()
     }
 
@@ -360,12 +406,9 @@ impl<'a> TerminalView<'a> {
     pub(crate) fn error(&mut self, error: &ErrorInfo) -> io::Result<()> {
         self.end_line()?;
         self.out.flush()?;
-        writeln!(
-            self.err,
-            "[{}] {}",
-            terminal_text(&error.code),
-            terminal_text(&error.message)
-        )
+        let tag = format!("[{}]", terminal_text(&error.code));
+        let tag = self.paint("31", &tag);
+        writeln!(self.err, "{tag} {}", terminal_text(&error.message))
     }
 
     pub(crate) fn finish_turn(
@@ -377,9 +420,14 @@ impl<'a> TerminalView<'a> {
     ) -> io::Result<()> {
         self.end_line()?;
         let coverage = if lagged { "observed " } else { "" };
+        let tag = match outcome {
+            TurnOutcome::Completed => self.paint("32", "[Completed]"),
+            TurnOutcome::Cancelled => self.paint("33", "[Cancelled]"),
+            TurnOutcome::Failed => self.paint("31", "[Failed]"),
+        };
         write!(
             self.out,
-            "[{outcome:?}] {coverage}tokens: {}",
+            "{tag} {coverage}tokens: {}",
             format_usage(turn_usage)
         )?;
         if session_usage != turn_usage {
@@ -394,6 +442,14 @@ impl<'a> TerminalView<'a> {
             writeln!(self.out)?;
         }
         Ok(())
+    }
+}
+
+pub(crate) fn paint<'a>(color: bool, sgr: &str, text: &'a str) -> Cow<'a, str> {
+    if color && !text.is_empty() {
+        Cow::Owned(format!("\x1b[{sgr}m{text}\x1b[0m"))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -476,7 +532,7 @@ fn tool_status_line(line: &str, max_chars: usize) -> String {
     line
 }
 
-fn render_tool_outcome(outcome: ToolCallOutcome) -> Option<String> {
+fn render_tool_outcome(outcome: ToolCallOutcome, color: bool) -> Option<String> {
     let error_or_state = match outcome {
         ToolCallOutcome::Succeeded { output } => {
             let result_line = output
@@ -506,8 +562,10 @@ fn render_tool_outcome(outcome: ToolCallOutcome) -> Option<String> {
         ToolCallOutcome::CancelledDuringExecution => "CancelledDuringExecution".into(),
         ToolCallOutcome::InterruptedUnknown => "InterruptedUnknown".into(),
     };
-    Some(format!(
-        "× {}",
-        terminal_text(&error_or_state).replace('\n', "\n│ ")
-    ))
+    let line = format!("× {}", terminal_text(&error_or_state).replace('\n', "\n│ "));
+    Some(if color {
+        paint(color, "31", &line).into_owned()
+    } else {
+        line
+    })
 }

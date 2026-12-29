@@ -59,7 +59,7 @@ fn default_tool_provider() -> Arc<dyn ToolProvider> {
 
 fn default_system_prompt(workspace: &Path) -> String {
     format!(
-        "Workspace: {}. Locate the relevant code, make minimal changes, and run appropriate checks. Respect denied approvals and report the results.",
+        "Workspace: {}. Use available tools when needed, respect denied approvals, and report results accurately.",
         workspace.display()
     )
 }

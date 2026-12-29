@@ -1,7 +1,7 @@
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalRequest, ErrorInfo, Event, FinishedTurn, Item,
-    OpaqueBlock, SessionSnapshot, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview,
-    TurnOutcome, TurnPhase,
+    OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ToolPreview, TurnOutcome, TurnPhase,
 };
 use serde_json::json;
 
@@ -121,6 +121,75 @@ fn project(session: &Session, records: &[JournalRecord]) -> SessionSnapshot {
         .unwrap()
         .snapshot()
         .clone()
+}
+
+#[test]
+fn live_and_journal_usage_agree_across_steps_and_turns() {
+    let session = session("session");
+    let mut live = SnapshotProjector::new(&session);
+    let mut entries = Vec::new();
+    let first = [
+        TokenUsage {
+            input_tokens: 8,
+            output_tokens: 2,
+            cache_read_tokens: None,
+            cache_write_tokens: Some(0),
+        },
+        TokenUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+            cache_read_tokens: Some(3),
+            cache_write_tokens: None,
+        },
+    ];
+    let second = [TokenUsage {
+        input_tokens: 5,
+        output_tokens: 1,
+        cache_read_tokens: Some(2),
+        cache_write_tokens: None,
+    }];
+    for (turn, user_item, steps, outcome) in [
+        ("first", "user-1", first.as_slice(), TurnOutcome::Completed),
+        ("second", "user-2", second.as_slice(), TurnOutcome::Failed),
+    ] {
+        let turn_id = turn.into();
+        entries.push(start(turn, user_item, "hello"));
+        live.apply_event(
+            Some(&turn_id),
+            &Event::TurnStarted {
+                user_item_id: user_item.into(),
+                text: "hello".into(),
+            },
+        );
+        for usage in steps {
+            entries.push(JournalEntry::UsageRecorded {
+                turn_id: turn_id.clone(),
+                usage: usage.clone(),
+            });
+            live.apply_event(
+                Some(&turn_id),
+                &Event::UsageUpdated {
+                    usage: usage.clone(),
+                },
+            );
+            assert_eq!(
+                live.snapshot().usage,
+                project(&session, &records(entries.clone())).usage
+            );
+        }
+        entries.push(finish_turn(turn, outcome));
+        live.apply_event(Some(&turn_id), &Event::TurnFinished { outcome });
+    }
+    assert_eq!(live.snapshot(), &project(&session, &records(entries)));
+    assert_eq!(
+        live.snapshot().usage,
+        TokenUsage {
+            input_tokens: 23,
+            output_tokens: 7,
+            cache_read_tokens: Some(5),
+            cache_write_tokens: Some(0),
+        }
+    );
 }
 
 #[test]

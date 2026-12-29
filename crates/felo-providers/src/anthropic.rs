@@ -247,7 +247,7 @@ struct MessageDelta {
     stop_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Usage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -331,7 +331,7 @@ struct AnthropicAssembler {
     active: BTreeMap<u32, Block>,
     completed: BTreeMap<u32, CompletedBlock>,
     stop_reason: Option<String>,
-    usage: Option<TokenUsage>,
+    usage: Option<Usage>,
 }
 
 impl AnthropicAssembler {
@@ -419,18 +419,15 @@ impl AnthropicAssembler {
 
     fn update_usage(&mut self, usage: Option<Usage>) {
         if let Some(update) = usage {
-            let usage = self.usage.get_or_insert(TokenUsage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-            });
-            usage.input_tokens = update.input_tokens.unwrap_or(usage.input_tokens);
-            usage.output_tokens = update.output_tokens.unwrap_or(usage.output_tokens);
-            usage.cache_read_tokens = update.cache_read_input_tokens.or(usage.cache_read_tokens);
-            usage.cache_write_tokens = update
+            let usage = self.usage.get_or_insert_with(Usage::default);
+            usage.input_tokens = update.input_tokens.or(usage.input_tokens);
+            usage.output_tokens = update.output_tokens.or(usage.output_tokens);
+            usage.cache_read_input_tokens = update
+                .cache_read_input_tokens
+                .or(usage.cache_read_input_tokens);
+            usage.cache_creation_input_tokens = update
                 .cache_creation_input_tokens
-                .or(usage.cache_write_tokens);
+                .or(usage.cache_creation_input_tokens);
         }
     }
 
@@ -467,7 +464,18 @@ impl AnthropicAssembler {
             _ => StopReason::Other(reason),
         };
         events.extend(tools);
-        events.extend(self.usage.take().map(ModelEvent::Usage));
+        if let Some(raw) = self.usage.take() {
+            events.push(ModelEvent::Usage(TokenUsage {
+                input_tokens: raw
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(raw.cache_read_input_tokens.unwrap_or(0))
+                    .saturating_add(raw.cache_creation_input_tokens.unwrap_or(0)),
+                output_tokens: raw.output_tokens.unwrap_or(0),
+                cache_read_tokens: raw.cache_read_input_tokens,
+                cache_write_tokens: raw.cache_creation_input_tokens,
+            }));
+        }
         events.push(ModelEvent::Done { stop_reason });
         Ok(events)
     }

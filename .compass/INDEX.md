@@ -1,6 +1,6 @@
 # `.compass/` 资料总索引
 
-`.compass/` 是 `felo` 研发期内部知识空间（存放协作约定、当前规格、ADR 与调研归档，不放源码或临时草稿）。按任务场景按需加载对应文档：
+`.compass/` 是 `felo` 研发期内部知识空间（存放协作约定、当前规格与 ADR，不放源码或临时草稿）。按任务场景按需加载对应文档：
 
 ### 协作与规范
 
@@ -24,9 +24,3 @@
 | [adr/0001-static-core-loop.md](adr/0001-static-core-loop.md) | 考虑引入插件框架、动态注册表或调整核心装配方式前 |
 | [adr/0002-in-process-events-and-ui-bridge.md](adr/0002-in-process-events-and-ui-bridge.md) | 修改 `Command`/`Event` 契约、事件桥接或评估跨进程协议前 |
 | [adr/0003-sqlite-intent-first-persistence.md](adr/0003-sqlite-intent-first-persistence.md) | 修改会话存储表结构、SQLite WAL 事务或崩溃恢复不变量前 |
-
-### 调研与参考（`research/`）
-
-| 文档 | 何时读取 |
-| :--- | :--- |
-| [research/harness-survey.md](research/harness-survey.md) | **[归档参考]** 仅在需对照外部产品（Zed / Codex / Claude Code / OpenCode / Pi / Goose / dsh）实现事实时查阅，不作为当前规格依据 |

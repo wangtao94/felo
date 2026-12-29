@@ -13,7 +13,7 @@ unimplemented = "deny"
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
+version = "0.2.0"
 license-file = "LICENSE"
 repository = "https://github.com/wangtao94/felo"
 readme = "README.md"
@@ -23,11 +23,11 @@ categories = ["development-tools", "asynchronous"]
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-felo = { version = "0.1.0", path = "crates/felo" }
-felo-protocol = { version = "0.1.0", path = "crates/felo-protocol" }
-felo-core = { version = "0.1.0", path = "crates/felo-core" }
-felo-providers = { version = "0.1.0", path = "crates/felo-providers" }
-felo-tools = { version = "0.1.0", path = "crates/felo-tools" }
+felo = { version = "0.2.0", path = "crates/felo" }
+felo-protocol = { version = "0.2.0", path = "crates/felo-protocol" }
+felo-core = { version = "0.2.0", path = "crates/felo-core" }
+felo-providers = { version = "0.2.0", path = "crates/felo-providers" }
+felo-tools = { version = "0.2.0", path = "crates/felo-tools" }
 async-trait = "0.1"
 thiserror = "2"
 tokio = { version = "1", features = ["sync", "rt", "macros"] }

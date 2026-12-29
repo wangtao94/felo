@@ -16,7 +16,7 @@ use felo_core::{
     ApprovalGate, ContextBuilder, CoreError, Harness, InMemorySessionStore,
     InteractiveApprovalGate, ModelEvent, ModelProvider, ModelRequest, ModelStream, PendingApproval,
     PreparedToolCall, ProposedToolCall, ProviderError, SessionStore, StaticToolProvider,
-    StopReason, Tool, ToolAction, ToolContext, ToolError, ToolProvider, ToolSpec, YoloApproveGate,
+    StopReason, Tool, ToolAction, ToolContext, ToolError, ToolProvider, ToolSpec, YoloApprovalGate,
 };
 use felo_protocol::{
     ApprovalDecision, ApprovalRequest, Command, ErrorInfo, Event, ToolCallOutcome, ToolCallStatus,
@@ -184,7 +184,7 @@ async fn yolo_gate_allows_once_unless_already_cancelled() {
     let request = approval_request();
     let cancel = CancellationToken::new();
     assert_eq!(
-        YoloApproveGate
+        YoloApprovalGate
             .request(request.clone())
             .unwrap()
             .wait(cancel.clone())
@@ -194,14 +194,14 @@ async fn yolo_gate_allows_once_unless_already_cancelled() {
     );
     cancel.cancel();
     assert!(matches!(
-        YoloApproveGate
+        YoloApprovalGate
             .request(request.clone())
             .unwrap()
             .wait(cancel)
             .await,
         Err(CoreError::Cancelled)
     ));
-    assert!(!YoloApproveGate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
+    assert!(!YoloApprovalGate.resolve(&request.approval_id, ApprovalDecision::AllowOnce));
 }
 
 #[tokio::test]

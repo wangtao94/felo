@@ -12,11 +12,11 @@ felo/
 └── crates/
     ├── felo/           # 对外极薄门面库（re-export protocol / core / 可选 tools & providers feature），供外部 Rust 项目一行嵌入
     ├── felo-protocol/  # 纯数据契约（仅 serde/serde_json）：Command / Event / SessionSnapshot / OpaqueBlock
-    ├── felo-core/      # 中心内核（Rust + Tokio，无网络客户端依赖）：Harness / HarnessHandle / TurnRunner(pub(crate))、边界、审批、上下文、ModelProviderRouter、SQLite [M1]
+    ├── felo-core/      # 中心内核（Rust + Tokio，无网络客户端依赖）：Harness / HarnessBuilder / HarnessActor(private) / TurnRunner(pub(crate))、边界、审批、上下文、ModelProviderRouter、SQLite [M1]
     ├── felo-providers/ # 外围模型协议适配器（反向依赖 felo-core 实现 ModelProvider）：HTTP/SSE 传输与 OpenAiChatProvider / AnthropicProvider [M1]
     ├── felo-tools/     # 外围工具适配器（反向依赖 felo-core 实现 Tool）：6 个内置工具、路径边界、hashline、乐观锁与 ShellExecutor
     ├── felo-cli/       # 极薄组合根与终端验收入口（经 felo 门面接入，二进制产物名为 felo）
-    └── felo-app/       # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 HarnessHandle（或薄跨进程壳）接入
+    └── felo-app/       # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 Harness（或薄跨进程壳）接入
 ```
 
 - **依赖纪律**：`felo-protocol` 禁止引入 `tokio`、UI 依赖及回调/`Arc`/Channel；`felo-core` 禁止引入网络客户端（`reqwest`）、UI crate 与具体外围适配器实现；`felo-providers` 通过依赖倒置隔离各模型厂商 HTTP/SSE 线协议；`felo-tools` 通过依赖倒置隔离文件系统副作用、检索与平台进程控制；`felo` 仅做模块重导出（`tools` 与 `providers` 均为默认开启的可选 feature），不含业务逻辑。
@@ -29,7 +29,7 @@ felo/
 | :--- | :--- | :--- | :--- |
 | `ModelProvider` | 声明支持的 `provider` 标识并发起流式请求，输出统一 `ModelEvent`（思考增量/脱敏占位、正文增量、完整工具调用、用量、终止原因）；协议适配器自行封装与认领 `OpaqueBlock` | `OpenAiChatProvider`、`AnthropicProvider` [M1]、`ModelProviderRouter` [M1] | `OpenAiResponsesProvider`（按需） |
 | `Tool` / `ToolProvider` | 声明 JSON Schema、参数与路径校验、动作意图（`ToolAction`）、预览与有界输出；按名查找与列举 | `StaticToolProvider` + `felo-tools` 6 个内置工具 | 受管后台异步 Shell [M2]、多文件 patch、文件检查点 |
-| `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApproveGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
+| `ApprovalGate` | 接收 `PermissionEvaluator` 判为 `Ask` 的请求并异步等待人工决定（当前阶段裁决基于 `PermissionInput { action, workspace_root }` 输出 `Allow / Ask`，不接触原始 JSON；策略 `Deny` 延后至引入自定义权限规则时实现） | `InteractiveApprovalGate` + `YoloApprovalGate`（仅处理 `Ask`） | 窄范围会话级授权、策略 `Deny` 与规则持久化；Gate 保持纯交互通道 |
 | `SessionStore` | 会话元数据管理、账本顺序追加、事务原子落盘与崩溃恢复 | `InMemorySessionStore` | `SqliteSessionStore` 与 WAL `SqliteDb` [M1]；新持久域共用 `SqliteDb`，各自暴露小 Trait；配置归 `Config`，不入库 |
 | `ContextBuilder` | 将会话账本、项目指令（静态祖先前缀 + 按需子目录指令）与工具规格投影为模型请求 | `FullHistoryContextBuilder` | 内部接入 `Compaction` 摘要与截断边界 |
 
@@ -37,8 +37,8 @@ felo/
 
 ### 3.1 运行时分工与 Turn 状态机
 
-- **`Harness`**：多会话 Actor 独占运行时，持有全部后端资源，经 `Harness::builder()...spawn(rt) -> HarnessHandle` 移交后台 Tokio 任务。
-- **`HarnessHandle`**：对外唯一控制入口（`Clone + Send + Sync`），提供会话管理（`create_session` / `list_sessions`）、`send(Command)`、带水位 `subscribe(session_id)` 与 `shutdown`。
+- **`Harness`**：对外唯一控制入口（`Clone + Send + Sync` 共享句柄），经 `Harness::builder()...spawn(rt) -> Harness` 启动后台 Actor 并返回控制句柄，提供会话管理（`create_session` / `list_sessions`）、`send(Command)`、带水位 `subscribe(session_id)` 与 `shutdown`。
+- **`HarnessActor`（私有）**：多会话 Actor 独占运行时，持有全部后端资源，在后台 Tokio 任务中串行处理会话请求、增量投影与 Turn 监督。
 - **`TurnRunner`（`pub(crate)`）**：推进单次 Turn 状态机；单 Session 同时仅允许 **1 个活动 Turn**，当前串行执行批内工具调用（M4 扩展只读工具并行）：
 
 ```text
@@ -71,14 +71,14 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 - **UI → Core（`Command`）**：`Submit`、`Cancel`、`ResolveApproval`、`OpenSession`。`send(Command)` 仅返回受理结果（`SessionBusy` / `SessionNotFound` / `HarnessClosed`）；过期/重复 `Cancel` 与迟到/重复 `ResolveApproval` 幂等丢弃并返回 `Ok(())`。可结算运行期故障走 `ErrorRaised` + `TurnFinished(Failed)`；账本异常或任务 panic 触发故障隔离并销毁内存投影，由消费端重同步。
 - **Core → UI（`EventEnvelope` / `Event`）**：携带 `session_id`、可选 `turn_id`（Turn 级事件均携带，为未来会话级事件预留定序）、`stream_epoch` 与单调 `event_seq`；包含纯数据元信息事件（如 `InstructionsLoaded`，仅透传路径/字节/截断摘要，不广播指令正文）。
-- **原子快照订阅与换代**：`Harness` Actor 单点串行增量维护已挂载投影、定序并原子构建 `(SessionSnapshot, EventReceiver)`。消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件。`stream_epoch` 在首次挂载或卸载/故障重建时递增；无活动 Turn 且无订阅者的投影按惰性上限淘汰，下次访问重建并换代。
+- **原子快照订阅与换代**：`HarnessActor` 单点串行增量维护已挂载投影、定序并原子构建 `(SessionSnapshot, EventReceiver)`。消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件。`stream_epoch` 在首次挂载或卸载/故障重建时递增；无活动 Turn 且无订阅者的投影按惰性上限淘汰，下次访问重建并换代。
 - **纯可序列化纪律**：`Command`、`Event` 与 `SessionSnapshot` 仅含 JSON 友好纯数据。
 
 ## 4. 前后端事件桥接（`EventBridge`）与背压 [M3]
 
 无论未来前端技术栈如何，均遵循同一桥接约束：
 
-- **所有权隔离**：`Harness` 独占业务状态与异步 I/O；前端仅维护只读视图投影 `SessionView`。
+- **所有权隔离**：`HarnessActor` 独占业务状态与异步 I/O；前端仅经 `Harness` 维护只读视图投影 `SessionView`。
 - **双优先级与合批**：密集 `TextDelta` / `ThinkingDelta` 按 `item_id` 合批刷新（不破坏水位与终态顺序）；`Cancel` 及 `ApprovalRequested` / `TurnFinished` 不受渲染积压阻塞；慢消费者 `Lagged` 时直接从 `SessionSnapshot` 重同步。
 - **生命周期解耦**：关窗/切会话仅结束订阅；显式停止或应用退出由 `Harness` 统一取消并回收受管资源。
 
@@ -99,7 +99,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 1. **会话归属与非阻塞**：归属 Session 且不占活动 Turn 槽位，运行期间可继续对话；首版仅支持显式后台启动，不自动超时转后台。
 2. **启动与终态分离记账**：工具调用仅结算启动结果与任务标识，后台终态独立记录，禁止对同一工具项重复写入 `ToolExecutionFinished`。
-3. **独立控制、统一定序与禁重放**：状态变更与完成通知经 `Harness` Actor 会话级路径统一定序，独立停止绕过 Turn 锁；应用退出统一回收受管进程组；崩溃重启后禁止凭旧 PID/PGID 发信号或自动重放。
+3. **独立控制、统一定序与禁重放**：状态变更与完成通知经 `HarnessActor` 会话级路径统一定序，独立停止绕过 Turn 锁；应用退出统一回收受管进程组；崩溃重启后禁止凭旧 PID/PGID 发信号或自动重放。
 4. **有界日志与受控续接**：输出流式写入会话隔离的有界受管日志（写满时不得反压卡死子进程）；M4 自动续接须分离终态与唤醒资格，具备跨 Turn 递归上限与 Cancel/Stop 抑制。
 
 ## 6. SQLite 持久化与配置边界 [M1]（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）

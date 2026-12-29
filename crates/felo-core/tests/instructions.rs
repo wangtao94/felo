@@ -8,10 +8,10 @@ use std::{
 
 use async_trait::async_trait;
 use felo_core::{
-    ChatMessage, Harness, HarnessBuilder, HarnessHandle, InMemorySessionStore, JournalEntry,
-    ModelEvent, ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall,
-    ProviderError, SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason,
-    Tool, ToolAction, ToolContext, ToolError, ToolSpec, YoloApproveGate,
+    ChatMessage, Harness, HarnessBuilder, InMemorySessionStore, JournalEntry, ModelEvent,
+    ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
+    SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction,
+    ToolContext, ToolError, ToolSpec, YoloApprovalGate,
 };
 use felo_protocol::{
     Command, Event, Item, LoadedInstruction, SessionId, SessionSnapshot, ToolCallOutcome,
@@ -103,7 +103,7 @@ fn builder(script: Arc<Script>, store: Arc<dyn SessionStore>) -> HarnessBuilder 
     tools.register(Arc::new(ActionTool));
     Harness::builder(script, store)
         .tools(Arc::new(tools))
-        .approval_gate(Arc::new(YoloApproveGate))
+        .approval_gate(Arc::new(YoloApprovalGate))
 }
 
 fn call(id: &str, action: &str, path: &Path) -> ProposedToolCall {
@@ -138,7 +138,7 @@ fn display(path: &Path) -> String {
     path.to_str().unwrap().replace(MAIN_SEPARATOR, "/")
 }
 
-async fn create(harness: &HarnessHandle, root: &Path) -> SessionId {
+async fn create(harness: &Harness, root: &Path) -> SessionId {
     harness
         .create_session(root.to_str().unwrap(), "test", "test")
         .await
@@ -146,7 +146,7 @@ async fn create(harness: &HarnessHandle, root: &Path) -> SessionId {
         .id
 }
 
-async fn run_turn(harness: &HarnessHandle, session: &SessionId) -> Vec<Vec<LoadedInstruction>> {
+async fn run_turn(harness: &Harness, session: &SessionId) -> Vec<Vec<LoadedInstruction>> {
     let (_, mut events) = harness.subscribe(session).await.unwrap();
     harness
         .send(Command::Submit {
@@ -178,7 +178,7 @@ async fn run_turn(harness: &HarnessHandle, session: &SessionId) -> Vec<Vec<Loade
     .expect("Turn timed out")
 }
 
-async fn snapshot(harness: &HarnessHandle, session: &SessionId) -> SessionSnapshot {
+async fn snapshot(harness: &Harness, session: &SessionId) -> SessionSnapshot {
     harness.subscribe(session).await.unwrap().0
 }
 

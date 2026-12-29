@@ -11,8 +11,8 @@ use std::{
 
 use async_trait::async_trait;
 use felo::core::{
-    ChatMessage, Harness, HarnessHandle, InMemorySessionStore, InteractiveApprovalGate, ModelEvent,
-    ModelProvider, ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
+    ChatMessage, Harness, InMemorySessionStore, InteractiveApprovalGate, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, PreparedToolCall, ProposedToolCall, ProviderError,
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
 };
 use felo::protocol::{TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnPhase};
@@ -169,7 +169,7 @@ impl Write for Output {
         if bytes == b"lag-anchor"
             && let Some(pause) = self.pause.take()
         {
-            // 让真实订阅者停在首个增量，直到 Actor 投影出指定的恢复点。
+            // Pause the real subscriber at the first delta until the actor projects the specified recovery point.
             pause.recv_timeout(Duration::from_secs(8)).unwrap();
         }
         Ok(bytes.len())
@@ -184,7 +184,7 @@ struct Terminal {
     input: mpsc::UnboundedSender<String>,
     cancel: mpsc::UnboundedSender<()>,
     changes: mpsc::UnboundedReceiver<String>,
-    handle: HarnessHandle,
+    handle: Harness,
 }
 
 impl Terminal {
@@ -367,7 +367,7 @@ impl Tool for TerminalTool {
     }
 }
 
-fn terminal_harness(steps: Vec<Step>, tool: TerminalTool) -> HarnessHandle {
+fn terminal_harness(steps: Vec<Step>, tool: TerminalTool) -> Harness {
     let tool: Arc<dyn Tool> = Arc::new(tool);
     Harness::builder(
         Arc::new(Script(Mutex::new(steps.into()))),
@@ -1008,7 +1008,7 @@ async fn only_tty_animates_a_running_tool_and_rewrites_its_title() {
         } else {
             assert_eq!(output.matches("│ [shell ...]").count(), 1);
             let (_, finished) = output.split_once("\n│ [shell]").unwrap();
-            // 非 TTY 保留路径里的换行，并对齐到同一个块。
+            // Non-TTY output preserves the newline in the path and aligns both lines within the same block.
             let (summary, rest) = finished.split_once("\n│ exit_code: 0\n").unwrap();
             assert!(summary.contains("\n│ \twords-"));
             assert!(rest.starts_with("● Verified.\n[Completed]"));

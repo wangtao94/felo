@@ -86,6 +86,7 @@ pub enum CoreError {
         session_id: Option<SessionId>,
         provider: String,
     },
+    /// The harness control channel is closed.
     #[error("harness closed")]
     HarnessClosed,
     #[error("session store: {0}")]

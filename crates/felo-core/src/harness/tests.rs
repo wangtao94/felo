@@ -6,7 +6,7 @@ async fn shutdown_requires_an_acknowledgement_even_after_the_actor_closes() {
     for done in [false, true] {
         let (request_tx, request_rx) = mpsc::channel(1);
         let (shutdown_done_tx, shutdown_done_rx) = watch::channel(done);
-        let handle = HarnessHandle {
+        let handle = Harness {
             request_tx,
             shutdown_done_rx,
         };

@@ -12,9 +12,9 @@ use std::{
 };
 
 use felo::core::{
-    ApprovalGate, EventReceiver, EventRecvError, Harness, HarnessHandle, InMemorySessionStore,
+    ApprovalGate, EventReceiver, EventRecvError, Harness, InMemorySessionStore,
     InteractiveApprovalGate, ModelProvider, StaticToolProvider, Tool, ToolProvider,
-    YoloApproveGate,
+    YoloApprovalGate,
 };
 use felo::protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, Command, CommandId, Event,
@@ -70,9 +70,9 @@ pub fn build_harness(
     workspace: &Path,
     yolo: bool,
     rt: &Handle,
-) -> HarnessHandle {
+) -> Harness {
     let gate: Arc<dyn ApprovalGate> = if yolo {
-        Arc::new(YoloApproveGate)
+        Arc::new(YoloApprovalGate)
     } else {
         Arc::new(InteractiveApprovalGate::new())
     };
@@ -91,7 +91,7 @@ fn command_id() -> CommandId {
 
 /// Drives one session through injectable terminal channels.
 pub struct CliApp<'a> {
-    pub handle: &'a HarnessHandle,
+    pub handle: &'a Harness,
     pub input: mpsc::UnboundedReceiver<String>,
     pub cancel: mpsc::UnboundedReceiver<()>,
     pub out: &'a mut (dyn Write + Send),
@@ -179,7 +179,7 @@ impl CliApp<'_> {
 }
 
 struct TurnLoop<'a> {
-    handle: &'a HarnessHandle,
+    handle: &'a Harness,
     session: &'a SessionId,
     input: &'a mut mpsc::UnboundedReceiver<String>,
     cancel: &'a mut mpsc::UnboundedReceiver<()>,

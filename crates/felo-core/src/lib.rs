@@ -15,10 +15,10 @@ mod store;
 mod tool;
 mod turn;
 
-pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloApproveGate};
+pub use approval::{ApprovalGate, InteractiveApprovalGate, PendingApproval, YoloApprovalGate};
 pub use context::{ContextBuilder, ContextInput, FullHistoryContextBuilder};
 pub use error::{CoreError, ProviderError, ToolError};
-pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder, HarnessHandle};
+pub use harness::{EventReceiver, EventRecvError, Harness, HarnessBuilder};
 pub use instructions::ProjectInstruction;
 pub use provider::{
     ChatMessage, ModelEvent, ModelProvider, ModelProviderRouter, ModelRequest, ModelStream,

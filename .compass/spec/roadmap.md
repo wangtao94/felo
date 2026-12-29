@@ -13,7 +13,7 @@
 
 | 里程碑 | 版本 | 唯一主题 | 核心交付范围 | 出口验收标准（DoD） |
 | :--- | :--- | :--- | :--- | :--- |
-| **M0 · 内核最小闭环与开源基线** | `v0.1`（已完成） | 跑通 Harness 骨架与状态机，以可嵌入库形态开源发布 | 5-crate Workspace（`felo` 门面 + `felo-protocol`/`felo-core`/`felo-tools`/`felo-cli`）；Turn 状态机、纯数据 `Command`/`Event` 与带水位快照订阅；6 个核心工具（`read`/`glob`/`grep`/`edit`/`write`/前景 `shell`）；两阶段 `Allow / Deny` 与 `YoloApproveGate`；`OpenAI Chat Completions`（支持自定义 `base_url`）；协作取消与零 `unsafe` 进程组清理；CI/CD、双语 README 与 `crates.io` 发布基线 | CLI 在真实 Rust 项目跑通“定位 → diff 审批 → 修改 → `cargo test` → 汇报”；覆盖拒绝、乐观锁冲突与取消；CI 全绿 |
+| **M0 · 内核最小闭环与开源基线** | `v0.1`（已完成） | 跑通 Harness 骨架与状态机，以可嵌入库形态开源发布 | 5-crate Workspace（`felo` 门面 + `felo-protocol`/`felo-core`/`felo-tools`/`felo-cli`）；Turn 状态机、纯数据 `Command`/`Event` 与带水位快照订阅；6 个核心工具（`read`/`glob`/`grep`/`edit`/`write`/前景 `shell`）；两阶段 `Allow / Deny` 与 `YoloApprovalGate`；`OpenAI Chat Completions`（支持自定义 `base_url`）；协作取消与零 `unsafe` 进程组清理；CI/CD、双语 README 与 `crates.io` 发布基线 | CLI 在真实 Rust 项目跑通“定位 → diff 审批 → 修改 → `cargo test` → 汇报”；覆盖拒绝、乐观锁冲突与取消；CI 全绿 |
 | **M1 · 持久化韧性与双协议验证** | `v0.2` | 补齐崩溃安全持久化，验证多 Provider 解耦（纯 CLI） | `SqliteSessionStore`（SQLite WAL、事务原子提交、意图先落盘、`InterruptedUnknown` 禁重放）；第 2 个 Provider：`Anthropic Messages`（含 `OpaqueBlock` 续传）；完整项目指令加载（工作区向上至 Git 根静态前缀 + 基于 `ToolAction` 的子目录按需加载与持久化去重）；基础 token 统计 | 故障注入单测全绿（执行中崩溃不重放）；两套 Provider 均通过多轮工具调用与中断测试 |
 | **M2 · 受管后台任务** | `v0.3` | 支持长时命令跨 Turn 运行且不阻塞对话 | 显式后台 Shell、会话隔离、独立 supervisor、有界受管日志、独立停止、会话级完成主动通知、应用退出回收与崩溃禁重放 | 长时任务运行期间用户可自由继续对话；完成后主动通知并可按需读日志；支持随时独立停止及崩溃后不重放 |
 | **M3 · 交互前端闭环** | `v0.4` | 确定前端选型（`felo-app`）并完成协议事件桥接 | 单窗口/单屏：工作区与会话切换、消息流（底随 + 上滚锁定）、可折叠工具卡、内联审批与停止、后台任务状态与日志查看；接入带水位订阅、delta 合批与失步重同步 | 选定前端完成端到端编码与后台任务场景；高频流式输出不卡顿、不阻塞审批与停止，切换会话不影响后台任务 |

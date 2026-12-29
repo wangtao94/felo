@@ -11,11 +11,11 @@ use std::{
 use async_trait::async_trait;
 use felo_core::{
     ApprovalGate, ChatMessage, ContextBuilder, ContextInput, CoreError, EventReceiver,
-    EventRecvError, FullHistoryContextBuilder, Harness, HarnessBuilder, HarnessHandle,
-    InMemorySessionStore, InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent,
-    ModelProvider, ModelRequest, ModelStream, PendingApproval, PreparedToolCall, ProposedToolCall,
-    ProviderError, Session, SessionStore, StaticToolProvider, StopReason, Tool, ToolAction,
-    ToolContext, ToolError, ToolSpec, YoloApproveGate,
+    EventRecvError, FullHistoryContextBuilder, Harness, HarnessBuilder, InMemorySessionStore,
+    InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
+    ModelStream, PendingApproval, PreparedToolCall, ProposedToolCall, ProviderError, Session,
+    SessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
+    ToolSpec, YoloApprovalGate,
 };
 use felo_protocol::{
     ApprovalDecision, ApprovalRequest, AssistantBlock, AssistantDraft, Command, ErrorInfo, Event,
@@ -246,7 +246,7 @@ impl Fixture {
     fn builder(&self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> HarnessBuilder {
         Harness::builder(self.provider.clone(), self.store.clone())
             .tools(Arc::new(StaticToolProvider::from_tools(tools)))
-            .approval_gate(Arc::new(YoloApproveGate))
+            .approval_gate(Arc::new(YoloApprovalGate))
     }
 
     async fn start(&self, builder: HarnessBuilder) -> ObservedTurn {
@@ -254,7 +254,7 @@ impl Fixture {
         self.submit(handle).await
     }
 
-    async fn submit(&self, handle: HarnessHandle) -> ObservedTurn {
+    async fn submit(&self, handle: Harness) -> ObservedTurn {
         let (_, mut rx) = handle.subscribe(&self.session.id).await.unwrap();
         handle
             .send(Command::Submit {
@@ -368,7 +368,7 @@ impl Fixture {
     }
 }
 struct ObservedTurn {
-    handle: HarnessHandle,
+    handle: Harness,
     session_id: SessionId,
     id: TurnId,
     rx: EventReceiver,
@@ -1595,7 +1595,7 @@ async fn streaming_cancellation_discards_partial_text_and_tool_proposals() {
     let fixture = Fixture::new([Ok(model_event_rx)]).await;
     let runner = fixture
         .builder([Arc::new(TestTool::read()) as Arc<dyn Tool>])
-        .approval_gate(Arc::new(YoloApproveGate));
+        .approval_gate(Arc::new(YoloApprovalGate));
     let mut turn = fixture.start(runner).await;
     assert!(
         matches!(turn.until(|event| matches!(event, Event::TextDelta { .. })).await,
@@ -1642,7 +1642,7 @@ async fn streaming_cancellation_preserves_the_previous_model_step() {
     .await;
     let runner = fixture
         .builder([Arc::new(TestTool::read()) as Arc<dyn Tool>])
-        .approval_gate(Arc::new(YoloApproveGate));
+        .approval_gate(Arc::new(YoloApprovalGate));
     let mut turn = fixture.start(runner).await;
     turn.until(|event| matches!(event, Event::TextDelta { delta, .. } if delta == " draft"))
         .await;
@@ -1708,7 +1708,7 @@ async fn prepare_cancellation_awaits_cleanup_and_preserves_real_errors() {
                 cleanup: cleanup.clone(),
                 result,
             })) as Arc<dyn Tool>])
-            .approval_gate(Arc::new(YoloApproveGate));
+            .approval_gate(Arc::new(YoloApprovalGate));
         let (events, journal) =
             cancel_while_cleaning(&fixture, runner.spawn(&Handle::current()), &cleanup, false)
                 .await;
@@ -1804,7 +1804,7 @@ async fn awaiting_approval_cancellation_unregisters_and_closes_the_whole_batch()
 
 async fn cancel_while_cleaning(
     fixture: &Fixture,
-    handle: HarnessHandle,
+    handle: Harness,
     cleanup: &Arc<Cleanup>,
     execution_started: bool,
 ) -> (Vec<Event>, Vec<JournalEntry>) {
@@ -1875,7 +1875,7 @@ async fn running_tool_cancellation_preserves_cooperative_exit_or_completed_outpu
                 cleanup: cleanup.clone(),
                 result,
             })) as Arc<dyn Tool>])
-            .approval_gate(Arc::new(YoloApproveGate));
+            .approval_gate(Arc::new(YoloApprovalGate));
         let handle = runner.spawn(&Handle::current());
         let (events, journal) =
             cancel_while_cleaning(&fixture, handle.clone(), &cleanup, true).await;

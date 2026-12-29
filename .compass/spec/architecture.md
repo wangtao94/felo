@@ -69,8 +69,8 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 ### 3.2 纯数据 `Command` / `Event` 与带水位订阅（见 [ADR-0002](../adr/0002-in-process-events-and-ui-bridge.md)）
 
-- **UI → Core（`Command`）**：`Submit`、`Cancel`、`ResolveApproval`、`OpenSession`。`send(Command)` 仅返回受理结果（`SessionBusy` / `SessionNotFound` / `HarnessClosed`）；过期/重复 `Cancel` 与迟到/重复 `ResolveApproval` 幂等丢弃并返回 `Ok(())`。可结算运行期故障走 `ErrorRaised` + `TurnFinished(Failed)`；账本异常或任务 panic 触发故障隔离并销毁内存投影，由消费端重同步。
-- **Core → UI（`EventEnvelope` / `Event`）**：携带 `session_id`、可选 `turn_id`（Turn 级事件均携带，为未来会话级事件预留定序）、`stream_epoch` 与单调 `event_seq`；包含纯数据元信息事件（如 `InstructionsLoaded`，仅透传路径/字节/截断摘要，不广播指令正文）。
+- **UI → Core（`Command`）**：`Submit`、`Cancel`、`ResolveApproval`、`OpenSession`、`UpdateSessionModel`。`send(Command)` 仅返回受理结果（`SessionBusy` / `SessionNotFound` / `UnsupportedProvider` / `HarnessClosed`）；过期/重复 `Cancel` 与迟到/重复 `ResolveApproval` 幂等丢弃并返回 `Ok(())`；`UpdateSessionModel` 仅允许在无活动 Turn 时更新目标会话的 `provider` 与 `model`（校验 `provider` 已注册，写入 `SessionStore` 后若已挂载则经会话级路径发布 `Event::SessionModelUpdated`）。可结算运行期故障走 `ErrorRaised` + `TurnFinished(Failed)`；账本异常或任务 panic 触发故障隔离并销毁内存投影，由消费端重同步。
+- **Core → UI（`EventEnvelope` / `Event`）**：携带 `session_id`、可选 `turn_id`（Turn 级事件均携带；会话级事件如 `SessionModelUpdated` 为 `None`，共享同一 `stream_epoch` 与单调 `event_seq` 定序）；包含纯数据元信息事件（如 `InstructionsLoaded`，仅透传路径/字节/截断摘要，不广播指令正文）。
 - **原子快照订阅与换代**：`HarnessActor` 单点串行增量维护已挂载投影、定序并原子构建 `(SessionSnapshot, EventReceiver)`。消费端仅应用同 `stream_epoch` 且 `event_seq > last_event_seq` 的事件。`stream_epoch` 在首次挂载或卸载/故障重建时递增；无活动 Turn 且无订阅者的投影按惰性上限淘汰，下次访问重建并换代。
 - **纯可序列化纪律**：`Command`、`Event` 与 `SessionSnapshot` 仅含 JSON 友好纯数据。
 

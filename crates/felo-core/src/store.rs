@@ -131,6 +131,13 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: Session) -> Result<(), CoreError>;
     async fn get_session(&self, session_id: &SessionId) -> Result<Session, CoreError>;
     async fn list_sessions(&self) -> Result<Vec<Session>, CoreError>;
+    /// Updates a session's provider, model, and modification timestamp.
+    async fn update_session_model(
+        &self,
+        session_id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError>;
     async fn append_entry(
         &self,
         session_id: &SessionId,
@@ -194,6 +201,22 @@ impl SessionStore for InMemorySessionStore {
             .values()
             .map(|(session, _)| session.clone())
             .collect())
+    }
+
+    async fn update_session_model(
+        &self,
+        session_id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError> {
+        let mut sessions = self.sessions.write().await;
+        let (session, _) = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.clone()))?;
+        session.updated_at_ms = now_ms()?;
+        session.provider = provider;
+        session.model = model;
+        Ok(session.clone())
     }
 
     async fn append_entries(

@@ -221,6 +221,12 @@ impl SnapshotProjector {
     /// Applies ordered events from one session. The caller tracks the watermark and stream epoch.
     pub(crate) fn apply_event(&mut self, turn_id: Option<&TurnId>, event: &Event) {
         match event {
+            Event::SessionModelUpdated { provider, model } => {
+                if turn_id.is_none() {
+                    self.snapshot.provider.clone_from(provider);
+                    self.snapshot.model.clone_from(model);
+                }
+            }
             Event::TurnStarted { user_item_id, text } => {
                 if let Some(turn_id) = turn_id {
                     self.start_turn(turn_id, user_item_id, text);

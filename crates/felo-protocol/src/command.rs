@@ -16,6 +16,12 @@ pub enum Command {
         command_id: CommandId,
         session_id: SessionId,
     },
+    UpdateSessionModel {
+        command_id: CommandId,
+        session_id: SessionId,
+        provider: String,
+        model: String,
+    },
     Submit {
         command_id: CommandId,
         session_id: SessionId,
@@ -37,6 +43,7 @@ impl Command {
     pub fn command_id(&self) -> &CommandId {
         match self {
             Self::OpenSession { command_id, .. }
+            | Self::UpdateSessionModel { command_id, .. }
             | Self::Submit { command_id, .. }
             | Self::Cancel { command_id, .. }
             | Self::ResolveApproval { command_id, .. } => command_id,

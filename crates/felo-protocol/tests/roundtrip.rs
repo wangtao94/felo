@@ -101,6 +101,21 @@ fn commands_use_snake_case_type_tags() {
             "decision": {"type": "allow_once"}
         }),
     );
+
+    let update = Command::UpdateSessionModel {
+        command_id: "c5".into(),
+        session_id: "s1".into(),
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+    };
+    assert_eq!(update.command_id().as_str(), "c5");
+    assert_roundtrip(
+        &update,
+        json!({
+            "type": "update_session_model", "command_id": "c5", "session_id": "s1",
+            "provider": "anthropic", "model": "claude-sonnet-4-6"
+        }),
+    );
 }
 
 #[test]
@@ -241,6 +256,24 @@ fn every_event_roundtrips_in_an_envelope() {
         "session_id": "s1", "turn_id": null, "stream_epoch": 2, "event_seq": 43,
         "payload": {"type": "error_raised", "item_id": null, "error": error_info_json()}
     }));
+    assert_roundtrip(
+        &EventEnvelope {
+            session_id: "s1".into(),
+            turn_id: None,
+            stream_epoch: 2,
+            event_seq: 44,
+            payload: Event::SessionModelUpdated {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-6".into(),
+            },
+        },
+        json!({
+            "session_id": "s1", "turn_id": null, "stream_epoch": 2, "event_seq": 44,
+            "payload": {
+                "type": "session_model_updated", "provider": "anthropic", "model": "claude-sonnet-4-6"
+            }
+        }),
+    );
 }
 
 fn opaque_block_json() -> Value {

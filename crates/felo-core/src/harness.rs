@@ -7,7 +7,7 @@ use std::{
 };
 
 use felo_protocol::{
-    Command, EventEnvelope, SessionId, SessionSnapshot, ToolCallOutcome, TurnId, TurnOutcome,
+    Command, Event, EventEnvelope, SessionId, SessionSnapshot, ToolCallOutcome, TurnId, TurnOutcome,
 };
 /// Error receiving a session event from an [`EventReceiver`].
 ///
@@ -148,10 +148,24 @@ impl SessionRuntime {
         (snapshot, self.event_broadcast_tx.subscribe())
     }
 
-    fn publish(&mut self, turn_id: &TurnId, mut event: EventEnvelope) {
+    fn publish(&mut self, turn_id: &TurnId, event: EventEnvelope) {
         if event.stream_epoch != self.stream_epoch || event.turn_id.as_ref() != Some(turn_id) {
             return;
         }
+        self.publish_event(event);
+    }
+
+    fn publish_session_event(&mut self, session_id: SessionId, payload: Event) {
+        self.publish_event(EventEnvelope {
+            session_id,
+            turn_id: None,
+            stream_epoch: self.stream_epoch,
+            event_seq: 0,
+            payload,
+        });
+    }
+
+    fn publish_event(&mut self, mut event: EventEnvelope) {
         self.last_event_seq = self
             .last_event_seq
             .checked_add(1)
@@ -442,6 +456,35 @@ impl HarnessActor {
         match command {
             Command::OpenSession { session_id, .. } => {
                 self.mount(&session_id).await?;
+            }
+            Command::UpdateSessionModel {
+                session_id,
+                provider,
+                model,
+                ..
+            } => {
+                if self.running_turns.contains_key(&session_id) {
+                    return Err(CoreError::SessionBusy(session_id));
+                }
+                if !self.provider.supports_provider(&provider) {
+                    return Err(CoreError::UnsupportedProvider {
+                        session_id: Some(session_id),
+                        provider,
+                    });
+                }
+                let updated = self
+                    .store
+                    .update_session_model(&session_id, provider, model)
+                    .await?;
+                if let Some(runtime) = self.sessions.get_mut(&session_id) {
+                    runtime.publish_session_event(
+                        session_id,
+                        Event::SessionModelUpdated {
+                            provider: updated.provider,
+                            model: updated.model,
+                        },
+                    );
+                }
             }
             Command::Submit {
                 session_id, text, ..

@@ -28,6 +28,55 @@ pub enum AnthropicThinking {
     Adaptive,
 }
 
+impl AnthropicThinking {
+    /// Suggests a thinking mode for known Claude model IDs.
+    ///
+    /// Callers may opt in by assigning the result to [`AnthropicConfig::thinking`].
+    pub fn suggested_for_model(model: &str) -> Option<Self> {
+        let model = model.trim_ascii().to_ascii_lowercase();
+        let mut id = model.as_str();
+        if let Some((base, version)) = id.rsplit_once("-v")
+            && !version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            id = base;
+        }
+        if let Some((base, date)) = id.rsplit_once('-')
+            && date.len() == 8
+            && date.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            id = base;
+        }
+
+        match id {
+            "claude-opus-4-6" | "claude-opus-4.6" | "claude-sonnet-4-6" | "claude-sonnet-4.6" => {
+                Some(Self::Adaptive)
+            }
+            "claude-3-7-sonnet"
+            | "claude-3.7-sonnet"
+            | "claude-3-7-sonnet-latest"
+            | "claude-3.7-sonnet-latest"
+            | "claude-sonnet-4"
+            | "claude-sonnet-4-0"
+            | "claude-sonnet-4.0"
+            | "claude-opus-4"
+            | "claude-opus-4-0"
+            | "claude-opus-4.0"
+            | "claude-opus-4-1"
+            | "claude-opus-4.1"
+            | "claude-sonnet-4-5"
+            | "claude-sonnet-4.5"
+            | "claude-opus-4-5"
+            | "claude-opus-4.5"
+            | "claude-haiku-4-5"
+            | "claude-haiku-4.5" => Some(Self::Budget {
+                budget_tokens: 4096,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Endpoint, authentication, output limit, thinking mode, and timeouts for Anthropic Messages.
 #[derive(Clone)]
 pub struct AnthropicConfig {

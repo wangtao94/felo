@@ -425,7 +425,8 @@ impl TurnLoop<'_> {
             | Event::ThinkingRedacted { .. }
             | Event::TurnPhaseChanged { .. }
             | Event::ApprovalRequested { .. }
-            | Event::InstructionsLoaded { .. } => {}
+            | Event::InstructionsLoaded { .. }
+            | Event::SessionModelUpdated { .. } => {}
         }
         Ok(None)
     }

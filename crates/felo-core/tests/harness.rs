@@ -8,10 +8,10 @@ use std::{
 use async_trait::async_trait;
 use felo_core::{
     ChatMessage, CoreError, EventReceiver, EventRecvError, Harness, InMemorySessionStore,
-    JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest, ModelStream,
-    PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore, SqliteDb,
-    SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError,
-    ToolSpec,
+    JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelProviderRouter, ModelRequest,
+    ModelStream, PreparedToolCall, ProposedToolCall, ProviderError, Session, SessionStore,
+    SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool, ToolAction, ToolContext,
+    ToolError, ToolSpec,
 };
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, Event, EventEnvelope,
@@ -107,6 +107,15 @@ impl SessionStore for PanicOnUsageStore {
 
     async fn list_sessions(&self) -> Result<Vec<Session>, CoreError> {
         self.0.list_sessions().await
+    }
+
+    async fn update_session_model(
+        &self,
+        id: &SessionId,
+        provider: String,
+        model: String,
+    ) -> Result<Session, CoreError> {
+        self.0.update_session_model(id, provider, model).await
     }
 
     async fn append_entries(
@@ -312,6 +321,15 @@ fn submit(session_id: &SessionId, text: &str) -> Command {
     }
 }
 
+fn update_model(session_id: &SessionId, provider: &str, model: &str) -> Command {
+    Command::UpdateSessionModel {
+        command_id: "update-model".into(),
+        session_id: session_id.clone(),
+        provider: provider.into(),
+        model: model.into(),
+    }
+}
+
 fn cancel(session_id: &SessionId, turn_id: &TurnId) -> Command {
     Command::Cancel {
         command_id: "cancel".into(),
@@ -425,6 +443,191 @@ async fn creates_lists_and_opens_sessions() {
     );
     assert!(
         matches!(fixture.handle.subscribe(&missing).await, Err(CoreError::SessionNotFound(id)) if id == missing)
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_switch_updates_subscribers_and_routes_the_next_turn() {
+    let (original_tx, mut original_calls) = mpsc::unbounded_channel();
+    let (switched_tx, mut switched_calls) = mpsc::unbounded_channel();
+    let router = ModelProviderRouter::new()
+        .with_provider(
+            "original",
+            Arc::new(TestProvider {
+                name: "original",
+                model_call_tx: original_tx,
+            }),
+        )
+        .with_provider(
+            "switched",
+            Arc::new(TestProvider {
+                name: "switched",
+                model_call_tx: switched_tx,
+            }),
+        );
+    let handle = Harness::builder(Arc::new(router), Arc::new(InMemorySessionStore::new()))
+        .spawn(&Handle::current());
+    let session = handle
+        .create_session("/workspace", "original", "old-model")
+        .await
+        .unwrap();
+    let (initial, mut events) = handle.subscribe(&session.id).await.unwrap();
+
+    handle
+        .send(update_model(&session.id, "switched", "new-model"))
+        .await
+        .unwrap();
+    let update = next_event(&mut events).await;
+    assert_eq!(
+        update,
+        EventEnvelope {
+            session_id: session.id.clone(),
+            turn_id: None,
+            stream_epoch: initial.stream_epoch,
+            event_seq: initial.last_event_seq + 1,
+            payload: Event::SessionModelUpdated {
+                provider: "switched".into(),
+                model: "new-model".into(),
+            },
+        }
+    );
+    let (snapshot, _) = handle.subscribe(&session.id).await.unwrap();
+    assert_eq!(snapshot.provider, "switched");
+    assert_eq!(snapshot.model, "new-model");
+    assert_eq!(snapshot.stream_epoch, update.stream_epoch);
+    assert_eq!(snapshot.last_event_seq, update.event_seq);
+
+    handle.send(submit(&session.id, "Next turn")).await.unwrap();
+    let call = timeout(DEADLINE, switched_calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.request.provider, "switched");
+    assert_eq!(call.request.model, "new-model");
+    end_stream(call.stream());
+    let turn = turn_events(&mut events).await;
+    for (offset, event) in (1..).zip(&turn) {
+        assert!(event.turn_id.is_some());
+        assert_eq!(event.stream_epoch, update.stream_epoch);
+        assert_eq!(event.event_seq, update.event_seq + offset);
+    }
+    assert_eq!(
+        turn.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
+    );
+    assert_eq!(
+        original_calls.try_recv().err(),
+        Some(mpsc::error::TryRecvError::Empty)
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_switch_rejects_unregistered_missing_and_busy_sessions() {
+    let mut fixture = Fixture::new(None);
+    let session_id = fixture.session("old-model").await;
+    let (initial, mut events) = fixture.handle.subscribe(&session_id).await.unwrap();
+    let stored = fixture.store.get_session(&session_id).await.unwrap();
+    assert!(matches!(
+        fixture.handle.send(update_model(&session_id, "unregistered", "new-model")).await,
+        Err(CoreError::UnsupportedProvider { session_id: Some(id), provider })
+            if id == session_id && provider == "unregistered"
+    ));
+    let missing = SessionId::from("missing");
+    assert!(matches!(
+        fixture.handle.send(update_model(&missing, "harness-test", "new-model")).await,
+        Err(CoreError::SessionNotFound(id)) if id == missing
+    ));
+    assert_eq!(
+        fixture.store.get_session(&session_id).await.unwrap(),
+        stored
+    );
+    assert_eq!(
+        fixture.handle.subscribe(&session_id).await.unwrap().0,
+        initial
+    );
+
+    fixture
+        .handle
+        .send(submit(&session_id, "Keep this turn active"))
+        .await
+        .unwrap();
+    let call = fixture
+        .model_call("old-model", "Keep this turn active")
+        .await;
+    assert!(matches!(
+        next_event(&mut events).await.payload,
+        Event::TurnStarted { .. }
+    ));
+    let active = fixture.handle.subscribe(&session_id).await.unwrap().0;
+    let stored = fixture.store.get_session(&session_id).await.unwrap();
+    assert!(active.active_turn.is_some());
+    assert!(matches!(
+        fixture.handle.send(update_model(&session_id, "harness-test", "new-model")).await,
+        Err(CoreError::SessionBusy(id)) if id == session_id
+    ));
+    assert_eq!(
+        fixture.store.get_session(&session_id).await.unwrap(),
+        stored
+    );
+    assert_eq!(
+        fixture.handle.subscribe(&session_id).await.unwrap().0,
+        active
+    );
+    end_stream(call.stream());
+    assert_eq!(
+        turn_events(&mut events).await.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_switch_reopens_a_persisted_session_with_an_unregistered_old_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.sqlite");
+    let session_id = SessionId::from("persisted");
+    SqliteSessionStore::new(SqliteDb::open(&path).unwrap())
+        .create_session(Session {
+            id: session_id.clone(),
+            workspace_path: dir.path().to_str().unwrap().into(),
+            provider: "retired-provider".into(),
+            model: "old-model".into(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .await
+        .unwrap();
+    let store = Arc::new(SqliteSessionStore::new(SqliteDb::open(&path).unwrap()));
+    let mut fixture = Fixture::with_store(None, store.clone(), store);
+    fixture
+        .handle
+        .send(update_model(&session_id, "harness-test", "new-model"))
+        .await
+        .unwrap();
+    let (snapshot, mut events) = fixture.handle.subscribe(&session_id).await.unwrap();
+    assert_eq!(snapshot.provider, "harness-test");
+    assert_eq!(snapshot.model, "new-model");
+    assert_eq!(snapshot.last_event_seq, 0);
+
+    fixture
+        .handle
+        .send(submit(&session_id, "Resume"))
+        .await
+        .unwrap();
+    let call = fixture.model_call("new-model", "Resume").await;
+    assert_eq!(call.request.provider, "harness-test");
+    end_stream(call.stream());
+    assert_eq!(
+        turn_events(&mut events).await.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+        }
     );
     fixture.handle.shutdown().await.unwrap();
 }

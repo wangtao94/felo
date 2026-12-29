@@ -174,7 +174,7 @@ impl<'a> TerminalView<'a> {
                 } else {
                     ""
                 };
-                format!("{source} ({} B{truncated})", instruction.bytes)
+                format!("{source} ({}{truncated})", format_bytes(instruction.bytes))
             })
             .collect();
         if !summaries.is_empty() {
@@ -412,10 +412,10 @@ pub(crate) fn terminal_text(text: &str) -> String {
 pub(crate) fn format_usage(usage: &TokenUsage) -> String {
     let mut cache = Vec::new();
     if let Some(read) = usage.cache_read_tokens {
-        cache.push(format!("{read} read"));
+        cache.push(format!("{} read", format_tokens(read)));
     }
     if let Some(write) = usage.cache_write_tokens {
-        cache.push(format!("{write} write"));
+        cache.push(format!("{} write", format_tokens(write)));
     }
     let cache = if cache.is_empty() {
         String::new()
@@ -424,8 +424,42 @@ pub(crate) fn format_usage(usage: &TokenUsage) -> String {
     };
     format!(
         "{} in{cache}, {} out",
-        usage.input_tokens, usage.output_tokens
+        format_tokens(usage.input_tokens),
+        format_tokens(usage.output_tokens)
     )
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    format_scaled(bytes, 1024, &["B", "KiB", "MiB", "GiB"], " ")
+}
+
+pub(crate) fn format_tokens(count: u64) -> String {
+    format_scaled(count, 1000, &["", "k", "M", "B"], "")
+}
+
+fn format_scaled(value: u64, base: u64, units: &[&str], sep: &str) -> String {
+    if value < base {
+        return format!("{value}{sep}{}", units[0]);
+    }
+    let mut scaled = value as f64;
+    let mut idx = 0;
+    while idx + 1 < units.len() && scaled >= base as f64 {
+        scaled /= base as f64;
+        idx += 1;
+    }
+    // Round to 1 decimal place and promote if rounding reaches the next unit boundary.
+    let mut tenths = (scaled * 10.0).round() as u64;
+    while idx + 1 < units.len() && tenths >= base * 10 {
+        tenths = (tenths + base / 2) / base;
+        idx += 1;
+    }
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole}{sep}{}", units[idx])
+    } else {
+        format!("{whole}.{frac}{sep}{}", units[idx])
+    }
 }
 
 fn tool_status_line(line: &str, max_chars: usize) -> String {

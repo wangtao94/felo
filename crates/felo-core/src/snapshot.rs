@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use felo_protocol::{
     ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, BackgroundTaskStatus,
-    CommittedInput, Event, FinishedTurn, Item, ItemId, LoadedInstruction, OpaqueBlock,
+    CommittedInput, Event, FinishedTurn, InputSource, Item, ItemId, LoadedInstruction, OpaqueBlock,
     SessionSnapshot, TaskSummary, TokenUsage, ToolCallStatus, ToolPreview, TurnId, TurnOutcome,
     TurnPhase,
 };
@@ -450,9 +450,16 @@ impl SnapshotProjector {
         }
         self.snapshot
             .items
-            .extend(inputs.iter().map(|input| Item::UserMessage {
-                id: input.item_id.clone(),
-                text: input.text.clone(),
+            .extend(inputs.iter().map(|input| match &input.source {
+                InputSource::User => Item::UserMessage {
+                    id: input.item_id.clone(),
+                    text: input.text.clone(),
+                },
+                InputSource::TaskCompleted { task_id } => Item::TaskNotification {
+                    id: input.item_id.clone(),
+                    task_id: task_id.clone(),
+                    text: input.text.clone(),
+                },
             }));
     }
 

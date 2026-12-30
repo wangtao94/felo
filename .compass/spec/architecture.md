@@ -100,7 +100,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 
 ### 5.1 受管后台 Shell 与事件驱动续接 [M2]
 
-M2.3 提交后台任务生命周期并广播会话级状态事件。完成通知入队、摘要与自动唤醒属于 M2.4。后台任务严守以下 6 条架构不变量：
+后台任务严守以下 6 条架构不变量：
 
 1. **所有权分层与零反向依赖**：`HarnessActor` 独占每会话 `background_tasks` 逻辑注册表（唯一真值）、Journal 记账与唤醒调度；`felo-tools` 中的 `ShellTaskSupervisor`（实现 `felo-core` 极薄 `BackgroundTaskManager` Trait：`stop` / `shutdown`）仅持有 OS 进程组与日志写入句柄。`ReadTaskOutputTool` 与 `StopTaskTool` 不持有 Supervisor，仅经 `ToolContext` 注入的 `SessionTaskHandle`（绑定 `session_id` 的独立内部 `mpsc::UnboundedSender`）向 `HarnessActor` 发起 `lookup` / `stop` 请求，Actor 绝不 `.await` 子进程清理或磁盘读 I/O。
 2. **显式后台与前景超时无缝转后台**：`shell` 支持 `background: bool`（默认 `false`）与 `timeout_secs`（前景等待预算，与 `background=true` 互斥）。进程从创建起即由 `ShellTaskSupervisor` 持有（使用独立 `CancellationToken`，不绑定 Turn Cancel），前景等待严格按 **`Cancel > 正常退出 > 超时转后台`** 裁决：`Cancel` 必杀进程组绝不转后台；超时到期则登记为后台任务继续运行。审批预览须明确提示超时后可能转入后台，不再二次审批。

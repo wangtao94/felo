@@ -1,8 +1,11 @@
 //! Builds model context from the session journal.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet, hash_map::Entry},
+};
 
-use felo_protocol::{AssistantBlock, OpaqueBlock, ToolCallOutcome};
+use felo_protocol::{AssistantBlock, InputSource, OpaqueBlock, ToolCallOutcome};
 
 use crate::{
     ProjectInstruction,
@@ -85,9 +88,21 @@ impl ContextBuilder for FullHistoryContextBuilder {
                     if matches!(record.entry, JournalEntry::TurnStarted { .. }) {
                         current_turn_start = messages.len();
                     }
+                    let has_notification = inputs
+                        .iter()
+                        .any(|input| matches!(input.source, InputSource::TaskCompleted { .. }));
                     let text = inputs
                         .iter()
-                        .map(|input| input.text.as_str())
+                        .map(|input| match input.source {
+                            InputSource::User if has_notification => {
+                                Cow::Owned(format!("[User input]\n{}", input.text))
+                            }
+                            InputSource::User => Cow::Borrowed(input.text.as_str()),
+                            InputSource::TaskCompleted { .. } => Cow::Owned(format!(
+                                "[Background task notification]\n{}",
+                                input.text
+                            )),
+                        })
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     messages.push(ChatMessage::User { text });

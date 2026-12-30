@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ActiveTurn, ApprovalRequest, AssistantBlock, ErrorInfo, FinishedTurn, ItemId,
-    LoadedInstruction, OpaqueBlock, QueuedInput, SessionId, TaskSummary, TokenUsage, ToolCallId,
-    ToolCallStatus, ToolPreview,
+    LoadedInstruction, OpaqueBlock, QueuedInput, SessionId, TaskId, TaskSummary, TokenUsage,
+    ToolCallId, ToolCallStatus, ToolPreview,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,6 +11,11 @@ use crate::{
 pub enum Item {
     UserMessage {
         id: ItemId,
+        text: String,
+    },
+    TaskNotification {
+        id: ItemId,
+        task_id: TaskId,
         text: String,
     },
     AssistantMessage {

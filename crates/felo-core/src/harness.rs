@@ -147,6 +147,23 @@ impl SessionRuntime {
         }
     }
 
+    fn queue_input(
+        &mut self,
+        session_id: &SessionId,
+        mode: InputMode,
+        source: InputSource,
+        text: String,
+    ) {
+        let input = QueuedInput {
+            id: Uuid::new_v4().to_string().into(),
+            mode,
+            source,
+            text,
+        };
+        self.queued_inputs.push_back(input.clone());
+        self.publish_session_event(session_id.clone(), Event::InputQueued { input });
+    }
+
     fn subscribe(&self) -> Subscription {
         let mut snapshot = self.projector.snapshot().clone();
         snapshot.stream_epoch = self.stream_epoch;
@@ -202,6 +219,7 @@ struct RunningTurn {
     task_id: Id,
     cancel: CancellationToken,
     manually_cancelled: bool,
+    has_user_input: bool,
 }
 
 impl HarnessBuilder {
@@ -440,7 +458,7 @@ impl HarnessActor {
                         self.handle_task_request(request).await;
                     }
                     Input::TaskEvent(event) => {
-                        self.finish_task(event).await;
+                        self.finish_task(event, shutting_down || request_rx.is_closed()).await;
                         self.evict_idle(MAX_IDLE_RUNTIMES);
                     }
                     Input::Request(Some(request)) if shutting_down => request.reject_closed(),
@@ -467,7 +485,7 @@ impl HarnessActor {
         // queued requests and turn tasks to finish before acknowledging shutdown.
         self.background_manager.shutdown().await;
         while let Ok(event) = task_event_rx.try_recv() {
-            self.finish_task(event).await;
+            self.finish_task(event, true).await;
         }
         self.sessions.clear();
         let _ = self.shutdown_done_tx.send(true);
@@ -481,12 +499,9 @@ impl HarnessActor {
 
     fn reserve_steer(&mut self, request: SteerRequest) {
         let mut inputs = Vec::new();
-        if self
-            .running_turns
-            .get(&request.session_id)
-            .is_some_and(|running| {
-                running.turn_id == request.turn_id && !running.cancel.is_cancelled()
-            })
+        if let Some(running) = self.running_turns.get_mut(&request.session_id)
+            && running.turn_id == request.turn_id
+            && !running.cancel.is_cancelled()
         {
             let runtime = self
                 .sessions
@@ -496,6 +511,7 @@ impl HarnessActor {
                 if input.mode != InputMode::Steer {
                     return true;
                 }
+                running.has_user_input |= matches!(input.source, InputSource::User);
                 inputs.push(input.clone());
                 false
             });
@@ -612,14 +628,7 @@ impl HarnessActor {
                 let busy = self.running_turns.contains_key(&session_id);
                 let runtime = self.mount(&session_id).await?;
                 if busy {
-                    let input = QueuedInput {
-                        id: Uuid::new_v4().to_string().into(),
-                        mode,
-                        source: InputSource::User,
-                        text,
-                    };
-                    runtime.queued_inputs.push_back(input.clone());
-                    runtime.publish_session_event(session_id.clone(), Event::InputQueued { input });
+                    runtime.queue_input(&session_id, mode, InputSource::User, text);
                     if mode == InputMode::Interrupt {
                         self.preempt_turn(&session_id);
                     }
@@ -711,6 +720,20 @@ impl HarnessActor {
                             running.cancel.cancel();
                         }
                         runtime.set_queue_paused(&session_id, true);
+                        let mut removed = Vec::new();
+                        runtime.queued_inputs.retain(|input| {
+                            if matches!(input.source, InputSource::User) {
+                                return true;
+                            }
+                            removed.push(input.id.clone());
+                            false
+                        });
+                        for input_id in removed {
+                            runtime.publish_session_event(
+                                session_id.clone(),
+                                Event::InputRemoved { input_id },
+                            );
+                        }
                     }
                 }
             }
@@ -896,7 +919,7 @@ impl HarnessActor {
             .expect("session is mounted");
         // Reserve the batch for this turn. The public projection removes it only
         // when TurnStarted arrives after the journal append succeeds.
-        let inputs = runtime
+        let inputs: Vec<_> = runtime
             .queued_inputs
             .drain(..)
             .map(|input| PendingTurnInput {
@@ -906,6 +929,9 @@ impl HarnessActor {
             })
             .chain(fresh_input)
             .collect();
+        let has_user_input = inputs
+            .iter()
+            .any(|input| matches!(input.source, InputSource::User));
         let stream_epoch = runtime.stream_epoch;
         let base_instructions = Arc::clone(&runtime.base_instructions);
         let turn_id = TurnId::from(Uuid::new_v4().to_string());
@@ -947,6 +973,7 @@ impl HarnessActor {
                 task_id,
                 cancel,
                 manually_cancelled: false,
+                has_user_input,
             },
         );
     }

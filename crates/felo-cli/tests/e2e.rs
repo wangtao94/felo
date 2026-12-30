@@ -606,7 +606,19 @@ async fn searches_edits_and_runs_cargo_test() {
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect();
-            assert_eq!(names, ["edit", "glob", "grep", "read", "shell", "write"]);
+            assert_eq!(
+                names,
+                [
+                    "edit",
+                    "glob",
+                    "grep",
+                    "read",
+                    "read_task_output",
+                    "shell",
+                    "stop_task",
+                    "write"
+                ]
+            );
             tool("glob", "glob", json!({"pattern": "src/**/*.rs"}))
         }),
         step(|request| {

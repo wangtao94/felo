@@ -25,8 +25,9 @@ serde_json.workspace = true
 sha2 = "0.10"
 similar = "2"
 tempfile = "3"
-tokio = { workspace = true, features = ["process", "io-util", "time"] }
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time", "fs"] }
+tokio-util = { workspace = true, features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

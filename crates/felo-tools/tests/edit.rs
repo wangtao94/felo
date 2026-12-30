@@ -11,6 +11,7 @@ async fn read_anchors(root: &Path, path: &str) -> Vec<String> {
         .prepare(
             &ToolContext {
                 workspace_root: root.into(),
+                ..ToolContext::default()
             },
             json!({"path": path, "limit": 500}),
             CancellationToken::new(),
@@ -32,6 +33,7 @@ async fn prepare(root: &Path, args: Value) -> Result<PreparedToolCall, ToolError
         .prepare(
             &ToolContext {
                 workspace_root: root.into(),
+                ..ToolContext::default()
             },
             args,
             CancellationToken::new(),
@@ -461,7 +463,8 @@ async fn observes_cancellation_at_prepare_and_execute() {
         EditTool
             .prepare(
                 &ToolContext {
-                    workspace_root: root.path().into()
+                    workspace_root: root.path().into(),
+                    ..ToolContext::default()
                 },
                 json!({}),
                 cancel.clone()

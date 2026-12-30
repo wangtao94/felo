@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use felo::{
     core::{ModelProvider, ModelProviderRouter, SessionStore, SqliteDb, SqliteSessionStore},
     protocol::{Command, CommandId},
@@ -7,7 +9,7 @@ use felo::{
 };
 use felo_cli::{
     CliApp, CliConfig, Launch, ModelConfig, RunTarget, SessionTarget, StorageMode, ThinkingMode,
-    build_harness,
+    build_harness_with_task_logs,
 };
 use std::{
     env, fs,
@@ -37,6 +39,15 @@ async fn main() -> MainResult<ExitCode> {
 }
 
 async fn run(config: CliConfig) -> MainResult<ExitCode> {
+    let temp_logs;
+    let task_log_root = if let Some(path) = config.storage.task_log_root() {
+        std::path::absolute(path)?
+    } else {
+        temp_logs = tempfile::Builder::new()
+            .prefix("felo-task-logs-")
+            .tempdir()?;
+        temp_logs.path().to_path_buf()
+    };
     let db = match config.storage {
         StorageMode::InMemory => SqliteDb::open_in_memory()?,
         StorageMode::File(path) => {
@@ -71,13 +82,14 @@ async fn run(config: CliConfig) -> MainResult<ExitCode> {
     };
     let provider = build_provider(&model)?;
     let router = ModelProviderRouter::new().with_provider(model.provider, provider);
-    let handle = build_harness(
+    let handle = build_harness_with_task_logs(
         Arc::new(router),
         store,
         &workspace,
         config.global_instruction_file,
         config.yolo,
         &Handle::current(),
+        task_log_root,
     );
     let target = if let Some(session) = saved {
         if model.provider != session.provider || model.model != session.model {

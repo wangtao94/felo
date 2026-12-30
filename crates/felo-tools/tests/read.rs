@@ -11,6 +11,7 @@ async fn prepare(root: &Path, args: Value) -> Result<PreparedToolCall, ToolError
         .prepare(
             &ToolContext {
                 workspace_root: root.into(),
+                ..ToolContext::default()
             },
             args,
             CancellationToken::new(),
@@ -240,7 +241,8 @@ async fn observes_cancellation_in_preparation_and_blocking_execution() {
         ReadTool
             .prepare(
                 &ToolContext {
-                    workspace_root: root.path().into()
+                    workspace_root: root.path().into(),
+                    ..ToolContext::default()
                 },
                 json!({}),
                 cancel.clone()

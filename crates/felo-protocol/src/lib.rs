@@ -13,10 +13,11 @@ mod types;
 
 pub use command::{ApprovalDecision, Command};
 pub use event::{Event, EventEnvelope};
-pub use ids::{ApprovalId, CommandId, InputId, ItemId, SessionId, ToolCallId, TurnId};
+pub use ids::{ApprovalId, CommandId, InputId, ItemId, SessionId, TaskId, ToolCallId, TurnId};
 pub use snapshot::{AssistantDraft, Item, SessionSnapshot};
 pub use types::{
-    ActiveTurn, ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, FinishedTurn,
-    InputMode, InputSource, LoadedInstruction, OpaqueBlock, QueuedInput, TokenUsage,
-    ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalRequest, AssistantBlock, BackgroundStartReason, BackgroundTaskStatus,
+    CommittedInput, ErrorInfo, FinishedTurn, InputMode, InputSource, LoadedInstruction,
+    OpaqueBlock, QueuedInput, TaskSummary, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
+    ToolPreview, TurnOutcome, TurnPhase,
 };

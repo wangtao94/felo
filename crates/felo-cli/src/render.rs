@@ -7,8 +7,9 @@ use std::{
 };
 
 use felo::protocol::{
-    ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, InputId, InputMode, ItemId,
-    LoadedInstruction, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnOutcome,
+    ApprovalRequest, AssistantBlock, BackgroundTaskStatus, CommittedInput, ErrorInfo, InputId,
+    InputMode, ItemId, LoadedInstruction, TaskSummary, TokenUsage, ToolCallOutcome, ToolCallStatus,
+    ToolPreview, TurnOutcome,
 };
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -224,6 +225,25 @@ impl<'a> TerminalView<'a> {
             "{tag} {} / {}",
             terminal_text(provider),
             terminal_text(model)
+        )
+    }
+
+    pub(crate) fn task_updated(&mut self, task: &TaskSummary) -> io::Result<()> {
+        self.end_line()?;
+        let status = match task.status {
+            BackgroundTaskStatus::Running => "running",
+            BackgroundTaskStatus::Stopping => "stopping",
+            BackgroundTaskStatus::Completed => "completed",
+            BackgroundTaskStatus::Failed => "failed",
+            BackgroundTaskStatus::Stopped => "stopped",
+            BackgroundTaskStatus::InterruptedUnknown => "interrupted (outcome unknown)",
+        };
+        let tag = self.paint("36", "[task]");
+        writeln!(
+            self.out,
+            "{tag} {} {status} · {}",
+            terminal_text(task.id.as_str()),
+            terminal_text(&task.command_summary),
         )
     }
 

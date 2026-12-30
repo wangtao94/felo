@@ -1,3 +1,5 @@
+pub(super) mod managed;
+
 use std::{
     io,
     os::unix::process::ExitStatusExt,
@@ -48,17 +50,22 @@ impl UnixShellExecutor {
         }
     }
 
-    async fn terminate_group(&self, child: &mut Child, pgid: Pid) -> Result<(), ToolError> {
+    pub(super) async fn terminate_group(
+        &self,
+        child: &mut Child,
+        pgid: Pid,
+    ) -> Result<ExitStatus, ToolError> {
         // Keep the group leader unreaped between signals to prevent PID reuse.
         // Pipe EOF can arrive while group members are still running.
         let term = signal_group(pgid, Signal::TERM);
         sleep(self.grace_period).await;
         let kill = signal_group(pgid, Signal::KILL);
-        child
+        let status = child
             .wait()
             .await
             .map_err(|error| execution_error("wait for shell", error))?;
-        term.and(kill)
+        term.and(kill)?;
+        Ok(status)
     }
 }
 
@@ -78,22 +85,7 @@ impl ShellExecutor for UnixShellExecutor {
         if cancel.is_cancelled() {
             return Ok(ShellExecution::Cancelled);
         }
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(&request.command)
-            .current_dir(&request.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(false)
-            .spawn()
-            .map_err(|error| execution_error("spawn shell", error))?;
-        let pgid = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw)
-            .expect("new Unix child has a valid PID");
+        let (mut child, pgid) = spawn_group(&request)?;
 
         let drain_stop = CancellationToken::new();
         let _stop_on_drop = drain_stop.clone().drop_guard();
@@ -119,7 +111,10 @@ impl ShellExecutor for UnixShellExecutor {
         let mut cancelled = matches!(outcome, WaitOutcome::Cancelled);
         let (status, cleanup) = match outcome {
             WaitOutcome::Exited(status) => (Some(status), Ok(())),
-            _ => (None, self.terminate_group(&mut child, pgid).await),
+            _ => (
+                None,
+                self.terminate_group(&mut child, pgid).await.map(|_| ()),
+            ),
         };
         let drains = async { tokio::join!(stdout_task, stderr_task) };
         tokio::pin!(drains);
@@ -203,6 +198,27 @@ fn signal_group(pgid: Pid, signal: Signal) -> Result<(), ToolError> {
     }
 }
 
-fn execution_error(operation: &str, error: impl std::fmt::Display) -> ToolError {
+pub(super) fn execution_error(operation: &str, error: impl std::fmt::Display) -> ToolError {
     ToolError::ExecutionFailed(format!("{operation}: {error}"))
+}
+
+pub(super) fn spawn_group(request: &ShellRequest) -> Result<(Child, Pid), ToolError> {
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg(&request.command)
+        .current_dir(&request.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|error| execution_error("spawn shell", error))?;
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw)
+        .expect("new Unix child has a valid PID");
+
+    Ok((child, pgid))
 }

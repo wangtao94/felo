@@ -1,9 +1,10 @@
 use std::fmt::Debug;
 
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, AssistantDraft, Command, CommandId,
-    ErrorInfo, Event, EventEnvelope, FinishedTurn, InputId, InputMode, Item, ItemId, OpaqueBlock,
-    SessionId, SessionSnapshot, TokenUsage, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId,
+    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, AssistantDraft,
+    BackgroundStartReason, BackgroundTaskStatus, Command, CommandId, ErrorInfo, Event,
+    EventEnvelope, FinishedTurn, InputId, InputMode, Item, ItemId, OpaqueBlock, SessionId,
+    SessionSnapshot, TaskId, TokenUsage, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId,
     TurnOutcome, TurnPhase,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -33,6 +34,7 @@ where
 fn ids_are_bare_json_strings() {
     assert_roundtrip(&CommandId::new("command-1"), json!("command-1"));
     assert_roundtrip(&SessionId::new("session-1"), json!("session-1"));
+    assert_roundtrip(&TaskId::new("task-1"), json!("task-1"));
     assert_roundtrip(&InputId::new("input-1"), json!("input-1"));
     assert_roundtrip(&TurnId::new("turn-1"), json!("turn-1"));
     assert_roundtrip(&ItemId::new("item-1"), json!("item-1"));
@@ -87,6 +89,10 @@ fn commands_use_snake_case_type_tags() {
     );
 
     for (payload, id) in [
+        (
+            json!({"type": "stop_task", "command_id": "c9", "session_id": "s1", "task_id": "task-1"}),
+            "c9",
+        ),
         (
             json!({"type": "remove_input", "command_id": "c6", "session_id": "s1", "input_id": "q1"}),
             "c6",
@@ -388,9 +394,11 @@ fn session_items_and_full_snapshot_roundtrip() {
     let legacy: SessionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
     assert!(legacy.loaded_instructions.is_empty());
     assert!(legacy.queued_inputs.is_empty());
+    assert!(legacy.background_tasks.is_empty());
     assert!(!legacy.queue_paused);
     snapshot["queued_inputs"] = json!([queued_input_json()]);
     snapshot["queue_paused"] = json!(true);
+    snapshot["background_tasks"] = json!([task_summary_json()]);
     assert_eq!(legacy.usage, TokenUsage::default());
     snapshot["loaded_instructions"] =
         json!([{"source": "AGENTS.md", "bytes": 123, "truncated": false}]);
@@ -499,4 +507,46 @@ fn assistant_blocks_roundtrip_with_optional_duration() {
         },
         json!({"type": "thinking", "text": "Planning"}),
     );
+}
+
+fn task_summary_json() -> Value {
+    json!({
+        "id": "task-1",
+        "origin_turn_id": "turn-1",
+        "origin_item_id": "item-1",
+        "command_summary": "echo hi",
+        "cwd": "/workspace",
+        "status": "completed",
+        "started_at_ms": 1,
+        "finished_at_ms": 2,
+        "exit_code": 0,
+        "signal": null,
+        "output_available": true
+    })
+}
+
+#[test]
+fn background_task_values_use_snake_case() {
+    for (status, name) in [
+        (BackgroundTaskStatus::Running, "running"),
+        (BackgroundTaskStatus::Stopping, "stopping"),
+        (BackgroundTaskStatus::Completed, "completed"),
+        (BackgroundTaskStatus::Failed, "failed"),
+        (BackgroundTaskStatus::Stopped, "stopped"),
+        (
+            BackgroundTaskStatus::InterruptedUnknown,
+            "interrupted_unknown",
+        ),
+    ] {
+        assert_roundtrip(&status, json!(name));
+    }
+    assert_roundtrip(&BackgroundStartReason::Explicit, json!("explicit"));
+    assert_roundtrip(
+        &BackgroundStartReason::ForegroundTimeout,
+        json!("foreground_timeout"),
+    );
+    assert_json_roundtrip::<Event>(json!({
+        "type": "background_task_updated",
+        "task": task_summary_json()
+    }));
 }

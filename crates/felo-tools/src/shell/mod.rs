@@ -1,6 +1,9 @@
-//! Prepares foreground shell commands for approval and executes them through a value-only interface.
+//! Prepares host shell commands for approval and optionally hands them to the supervisor.
 
 mod buffer;
+pub(crate) mod log;
+mod supervisor;
+pub use supervisor::{BackgroundShellConfig, ShellTaskSupervisor};
 #[cfg(unix)]
 mod unix;
 
@@ -111,8 +114,9 @@ impl Default for ShellConfig {
     }
 }
 
-/// Binds the command and working directory shown for approval to a single foreground run.
+/// Binds the approved command and working directory to a single execution.
 pub struct ShellTool {
+    supervisor: Option<Arc<ShellTaskSupervisor>>,
     executor: Arc<dyn ShellExecutor>,
     config: ShellConfig,
 }
@@ -133,7 +137,19 @@ impl ShellTool {
     }
 
     pub fn with_executor(executor: Arc<dyn ShellExecutor>, config: ShellConfig) -> Self {
-        Self { executor, config }
+        Self {
+            supervisor: None,
+            executor,
+            config,
+        }
+    }
+
+    /// Enables session-owned shell execution with the supplied foreground budget.
+    pub fn with_supervisor(supervisor: Arc<ShellTaskSupervisor>, config: ShellConfig) -> Self {
+        Self {
+            supervisor: Some(supervisor),
+            ..Self::with_config(config)
+        }
     }
 }
 
@@ -143,35 +159,48 @@ struct ShellArgs {
     command: String,
     cwd: Option<String>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    background: bool,
 }
 
 #[async_trait]
 impl Tool for ShellTool {
     fn spec(&self) -> ToolSpec {
+        let mut input_schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": format!("Maximum command size: {MAX_COMMAND_BYTES} bytes.")
+                },
+                "cwd": {"type": "string", "default": "."},
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": format!(
+                        "Values above the maximum timeout ({}s) are clamped to that maximum.",
+                        self.config.max_timeout.as_secs_f64()
+                    )
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        });
+        let description = if self.supervisor.is_some() {
+            input_schema["properties"]["background"] = json!({
+                "type": "boolean",
+                "default": false,
+                "description": "Start in the background. Omit timeout_secs when enabled."
+            });
+            "Run a shell command directly on the host. Set background to start it in the background. If the foreground wait expires, it continues in the background. Completion is automatically reported to the session. There is no need to poll."
+        } else {
+            "Run a foreground shell command directly on the host."
+        };
         ToolSpec {
             name: "shell".into(),
-            description: "Run a foreground shell command directly on the host.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": format!("Maximum command size: {MAX_COMMAND_BYTES} bytes.")
-                    },
-                    "cwd": {"type": "string", "default": "."},
-                    "timeout_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": format!(
-                            "Values above the maximum timeout ({}s) are clamped to that maximum.",
-                            self.config.max_timeout.as_secs_f64()
-                        )
-                    }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            }),
+            description: description.into(),
+            input_schema,
         }
     }
 
@@ -200,6 +229,16 @@ impl Tool for ShellTool {
                 "command must be nonblank and contain no NUL bytes".into(),
             ));
         }
+        if args.background && args.timeout_secs.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "background and timeout_secs cannot be combined".into(),
+            ));
+        }
+        if args.background && self.supervisor.is_none() {
+            return Err(ToolError::InvalidArguments(
+                "background requires a managed shell".into(),
+            ));
+        }
         if args.timeout_secs == Some(0) {
             return Err(ToolError::InvalidArguments(
                 "timeout_secs must be at least 1".into(),
@@ -218,11 +257,21 @@ impl Tool for ShellTool {
         }
 
         let command_summary = command_summary(&args.command);
+        let execution_preview = match (self.supervisor.is_some(), args.background) {
+            (true, true) => "executes directly on host and starts in the background".into(),
+            (true, false) => format!(
+                "executes directly on host and continues in the background after {}s of foreground waiting",
+                timeout.as_secs_f64(),
+            ),
+            (false, _) => format!(
+                "timeout {}s; executes directly on host",
+                timeout.as_secs_f64()
+            ),
+        };
         let preview = ToolPreview {
             summary: format!(
-                "Run `{command_summary}` in {} (timeout {}s; executes directly on host)",
-                resolved.display(),
-                timeout.as_secs_f64()
+                "Run `{command_summary}` in {} ({execution_preview})",
+                resolved.display()
             ),
             detail: Some(args.command.clone()),
             cwd: Some(resolved.display().to_owned()),
@@ -241,23 +290,53 @@ impl Tool for ShellTool {
             cwd: request.cwd.clone(),
             command: request.command.clone(),
         };
-        let executor = Arc::clone(&self.executor);
         let max_display_bytes = self.config.max_display_bytes;
         check_cancel(&cancel)?;
+        if let Some(supervisor) = self.supervisor.clone() {
+            let session_id = ctx
+                .session_id
+                .clone()
+                .filter(|_| ctx.tasks.is_some())
+                .ok_or_else(|| {
+                    ToolError::ExecutionFailed("managed shell requires a harness session".into())
+                })?;
+            return Ok(PreparedToolCall::new_background(
+                preview,
+                action,
+                move |cancel| async move {
+                    check_directory(request.cwd.clone(), &cancel).await?;
+                    supervisor
+                        .execute(
+                            request,
+                            session_id,
+                            command_summary,
+                            args.background,
+                            max_display_bytes,
+                            cancel,
+                        )
+                        .await
+                },
+            ));
+        }
+        let executor = Arc::clone(&self.executor);
         Ok(PreparedToolCall::new(
             preview,
             action,
             move |cancel| async move {
-                check_cancel(&cancel)?;
-                // Recheck the resolved directory before execution because it can disappear or be replaced during approval.
-                tokio::task::spawn_blocking(move || verify_directory(resolved.absolute()))
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))??;
-                check_cancel(&cancel)?;
+                check_directory(request.cwd.clone(), &cancel).await?;
                 format_execution(executor.execute(request, cancel).await?, max_display_bytes)
             },
         ))
     }
+}
+
+async fn check_directory(cwd: PathBuf, cancel: &CancellationToken) -> Result<(), ToolError> {
+    check_cancel(cancel)?;
+    // The directory may change while the call awaits approval.
+    tokio::task::spawn_blocking(move || verify_directory(&cwd))
+        .await
+        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))??;
+    check_cancel(cancel)
 }
 
 fn command_summary(command: &str) -> String {

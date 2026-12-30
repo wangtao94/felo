@@ -3,11 +3,11 @@
 use std::{collections::BTreeMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
-use felo_protocol::{ToolOutput, ToolPreview};
+use felo_protocol::{SessionId, TaskId, ToolOutput, ToolPreview};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::ToolError;
+use crate::{SessionTaskHandle, ToolError, ToolExecution};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolSpec {
@@ -16,9 +16,11 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     pub workspace_root: PathBuf,
+    pub session_id: Option<SessionId>,
+    pub tasks: Option<SessionTaskHandle>,
 }
 
 /// Action intent used for permission checks, independent of the displayed preview.
@@ -27,10 +29,12 @@ pub enum ToolAction {
     Read { path: PathBuf },
     Create { path: PathBuf },
     Modify { path: PathBuf },
+    ReadTaskOutput { task_id: TaskId },
+    StopTask { task_id: TaskId },
     Shell { cwd: PathBuf, command: String },
 }
 
-type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send>>;
+type ToolFuture = Pin<Box<dyn Future<Output = Result<ToolExecution, ToolError>> + Send>>;
 type ToolExecutor = Box<dyn FnOnce(CancellationToken) -> ToolFuture + Send>;
 
 /// Only a prepared call can execute. Its `FnOnce` closure prevents repeated execution.
@@ -48,6 +52,17 @@ impl PreparedToolCall {
         F: FnOnce(CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
     {
+        Self::new_background(preview, action, move |cancel| async move {
+            executor(cancel).await.map(ToolExecution::Output)
+        })
+    }
+
+    /// Prepares an execution that may hand a running process to the session.
+    pub fn new_background<F, Fut>(preview: ToolPreview, action: ToolAction, executor: F) -> Self
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<ToolExecution, ToolError>> + Send + 'static,
+    {
         Self {
             preview,
             action,
@@ -64,6 +79,21 @@ impl PreparedToolCall {
     }
 
     pub async fn execute(self, cancel: CancellationToken) -> Result<ToolOutput, ToolError> {
+        match self.execute_with_background(cancel).await? {
+            ToolExecution::Output(output) => Ok(output),
+            ToolExecution::Background { task, .. } => {
+                let _ = task.confirm.send(false);
+                Err(ToolError::ExecutionFailed(
+                    "background task registration requires a harness turn".into(),
+                ))
+            }
+        }
+    }
+
+    pub(crate) async fn execute_with_background(
+        self,
+        cancel: CancellationToken,
+    ) -> Result<ToolExecution, ToolError> {
         (self.executor)(cancel).await
     }
 }

@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ActiveTurn, ApprovalRequest, AssistantBlock, ErrorInfo, FinishedTurn, ItemId,
-    LoadedInstruction, OpaqueBlock, QueuedInput, SessionId, TokenUsage, ToolCallId, ToolCallStatus,
-    ToolPreview,
+    LoadedInstruction, OpaqueBlock, QueuedInput, SessionId, TaskSummary, TokenUsage, ToolCallId,
+    ToolCallStatus, ToolPreview,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +52,8 @@ pub struct SessionSnapshot {
     pub queued_inputs: Vec<QueuedInput>,
     #[serde(default)]
     pub queue_paused: bool,
+    #[serde(default)]
+    pub background_tasks: Vec<TaskSummary>,
     pub pending_approval: Option<ApprovalRequest>,
     pub assistant_draft: Option<AssistantDraft>,
     #[serde(default)]

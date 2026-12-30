@@ -2,14 +2,15 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, AssistantBlock, CommittedInput, ErrorInfo, InputSource, ItemId,
-    OpaqueBlock, SessionId, TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId,
-    TurnOutcome,
+    ApprovalDecision, ApprovalId, AssistantBlock, BackgroundStartReason, CommittedInput, ErrorInfo,
+    InputSource, ItemId, OpaqueBlock, SessionId, TaskSummary, TokenUsage, ToolCallId,
+    ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,6 +107,14 @@ pub enum JournalEntry {
         source: String,
         content: String,
         truncated: bool,
+    },
+    BackgroundTaskStarted {
+        task: TaskSummary,
+        log_path: PathBuf,
+        reason: BackgroundStartReason,
+    },
+    BackgroundTaskFinished {
+        task: TaskSummary,
     },
     UsageRecorded {
         turn_id: TurnId,

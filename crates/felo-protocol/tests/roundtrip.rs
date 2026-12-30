@@ -95,6 +95,10 @@ fn commands_use_snake_case_type_tags() {
             json!({"type": "resume_queue", "command_id": "c7", "session_id": "s1"}),
             "c7",
         ),
+        (
+            json!({"type": "set_input_mode", "command_id": "c8", "session_id": "s1", "input_id": "q1", "mode": "steer"}),
+            "c8",
+        ),
     ] {
         let command: Command = serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(command.command_id().as_str(), id);
@@ -262,6 +266,9 @@ fn every_event_roundtrips_in_an_envelope() {
             {"input_id": "q1", "item_id": "i1", "source": {"type": "user"}, "text": "你好"},
             {"input_id": null, "item_id": "i2", "source": {"type": "user"}, "text": "Hello"}
         ]}),
+        json!({"type": "inputs_committed", "inputs": [
+            {"input_id": "q1", "item_id": "i3", "source": {"type": "user"}, "text": "steer"}
+        ]}),
         json!({"type": "turn_phase_changed", "phase": "streaming"}),
         json!({"type": "thinking_delta", "item_id": "i1", "delta": "Planning"}),
         json!({"type": "thinking_redacted", "item_id": "i1"}),
@@ -296,6 +303,7 @@ fn every_event_roundtrips_in_an_envelope() {
     }));
     for payload in [
         json!({"type": "input_queued", "input": queued_input_json()}),
+        json!({"type": "input_mode_changed", "input_id": "q1", "mode": "interrupt"}),
         json!({"type": "input_removed", "input_id": "q1"}),
         json!({"type": "queue_paused_changed", "paused": true}),
     ] {

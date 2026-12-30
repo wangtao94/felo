@@ -6,13 +6,13 @@ use felo_core::{
     SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, ToolSpec,
 };
 use felo_protocol::{
-    Command, Event, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, TurnOutcome,
+    Command, Event, InputMode, OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, TurnOutcome,
 };
 use felo_providers::{
     AnthropicConfig, AnthropicProvider, AnthropicThinking, OpenAiChatConfig, OpenAiChatProvider,
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, runtime::Handle, time::timeout};
+use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 #[path = "support/echo.rs"]
@@ -56,6 +56,7 @@ fn request() -> ModelRequest {
         model: "claude-mock".into(),
         system_prompt: None,
         messages: vec![user("hello")],
+        current_turn_start: 0,
         tools: vec![],
     }
 }
@@ -377,30 +378,52 @@ async fn sends_messages_request_and_streams_text_and_updated_cache_usage() {
 }
 
 #[tokio::test]
-async fn harness_persists_normalized_usage_across_tool_steps_and_reopen() {
+async fn harness_replays_thinking_with_steer_and_persists_usage_across_reopen() {
     let (listener, provider) = endpoint(None).await;
+    let (release, wait_for_steer) = oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _, body) = accept_request(&listener).await;
         assert_eq!(body["tools"][0]["name"], "echo");
+        let thinking = json!({"type": "thinking", "thinking": "Plan", "signature": "signed"});
+        let redacted = json!({"type": "redacted_thinking", "data": "opaque"});
         let wire = data(json!({"type": "message_start", "message": {"usage": {
             "input_tokens": 6, "output_tokens": 1, "cache_creation_input_tokens": 4
         }}}))
-            + &tool_start(0, "call", "echo", json!({"input": "ok"}))
+            + &block_start(0, thinking.clone())
             + &block_stop(0)
+            + &block_start(1, redacted.clone())
+            + &block_stop(1)
+            + &block_start(2, json!({"type": "text", "text": "Checking"}))
+            + &block_stop(2);
+        start_chunked(&mut socket).await;
+        write_chunk(&mut socket, wire.as_bytes()).await;
+        wait_for_steer.await.unwrap();
+
+        let wire = tool_start(3, "call", "echo", json!({"input": "ok"}))
+            + &block_stop(3)
             + &data(json!({"type": "message_delta", "delta": {}, "usage": {"output_tokens": 2}}))
             + &data(json!({
                 "type": "message_delta", "delta": {"stop_reason": "tool_use"},
                 "usage": {"output_tokens": 3}
             }))
             + &data(json!({"type": "message_stop"}));
-        write_response(&mut socket, "200 OK", SSE, "", &wire).await;
+        write_chunk(&mut socket, wire.as_bytes()).await;
 
         let (mut socket, _, body) = accept_request(&listener).await;
         assert_eq!(
-            body["messages"][2],
-            json!({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "call", "content": "ok", "is_error": false}
-            ]})
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "use echo"}]},
+                {"role": "assistant", "content": [
+                    thinking, redacted,
+                    {"type": "text", "text": "Checking"},
+                    {"type": "tool_use", "id": "call", "name": "echo", "input": {"input": "ok"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call", "content": "ok", "is_error": false},
+                    {"type": "text", "text": "refine the request"}
+                ]}
+            ])
         );
         let wire = data(json!({"type": "message_start", "message": {"usage": {
             "input_tokens": 8, "output_tokens": 5, "cache_read_input_tokens": 4
@@ -440,6 +463,20 @@ async fn harness_persists_normalized_usage_across_tool_steps_and_reopen() {
         .await
         .unwrap();
     let outcome = timeout(DEADLINE, async {
+        while !matches!(
+            events.recv().await.unwrap().payload,
+            Event::TextDelta { .. }
+        ) {}
+        harness
+            .send(Command::Submit {
+                command_id: "steer".into(),
+                session_id: session.id.clone(),
+                mode: InputMode::Steer,
+                text: "refine the request".into(),
+            })
+            .await
+            .unwrap();
+        release.send(()).unwrap();
         loop {
             if let Event::TurnFinished { outcome } = events.recv().await.unwrap().payload {
                 break outcome;

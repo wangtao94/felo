@@ -52,6 +52,7 @@ fn request() -> ModelRequest {
         model: "mock".into(),
         system_prompt: None,
         messages: vec![],
+        current_turn_start: 0,
         tools: vec![],
     }
 }
@@ -526,6 +527,7 @@ fn serialization_request() -> ModelRequest {
         messages: vec![ChatMessage::User {
             text: "hello".into(),
         }],
+        current_turn_start: 0,
         tools: vec![],
     }
 }
@@ -1101,7 +1103,7 @@ async fn streams_first_nonempty_reasoning_field_before_content_and_preserves_the
 }
 
 #[tokio::test]
-async fn replays_only_the_last_valid_current_turn_reasoning_block() {
+async fn replays_only_current_turn_tool_reasoning_across_steer() {
     let opaque = |field: &str, text: Value| OpaqueBlock {
         provider: OpenAiChatProvider::PROVIDER_NAME.into(),
         schema_version: 1,
@@ -1153,10 +1155,14 @@ async fn replays_only_the_last_valid_current_turn_reasoning_block() {
                 opaque(field, json!("")),
             ]),
             result(),
+            user("steer"),
+            assistant(vec![opaque(field, json!("after steer"))]),
+            result(),
         ];
         let body = capture_request(
             ModelRequest {
                 messages,
+                current_turn_start: 3,
                 ..request()
             },
             false,
@@ -1170,5 +1176,11 @@ async fn replays_only_the_last_valid_current_turn_reasoning_block() {
         let mut expected_current = expected_assistant;
         expected_current[field] = json!("current reasoning");
         assert_eq!(body["messages"][4], expected_current);
+        assert_eq!(
+            body["messages"][6],
+            json!({"role": "user", "content": "steer"})
+        );
+        expected_current[field] = json!("after steer");
+        assert_eq!(body["messages"][7], expected_current);
     }
 }

@@ -29,6 +29,12 @@ pub enum Command {
         #[serde(default)]
         mode: InputMode,
     },
+    SetInputMode {
+        command_id: CommandId,
+        session_id: SessionId,
+        input_id: InputId,
+        mode: InputMode,
+    },
     RemoveInput {
         command_id: CommandId,
         session_id: SessionId,
@@ -56,6 +62,7 @@ impl Command {
             Self::OpenSession { command_id, .. }
             | Self::UpdateSessionModel { command_id, .. }
             | Self::Submit { command_id, .. }
+            | Self::SetInputMode { command_id, .. }
             | Self::RemoveInput { command_id, .. }
             | Self::ResumeQueue { command_id, .. }
             | Self::Cancel { command_id, .. }

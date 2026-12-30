@@ -64,6 +64,18 @@ fn finish_tool(turn: &str, item: &str, outcome: ToolCallOutcome) -> JournalEntry
     }
 }
 
+fn steer(turn: &str) -> JournalEntry {
+    JournalEntry::InputsCommitted {
+        turn_id: turn.into(),
+        inputs: vec![CommittedInput {
+            input_id: Some("queued-steer".into()),
+            item_id: "steer".into(),
+            source: InputSource::User,
+            text: "change direction".into(),
+        }],
+    }
+}
+
 fn finish_turn(turn: &str, outcome: TurnOutcome) -> JournalEntry {
     JournalEntry::TurnFinished {
         turn_id: turn.into(),
@@ -325,6 +337,7 @@ async fn round_trips_every_journal_entry(store: &dyn SessionStore) {
             content: "Scoped rules".into(),
             truncated: false,
         },
+        steer("turn"),
         JournalEntry::UsageRecorded {
             turn_id: "turn".into(),
             usage: TokenUsage {
@@ -631,6 +644,7 @@ fn full_history_rejects_unpaired_proposals_at_every_boundary() {
     for boundary in [
         None,
         Some(start("next", "next-user", "again")),
+        Some(steer("turn")),
         Some(finish_turn("turn", TurnOutcome::Failed)),
         Some(assistant("turn", "assistant", "next step", vec![])),
     ] {

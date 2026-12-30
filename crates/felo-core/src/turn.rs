@@ -12,10 +12,13 @@ use std::{
 
 use felo_protocol::{
     ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo,
-    Event, InputId, InputSource, ItemId, SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview,
-    TurnId, TurnOutcome, TurnPhase,
+    Event, InputId, InputSource, ItemId, QueuedInput, SessionId, ToolCallOutcome, ToolCallStatus,
+    ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -38,8 +41,15 @@ pub(crate) struct TurnRunner {
     context_builder: Arc<dyn ContextBuilder>,
     approval_gate: Arc<dyn ApprovalGate>,
     tools: Arc<dyn ToolProvider>,
+    steer_tx: mpsc::UnboundedSender<SteerRequest>,
     system_prompt: Option<String>,
     max_steps: usize,
+}
+
+pub(crate) struct SteerRequest {
+    pub(crate) session_id: SessionId,
+    pub(crate) turn_id: TurnId,
+    pub(crate) reply_tx: oneshot::Sender<Vec<QueuedInput>>,
 }
 
 pub(crate) struct PendingTurnInput {
@@ -55,6 +65,7 @@ impl TurnRunner {
         context_builder: Arc<dyn ContextBuilder>,
         approval_gate: Arc<dyn ApprovalGate>,
         tools: Arc<dyn ToolProvider>,
+        steer_tx: mpsc::UnboundedSender<SteerRequest>,
     ) -> Self {
         Self {
             provider,
@@ -62,6 +73,7 @@ impl TurnRunner {
             context_builder,
             approval_gate,
             tools,
+            steer_tx,
             system_prompt: None,
             max_steps: DEFAULT_MAX_STEPS,
         }
@@ -131,7 +143,11 @@ impl TurnRunner {
         let tool_ctx = ToolContext {
             workspace_root: PathBuf::from(&session.workspace_path),
         };
-        for _ in 0..self.max_steps {
+        for step_index in 0..self.max_steps {
+            if step_index != 0 {
+                check_cancel(&cancel)?;
+                self.commit_steer(turn).await?;
+            }
             let step = self.collect_model_step(turn, session, &cancel).await?;
             check_cancel(&cancel)?;
             let assistant = step.assistant;
@@ -179,6 +195,41 @@ impl TurnRunner {
             recoverable: false,
             params: Default::default(),
         }))
+    }
+
+    async fn commit_steer(&self, turn: &mut TurnExecution<'_>) -> Result<(), TurnStop> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.steer_tx
+            .send(SteerRequest {
+                session_id: turn.session_id.clone(),
+                turn_id: turn.id.clone(),
+                reply_tx,
+            })
+            .map_err(|_| TurnStop::Store(CoreError::HarnessClosed))?;
+        // Once reserved, finish the commit even if cancellation arrives before the next step.
+        let queued = reply_rx
+            .await
+            .map_err(|_| TurnStop::Store(CoreError::HarnessClosed))?;
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let inputs: Vec<_> = queued
+            .into_iter()
+            .map(|input| CommittedInput {
+                input_id: Some(input.id),
+                item_id: turn.next_item(),
+                source: input.source,
+                text: input.text,
+            })
+            .collect();
+        turn.record(JournalEntry::InputsCommitted {
+            turn_id: turn.id.clone(),
+            inputs: inputs.clone(),
+        })
+        .await
+        .map_err(TurnStop::Store)?;
+        turn.emit(Event::InputsCommitted { inputs });
+        Ok(())
     }
 
     async fn collect_model_step(

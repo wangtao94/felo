@@ -7,7 +7,7 @@ use std::{
 };
 
 use felo_protocol::{
-    Command, Event, EventEnvelope, InputSource, QueuedInput, SessionId, SessionSnapshot,
+    Command, Event, EventEnvelope, InputMode, InputSource, QueuedInput, SessionId, SessionSnapshot,
     ToolCallOutcome, TurnId, TurnOutcome,
 };
 /// Error receiving a session event from an [`EventReceiver`].
@@ -30,7 +30,7 @@ use crate::{
     instructions,
     snapshot::SnapshotProjector,
     store::{JournalEntry, JournalRecord, now_ms},
-    turn::{DEFAULT_MAX_STEPS, PendingTurnInput, TurnRunner},
+    turn::{DEFAULT_MAX_STEPS, PendingTurnInput, SteerRequest, TurnRunner},
 };
 
 const REQUEST_CAPACITY: usize = 32;
@@ -227,12 +227,14 @@ impl HarnessBuilder {
     }
 
     pub fn spawn(self, rt: &Handle) -> Harness {
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let mut runner = TurnRunner::new(
             self.provider.clone(),
             self.store.clone(),
             self.context_builder,
             self.approval_gate.clone(),
             self.tools,
+            steer_tx,
         )
         .with_max_steps(self.max_steps);
         if let Some(prompt) = self.system_prompt {
@@ -256,7 +258,7 @@ impl HarnessBuilder {
             turn_event_tx,
             shutdown_done_tx,
         };
-        rt.spawn(actor.run(request_rx, turn_event_rx));
+        rt.spawn(actor.run(request_rx, turn_event_rx, steer_rx));
         Harness {
             request_tx,
             shutdown_done_rx,
@@ -347,6 +349,7 @@ impl HarnessActor {
         mut self,
         mut request_rx: mpsc::Receiver<ActorRequest>,
         mut turn_event_rx: mpsc::UnboundedReceiver<EventEnvelope>,
+        mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
     ) {
         let mut shutting_down = false;
         let mut requests_drained = false;
@@ -354,6 +357,7 @@ impl HarnessActor {
             enum Input {
                 Request(Option<ActorRequest>),
                 Event(EventEnvelope),
+                Steer(SteerRequest),
             }
             tokio::select! {
                 // Reap finished tasks first so the next submission sees the freed slot.
@@ -380,9 +384,11 @@ impl HarnessActor {
                     tokio::select! {
                         request = request_rx.recv(), if !requests_drained => Input::Request(request),
                         Some(event) = turn_event_rx.recv() => Input::Event(event),
+                        Some(request) = steer_rx.recv() => Input::Steer(request),
                     }
                 } => match input {
                     Input::Event(event) => self.publish(event),
+                    Input::Steer(request) => self.reserve_steer(request),
                     Input::Request(Some(request)) if shutting_down => request.reject_closed(),
                     Input::Request(Some(ActorRequest::Shutdown)) => {
                         shutting_down = true;
@@ -411,6 +417,44 @@ impl HarnessActor {
 
     fn cancel_turns(&self) {
         for running in self.running_turns.values() {
+            running.cancel.cancel();
+        }
+    }
+
+    fn reserve_steer(&mut self, request: SteerRequest) {
+        let mut inputs = Vec::new();
+        if self
+            .running_turns
+            .get(&request.session_id)
+            .is_some_and(|running| {
+                running.turn_id == request.turn_id && !running.cancel.is_cancelled()
+            })
+        {
+            let runtime = self
+                .sessions
+                .get_mut(&request.session_id)
+                .expect("an active turn has a mounted session");
+            runtime.queued_inputs.retain(|input| {
+                if input.mode != InputMode::Steer {
+                    return true;
+                }
+                inputs.push(input.clone());
+                false
+            });
+        }
+        let _ = request.reply_tx.send(inputs);
+    }
+
+    fn preempt_turn(&self, session_id: &SessionId) {
+        if let Some(running) = self.running_turns.get(session_id)
+            && !running.cancel.is_cancelled()
+            && self.sessions[session_id]
+                .projector
+                .snapshot()
+                .last_turn
+                .as_ref()
+                .is_none_or(|last| last.id != running.turn_id)
+        {
             running.cancel.cancel();
         }
     }
@@ -517,7 +561,10 @@ impl HarnessActor {
                         text,
                     };
                     runtime.queued_inputs.push_back(input.clone());
-                    runtime.publish_session_event(session_id, Event::InputQueued { input });
+                    runtime.publish_session_event(session_id.clone(), Event::InputQueued { input });
+                    if mode == InputMode::Interrupt {
+                        self.preempt_turn(&session_id);
+                    }
                 } else {
                     runtime.set_queue_paused(&session_id, false);
                     self.start_turn(
@@ -528,6 +575,29 @@ impl HarnessActor {
                             text,
                         }),
                     );
+                }
+            }
+            Command::SetInputMode {
+                session_id,
+                input_id,
+                mode,
+                ..
+            } => {
+                if let Some(runtime) = self.sessions.get_mut(&session_id)
+                    && let Some(input) = runtime
+                        .queued_inputs
+                        .iter_mut()
+                        .find(|input| input.id == input_id)
+                    && input.mode != mode
+                {
+                    input.mode = mode;
+                    runtime.publish_session_event(
+                        session_id.clone(),
+                        Event::InputModeChanged { input_id, mode },
+                    );
+                    if mode == InputMode::Interrupt {
+                        self.preempt_turn(&session_id);
+                    }
                 }
             }
             Command::RemoveInput {
@@ -572,7 +642,9 @@ impl HarnessActor {
                         .is_none_or(|last| last.id != turn_id)
                     {
                         running.manually_cancelled = true;
-                        running.cancel.cancel();
+                        if !running.cancel.is_cancelled() {
+                            running.cancel.cancel();
+                        }
                         runtime.set_queue_paused(&session_id, true);
                     }
                 }

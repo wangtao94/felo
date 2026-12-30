@@ -43,6 +43,8 @@ pub struct ModelRequest {
     pub model: String,
     pub system_prompt: Option<String>,
     pub messages: Vec<ChatMessage>,
+    /// Index of the latest turn's first message, or zero if no turn has started.
+    pub current_turn_start: usize,
     pub tools: Vec<ToolSpec>,
 }
 

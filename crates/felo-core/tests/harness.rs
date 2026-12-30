@@ -15,7 +15,7 @@ use felo_core::{
 };
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, CommittedInput, Event,
-    EventEnvelope, FinishedTurn, InputMode, InputSource, Item, SessionId, SessionSnapshot,
+    EventEnvelope, FinishedTurn, InputId, InputMode, InputSource, Item, SessionId, SessionSnapshot,
     TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome,
     TurnPhase,
 };
@@ -300,11 +300,24 @@ impl<S: SessionStore> Fixture<S> {
 }
 
 fn submit(session_id: &SessionId, text: &str) -> Command {
+    submit_mode(session_id, text, InputMode::Followup)
+}
+
+fn submit_mode(session_id: &SessionId, text: &str, mode: InputMode) -> Command {
     Command::Submit {
         command_id: text.into(),
         session_id: session_id.clone(),
-        mode: Default::default(),
+        mode,
         text: text.into(),
+    }
+}
+
+fn set_mode(session_id: &SessionId, input_id: &InputId, mode: InputMode) -> Command {
+    Command::SetInputMode {
+        command_id: "set-mode".into(),
+        session_id: session_id.clone(),
+        input_id: input_id.clone(),
+        mode,
     }
 }
 
@@ -2266,4 +2279,406 @@ async fn sqlite_reloads_the_same_ordered_assistant_blocks_as_live_events() {
     restored.last_event_seq = live.last_event_seq;
     assert_eq!(restored, live);
     restarted.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_waits_for_every_tool_and_approval_in_the_batch() {
+    let mut fixture = Fixture::new(Some(TestTool {
+        cleanup_started_tx: None,
+    }));
+    let session = fixture.session("a").await;
+    let (_, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&session, "first"))
+        .await
+        .unwrap();
+    let first = fixture.model_call("a", "first").await;
+    let cancel_token = first.cancel.clone();
+    let stream = first.stream();
+    for id in ["one", "two"] {
+        stream
+            .try_send(Ok(ModelEvent::ToolCallComplete(ProposedToolCall {
+                id: id.into(),
+                name: "test_tool".into(),
+                arguments: json!({"id": id}),
+            })))
+            .unwrap();
+    }
+    stream
+        .try_send(Ok(ModelEvent::Done {
+            stop_reason: StopReason::ToolUse,
+        }))
+        .unwrap();
+
+    let mut finished_tools = Vec::new();
+    for id in ["one", "two"] {
+        let request = loop {
+            match next_event(&mut events).await.payload {
+                Event::ApprovalRequested { request } => break request,
+                Event::ToolCallUpdated {
+                    tool_call_id,
+                    status: ToolCallStatus::Finished { .. },
+                    ..
+                } => finished_tools.push(tool_call_id),
+                Event::InputsCommitted { .. } => panic!("steer committed during the tool batch"),
+                _ => {}
+            }
+        };
+        assert_eq!(request.tool_call_id.as_str(), id);
+        if id == "one" {
+            fixture
+                .handle
+                .send(submit(&session, "later"))
+                .await
+                .unwrap();
+            fixture
+                .handle
+                .send(submit_mode(&session, "steer 1", InputMode::Steer))
+                .await
+                .unwrap();
+        } else {
+            fixture
+                .handle
+                .send(submit(&session, "steer 2"))
+                .await
+                .unwrap();
+            let queued = fixture
+                .handle
+                .subscribe(&session)
+                .await
+                .unwrap()
+                .0
+                .queued_inputs;
+            assert_eq!(queued.len(), 3);
+            fixture
+                .handle
+                .send(set_mode(&session, &queued[2].id, InputMode::Steer))
+                .await
+                .unwrap();
+        }
+        let snapshot = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert_eq!(snapshot.pending_approval.as_ref(), Some(&request));
+        assert!(!cancel_token.is_cancelled());
+        fixture
+            .handle
+            .send(allow(request.approval_id))
+            .await
+            .unwrap();
+    }
+
+    let (committed_turn, committed) = loop {
+        let event = next_event(&mut events).await;
+        match event.payload {
+            Event::InputsCommitted { inputs } => break (event.turn_id.unwrap(), inputs),
+            Event::ToolCallUpdated {
+                tool_call_id,
+                status: ToolCallStatus::Finished { .. },
+                ..
+            } => finished_tools.push(tool_call_id),
+            Event::TurnFinished { .. } => panic!("turn ended before injecting steer"),
+            _ => {}
+        }
+    };
+    assert!(
+        finished_tools
+            .iter()
+            .map(|id| id.as_str())
+            .eq(["one", "two"])
+    );
+    assert!(
+        committed
+            .iter()
+            .map(|input| input.text.as_str())
+            .eq(["steer 1", "steer 2"])
+    );
+    let second = fixture.model_call("a", "steer 1\n\nsteer 2").await;
+    assert_eq!(second.request.current_turn_start, 0);
+    assert!(matches!(
+        second.request.messages.as_slice(),
+        [ChatMessage::User { .. }, ChatMessage::Assistant { tool_calls, .. },
+        ChatMessage::ToolResult { tool_call_id: one, .. },
+        ChatMessage::ToolResult { tool_call_id: two, .. }, ChatMessage::User { .. }]
+        if tool_calls.len() == 2 && one.as_str() == "one" && two.as_str() == "two"
+    ));
+
+    let snapshot = fixture.handle.subscribe(&session).await.unwrap().0;
+    assert_eq!(snapshot.queued_inputs.len(), 1);
+    assert_eq!(snapshot.queued_inputs[0].text, "later");
+    for (item, input) in snapshot.items[snapshot.items.len() - 2..]
+        .iter()
+        .zip(&committed)
+    {
+        assert_eq!(
+            item,
+            &Item::UserMessage {
+                id: input.item_id.clone(),
+                text: input.text.clone()
+            }
+        );
+    }
+    let journal = fixture.store.load_journal(&session).await.unwrap();
+    assert_eq!(
+        journal.last().unwrap().entry,
+        JournalEntry::InputsCommitted {
+            turn_id: committed_turn,
+            inputs: committed,
+        }
+    );
+
+    end_stream(second.stream());
+    turn_events(&mut events).await;
+    let next = fixture.model_call("a", "later").await;
+    assert_eq!(next.request.current_turn_start, 5);
+    end_stream(next.stream());
+    turn_events(&mut events).await;
+    let live = fixture.handle.subscribe(&session).await.unwrap().0;
+    fixture.handle.shutdown().await.unwrap();
+
+    let reopened = Fixture::with_store(None, fixture.store.clone(), fixture.store);
+    let rebuilt = reopened.handle.subscribe(&session).await.unwrap().0;
+    assert_eq!(rebuilt.items, live.items);
+    reopened.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn steer_queued_during_final_reply_starts_the_next_turn() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    let (_, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&session, "first"))
+        .await
+        .unwrap();
+    let first = fixture.model_call("a", "first").await.stream();
+    first
+        .try_send(Ok(ModelEvent::TextDelta("final reply".into())))
+        .unwrap();
+    while !matches!(
+        next_event(&mut events).await.payload,
+        Event::TextDelta { .. }
+    ) {}
+
+    fixture
+        .handle
+        .send(submit_mode(&session, "late steer", InputMode::Steer))
+        .await
+        .unwrap();
+    end_stream(first);
+    let first_events = turn_events(&mut events).await;
+    assert!(
+        !first_events
+            .iter()
+            .any(|event| matches!(event.payload, Event::InputsCommitted { .. }))
+    );
+    assert_eq!(
+        first_events.last().unwrap().payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
+    );
+    let next = fixture.model_call("a", "late steer").await;
+    assert_eq!(next.request.current_turn_start, 2);
+    assert!(matches!(next.request.messages.as_slice(), [
+        ChatMessage::User { .. }, ChatMessage::Assistant { text, .. }, ChatMessage::User { .. }
+    ] if text == "final reply"));
+    end_stream(next.stream());
+    let next_events = turn_events(&mut events).await;
+    assert!(
+        matches!(&next_events[0].payload, Event::TurnStarted { inputs }
+        if inputs.len() == 1 && inputs[0].input_id.is_some() && inputs[0].text == "late steer")
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_batches_wait_for_cleanup_and_keep_queue_edits() {
+    for trigger_by_mode_change in [false, true] {
+        let (cleanup_started_tx, mut cleanup_started) = mpsc::unbounded_channel();
+        let mut fixture = Fixture::new(Some(TestTool {
+            cleanup_started_tx: Some(cleanup_started_tx),
+        }));
+        let session = fixture.session("a").await;
+        let (_, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+        fixture
+            .handle
+            .send(submit(&session, "first"))
+            .await
+            .unwrap();
+        let first = fixture.model_call("a", "first").await;
+        let token = first.cancel.clone();
+        propose_tool(first.stream());
+        fixture
+            .find_entry(&session, |entry| {
+                matches!(entry, JournalEntry::ToolExecutionStarted { .. }).then_some(())
+            })
+            .await;
+        let old_turn = fixture.started_turn(&session).await;
+
+        let mode = if trigger_by_mode_change {
+            InputMode::Followup
+        } else {
+            InputMode::Interrupt
+        };
+        fixture
+            .handle
+            .send(submit_mode(&session, "one", mode))
+            .await
+            .unwrap();
+        let id = fixture
+            .handle
+            .subscribe(&session)
+            .await
+            .unwrap()
+            .0
+            .queued_inputs[0]
+            .id
+            .clone();
+        if trigger_by_mode_change {
+            assert!(!token.is_cancelled());
+            fixture
+                .handle
+                .send(set_mode(&session, &id, InputMode::Interrupt))
+                .await
+                .unwrap();
+        }
+        let release = timeout(DEADLINE, cleanup_started.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(token.is_cancelled());
+        fixture
+            .handle
+            .send(set_mode(&session, &id, InputMode::Followup))
+            .await
+            .unwrap();
+
+        for text in ["two", "withdraw"] {
+            fixture
+                .handle
+                .send(submit_mode(&session, text, InputMode::Interrupt))
+                .await
+                .unwrap();
+        }
+        fixture
+            .handle
+            .send(submit(&session, "three"))
+            .await
+            .unwrap();
+        let mut queued = fixture
+            .handle
+            .subscribe(&session)
+            .await
+            .unwrap()
+            .0
+            .queued_inputs;
+        let withdrawn = queued.remove(2).id;
+        let last = &queued[2].id;
+        fixture
+            .handle
+            .send(set_mode(&session, last, InputMode::Interrupt))
+            .await
+            .unwrap();
+        fixture
+            .handle
+            .send(set_mode(&session, last, InputMode::Interrupt))
+            .await
+            .unwrap();
+        fixture
+            .handle
+            .send(Command::RemoveInput {
+                command_id: "withdraw".into(),
+                session_id: session.clone(),
+                input_id: withdrawn.clone(),
+            })
+            .await
+            .unwrap();
+        fixture
+            .handle
+            .send(set_mode(&session, &withdrawn, InputMode::Interrupt))
+            .await
+            .unwrap();
+
+        let cancelling = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert!(!cancelling.queue_paused);
+        assert_eq!(cancelling.active_turn.unwrap().id, old_turn);
+        assert!(
+            cancelling
+                .queued_inputs
+                .iter()
+                .map(|input| (&input.id, input.mode))
+                .eq([
+                    (&id, InputMode::Followup),
+                    (&queued[1].id, InputMode::Interrupt),
+                    (last, InputMode::Interrupt)
+                ])
+        );
+        assert!(fixture.model_call_rx.try_recv().is_err());
+
+        release.send(()).unwrap();
+        let first_events = turn_events(&mut events).await;
+        let queued_first = first_events
+            .iter()
+            .position(
+                |event| matches!(&event.payload, Event::InputQueued { input } if input.id == id),
+            )
+            .unwrap();
+        let cancelling_event = first_events
+            .iter()
+            .position(|event| {
+                matches!(
+                    event.payload,
+                    Event::TurnPhaseChanged {
+                        phase: TurnPhase::Cancelling
+                    }
+                )
+            })
+            .unwrap();
+        assert!(queued_first < cancelling_event);
+        let changes = first_events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                Event::InputModeChanged { input_id, mode } => {
+                    assert!(event.turn_id.is_none());
+                    Some((input_id, *mode))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![(&id, InputMode::Followup), (last, InputMode::Interrupt)];
+        if trigger_by_mode_change {
+            expected.insert(0, (&id, InputMode::Interrupt));
+        }
+        assert_eq!(changes, expected);
+        let finished = first_events.last().unwrap();
+        assert_eq!(finished.turn_id.as_ref(), Some(&old_turn));
+        assert_eq!(
+            finished.payload,
+            Event::TurnFinished {
+                outcome: TurnOutcome::Cancelled
+            }
+        );
+
+        let started = next_event(&mut events).await;
+        assert_ne!(started.turn_id.as_ref(), Some(&old_turn));
+        assert_eq!(started.event_seq, finished.event_seq + 1);
+        assert!(matches!(&started.payload, Event::TurnStarted { inputs }
+            if inputs.iter().map(|input| input.input_id.as_ref()).eq(queued.iter().map(|input| Some(&input.id)))));
+        let next = fixture.model_call("a", "one\n\ntwo\n\nthree").await;
+        assert!(matches!(
+            &next.request.messages[next.request.current_turn_start - 1],
+            ChatMessage::ToolResult {
+                outcome: ToolCallOutcome::CancelledDuringExecution,
+                ..
+            }
+        ));
+        end_stream(next.stream());
+        turn_events(&mut events).await;
+        let snapshot = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert!(snapshot.queued_inputs.is_empty());
+        assert!(!snapshot.queue_paused);
+        assert!(fixture.model_call_rx.try_recv().is_err());
+        fixture.handle.shutdown().await.unwrap();
+    }
 }

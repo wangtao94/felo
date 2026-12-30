@@ -134,10 +134,6 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
     if let Some(prompt) = request.system_prompt.filter(|prompt| !prompt.is_empty()) {
         messages.push(json!({"role": "system", "content": prompt}));
     }
-    let last_user_idx = request
-        .messages
-        .iter()
-        .rposition(|message| matches!(message, ChatMessage::User { .. }));
     let history = request.messages.into_iter().enumerate();
     messages.extend(history.map(|(idx, message)| match message {
         ChatMessage::User { text } => json!({"role": "user", "content": text}),
@@ -146,9 +142,10 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
             tool_calls,
             opaque_blocks,
         } => {
-            let content = (!text.is_empty() || tool_calls.is_empty()).then_some(text);
+            let has_tools = !tool_calls.is_empty();
+            let content = (!text.is_empty() || !has_tools).then_some(text);
             let mut message = json!({"role": "assistant", "content": content});
-            if !tool_calls.is_empty() {
+            if has_tools {
                 message["tool_calls"] = Value::Array(
                     tool_calls
                         .into_iter()
@@ -160,7 +157,8 @@ fn request_body(request: ModelRequest, include_usage: bool) -> Value {
                         .collect(),
                 );
             }
-            if last_user_idx.is_some_and(|user_idx| idx > user_idx)
+            if has_tools
+                && idx >= request.current_turn_start
                 && let Some((field, text)) =
                     opaque_blocks.iter().rev().find_map(continuation_reasoning)
             {

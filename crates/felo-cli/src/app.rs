@@ -17,8 +17,9 @@ use felo::core::{
     SessionStore, StaticToolProvider, Tool, ToolProvider, YoloApprovalGate,
 };
 use felo::protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope, Item,
-    SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, ApprovalRequest, Command, CommandId, Event, EventEnvelope,
+    InputId, Item, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, TurnId,
+    TurnOutcome, TurnPhase,
 };
 use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
 use tokio::{
@@ -155,49 +156,44 @@ impl CliApp<'_> {
             &mut seen_instructions,
             false,
         )?;
-        if let Some(prompt) = prompt {
-            return Ok(
-                match self
-                    .turn(
-                        &session_id,
-                        prompt,
-                        (initial, events),
-                        &mut seen_instructions,
-                    )
-                    .await?
-                {
-                    TurnOutcome::Completed => ExitCode::SUCCESS,
-                    TurnOutcome::Failed | TurnOutcome::Cancelled => ExitCode::FAILURE,
-                },
-            );
+        let view = TerminalView::new(self.out, self.err, self.tty, self.color);
+        let mut animation = time::interval(Duration::from_millis(120));
+        animation.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let cancelling = initial
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.phase == TurnPhase::Cancelling);
+        SessionLoop {
+            handle: self.handle,
+            session: &session_id,
+            input: &mut self.input,
+            cancel: &mut self.cancel,
+            yolo: self.yolo,
+            initial_items: initial.items.len(),
+            last_turn: initial.last_turn.map(|turn| turn.id),
+            events,
+            watermark: (initial.stream_epoch, initial.last_event_seq),
+            active: initial.active_turn.map(|turn| turn.id),
+            awaiting_start: false,
+            queued: initial
+                .queued_inputs
+                .into_iter()
+                .map(|input| input.id)
+                .collect(),
+            queue_paused: initial.queue_paused,
+            approval: None,
+            resolved: None,
+            cancel_requested: false,
+            cancelling,
+            lagged: false,
+            turn_usage: TokenUsage::default(),
+            session_usage: initial.usage,
+            seen_instructions: &mut seen_instructions,
+            view,
+            animation,
         }
-        let mut subscription = Some((initial, events));
-        loop {
-            TerminalView::new(self.out, self.err, self.tty, self.color).prompt()?;
-            let line = tokio::select! {
-                biased;
-                Some(()) = self.cancel.recv() => break,
-                line = self.input.recv() => line,
-            };
-            match line.as_deref().map(str::trim) {
-                None | Some("/exit" | "/quit") => break,
-                Some("") => {}
-                Some(prompt) => {
-                    let subscribed = match subscription.take() {
-                        Some(subscribed) => subscribed,
-                        None => self.handle.subscribe(&session_id).await?,
-                    };
-                    self.turn(
-                        &session_id,
-                        prompt.into(),
-                        subscribed,
-                        &mut seen_instructions,
-                    )
-                    .await?;
-                }
-            }
-        }
-        Ok(ExitCode::SUCCESS)
+        .run(prompt, initial.pending_approval)
+        .await
     }
 
     fn resume_summary(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
@@ -240,64 +236,22 @@ impl CliApp<'_> {
         }
         Ok(())
     }
-
-    async fn turn(
-        &mut self,
-        session: &SessionId,
-        text: String,
-        (initial, events): (SessionSnapshot, EventReceiver),
-        seen_instructions: &mut HashSet<String>,
-    ) -> AppResult<TurnOutcome> {
-        self.handle
-            .send(Command::Submit {
-                command_id: command_id(),
-                session_id: session.clone(),
-                mode: Default::default(),
-                text,
-            })
-            .await?;
-
-        let view = TerminalView::new(self.out, self.err, self.tty, self.color);
-        let mut animation = time::interval(Duration::from_millis(120));
-        animation.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        TurnLoop {
-            handle: self.handle,
-            session,
-            input: &mut self.input,
-            cancel: &mut self.cancel,
-            yolo: self.yolo,
-            initial_items: initial.items.len(),
-            initial_last_turn: initial.last_turn.map(|turn| turn.id),
-            events,
-            watermark: (initial.stream_epoch, initial.last_event_seq),
-            active: None,
-            approval: None,
-            resolved: None,
-            cancel_requested: false,
-            cancelling: false,
-            lagged: false,
-            turn_usage: TokenUsage::default(),
-            session_usage: initial.usage,
-            seen_instructions,
-            view,
-            animation,
-        }
-        .run()
-        .await
-    }
 }
 
-struct TurnLoop<'a> {
+struct SessionLoop<'a> {
     handle: &'a Harness,
     session: &'a SessionId,
     input: &'a mut mpsc::UnboundedReceiver<String>,
     cancel: &'a mut mpsc::UnboundedReceiver<()>,
     yolo: bool,
     initial_items: usize,
-    initial_last_turn: Option<TurnId>,
+    last_turn: Option<TurnId>,
     events: EventReceiver,
     watermark: (u64, u64),
     active: Option<TurnId>,
+    awaiting_start: bool,
+    queued: HashSet<InputId>,
+    queue_paused: bool,
     approval: Option<ApprovalPrompt>,
     resolved: Option<ApprovalId>,
     cancel_requested: bool,
@@ -310,50 +264,109 @@ struct TurnLoop<'a> {
     animation: Interval,
 }
 
-impl TurnLoop<'_> {
-    async fn run(mut self) -> AppResult<TurnOutcome> {
-        let outcome = loop {
+impl SessionLoop<'_> {
+    async fn run(
+        mut self,
+        prompt: Option<String>,
+        pending_approval: Option<ApprovalRequest>,
+    ) -> AppResult<ExitCode> {
+        let single_prompt = prompt.is_some();
+        if let Some(prompt) = prompt {
+            self.submit(prompt).await?;
+        }
+        self.restore_approval(pending_approval)?;
+        let mut prompted = false;
+        loop {
+            let busy = self.active.is_some()
+                || self.awaiting_start
+                || (!self.queue_paused && !self.queued.is_empty());
+            if !busy && !prompted {
+                self.view.prompt()?;
+                prompted = true;
+            }
             self.send_cancel_if_needed().await?;
 
-            let outcome = tokio::select! {
+            let finished = tokio::select! {
                 biased;
                 Some(()) = self.cancel.recv(), if !self.cancel_requested => {
+                    if !busy {
+                        return Ok(ExitCode::SUCCESS);
+                    }
                     self.cancel_requested = true;
                     None
                 }
                 event = self.events.recv() => match event {
                     Ok(envelope) => self.handle_event(envelope)?,
-                    Err(EventRecvError::Lagged(skipped)) => self.resync(Some(skipped)).await?,
+                    Err(EventRecvError::Lagged(skipped)) => self.resync(Some(skipped), single_prompt).await?,
                     Err(EventRecvError::Closed) => {
-                        let outcome = self.resync(None).await?;
+                        let outcome = self.resync(None, single_prompt).await?;
                         // A failed journal append can isolate the session before the turn has a record.
-                        outcome.or_else(|| self.active.is_none().then_some(TurnOutcome::Failed))
+                        outcome.or_else(|| (busy && self.active.is_none()).then_some(TurnOutcome::Failed))
                     }
                 },
                 _ = self.animation.tick(), if self.view.is_spinning() => {
                     self.view.tick()?;
                     None
                 }
-                line = self.input.recv(), if self.approval.is_some() || !self.input.is_closed() || !self.input.is_empty() => {
-                    self.handle_input(line).await?;
+                line = self.input.recv(), if !busy || self.approval.is_some() || !self.input.is_closed() || !self.input.is_empty() => {
+                    if busy {
+                        self.handle_input(line).await?;
+                    } else {
+                        match line.as_deref().map(str::trim) {
+                            None | Some("/exit" | "/quit") => return Ok(ExitCode::SUCCESS),
+                            Some("") => prompted = false,
+                            Some(text) => self.submit(text.into()).await?,
+                        }
+                    }
                     None
                 }
             };
 
-            if let Some(outcome) = outcome {
-                break outcome;
+            if let Some(outcome) = finished {
+                self.finish_turn(outcome)?;
+                if single_prompt {
+                    return Ok(match outcome {
+                        TurnOutcome::Completed => ExitCode::SUCCESS,
+                        TurnOutcome::Failed | TurnOutcome::Cancelled => ExitCode::FAILURE,
+                    });
+                }
+                prompted = false;
             }
-        };
+        }
+    }
 
+    async fn submit(&mut self, text: String) -> AppResult<()> {
+        self.handle
+            .send(Command::Submit {
+                command_id: command_id(),
+                session_id: self.session.clone(),
+                mode: Default::default(),
+                text,
+            })
+            .await?;
+        self.awaiting_start = true;
+        Ok(())
+    }
+
+    fn finish_turn(&mut self, outcome: TurnOutcome) -> io::Result<()> {
         discard_input(self.input);
         if self.cancel_requested {
             for _ in 0..self.cancel.len() {
                 let _ = self.cancel.try_recv();
             }
         }
+        if self.approval.take().is_some() {
+            self.view.close_approval_prompt()?;
+        }
         self.view
             .finish_turn(outcome, &self.turn_usage, &self.session_usage, self.lagged)?;
-        Ok(outcome)
+        self.awaiting_start = false;
+        self.resolved = None;
+        self.cancel_requested = false;
+        self.cancelling = false;
+        self.lagged = false;
+        self.turn_usage = TokenUsage::default();
+        Ok(())
     }
 
     async fn send_cancel_if_needed(&mut self) -> AppResult<()> {
@@ -375,7 +388,11 @@ impl TurnLoop<'_> {
         Ok(())
     }
 
-    async fn resync(&mut self, skipped: Option<u64>) -> AppResult<Option<TurnOutcome>> {
+    async fn resync(
+        &mut self,
+        skipped: Option<u64>,
+        single_prompt: bool,
+    ) -> AppResult<Option<TurnOutcome>> {
         self.lagged = true;
         self.view.resyncing(skipped, self.approval.is_some())?;
         let (snapshot, receiver) = self.handle.subscribe(self.session).await?;
@@ -383,6 +400,12 @@ impl TurnLoop<'_> {
         self.watermark = (snapshot.stream_epoch, snapshot.last_event_seq);
 
         self.session_usage = snapshot.usage;
+        self.queued = snapshot
+            .queued_inputs
+            .into_iter()
+            .map(|input| input.id)
+            .collect();
+        self.queue_paused = snapshot.queue_paused;
         self.view
             .instructions(&snapshot.loaded_instructions, self.seen_instructions, true)?;
         for item in snapshot.items.into_iter().skip(self.initial_items) {
@@ -390,21 +413,35 @@ impl TurnLoop<'_> {
                 self.view.restore_assistant(id, &blocks)?;
             }
         }
+        self.active = snapshot.active_turn.as_ref().map(|turn| turn.id.clone());
+        if let Some(turn) = snapshot.last_turn
+            && self.last_turn.as_ref() != Some(&turn.id)
+        {
+            self.last_turn = Some(turn.id);
+            self.approval = None;
+            if self.active.is_none() || single_prompt {
+                return Ok(Some(turn.outcome));
+            }
+            self.finish_turn(turn.outcome)?;
+            self.lagged = true;
+        }
+        if let Some(active) = snapshot.active_turn {
+            self.awaiting_start = false;
+            self.cancelling |= active.phase == TurnPhase::Cancelling;
+        }
         if let Some(draft) = snapshot.assistant_draft {
             self.view.restore_assistant(draft.item_id, &draft.blocks)?;
         }
-        self.active = snapshot.active_turn.map(|turn| turn.id);
-        if self.active.is_none()
-            && let Some(turn) = snapshot
-                .last_turn
-                .filter(|turn| self.initial_last_turn.as_ref() != Some(&turn.id))
-        {
-            return Ok(Some(turn.outcome));
-        }
 
-        let pending = snapshot.pending_approval.filter(|request| {
+        self.restore_approval(snapshot.pending_approval)?;
+        Ok(None)
+    }
+
+    fn restore_approval(&mut self, pending: Option<ApprovalRequest>) -> io::Result<()> {
+        let pending = pending.filter(|request| {
             !self.yolo
                 && !self.cancel_requested
+                && !self.cancelling
                 && self.resolved.as_ref() != Some(&request.approval_id)
         });
         self.approval = match (self.approval.take(), pending) {
@@ -424,7 +461,7 @@ impl TurnLoop<'_> {
             }
             (_, None) => None,
         };
-        Ok(None)
+        Ok(())
     }
 
     async fn handle_input(&mut self, line: Option<String>) -> AppResult<()> {
@@ -490,7 +527,19 @@ impl TurnLoop<'_> {
         }
         self.watermark.1 = envelope.event_seq;
         match envelope.payload {
-            Event::TurnStarted { .. } => self.active = envelope.turn_id,
+            Event::TurnStarted { inputs } => {
+                self.active = envelope.turn_id;
+                self.awaiting_start = false;
+                for id in inputs.iter().filter_map(|input| input.input_id.as_ref()) {
+                    self.queued.remove(id);
+                }
+            }
+            Event::InputsCommitted { inputs } => {
+                for id in inputs.iter().filter_map(|input| input.input_id.as_ref()) {
+                    self.queued.remove(id);
+                }
+                self.view.inputs_committed(&inputs)?;
+            }
             Event::TextDelta { item_id, delta } => {
                 self.view
                     .assistant_delta(item_id, BlockKind::Text, &delta)?;
@@ -533,7 +582,9 @@ impl TurnLoop<'_> {
                     self.animation.reset();
                 }
             }
-            Event::ApprovalRequested { request } if !self.yolo && !self.cancel_requested => {
+            Event::ApprovalRequested { request }
+                if !self.yolo && !self.cancel_requested && !self.cancelling =>
+            {
                 self.view.prepare_approval()?;
                 // Input queued before the approval prompt belongs to the previous execution phase.
                 discard_input(self.input);
@@ -552,12 +603,35 @@ impl TurnLoop<'_> {
                 self.view.model_updated(&provider, &model)?;
             }
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
-            Event::TurnFinished { outcome } => return Ok(Some(outcome)),
-            Event::TurnPhaseChanged { .. }
-            | Event::ApprovalRequested { .. }
-            | Event::InputQueued { .. }
-            | Event::InputRemoved { .. }
-            | Event::QueuePausedChanged { .. } => {}
+            Event::TurnFinished { outcome } => {
+                self.last_turn = self.active.take();
+                return Ok(Some(outcome));
+            }
+            Event::InputQueued { input } => {
+                self.queued.insert(input.id);
+            }
+            Event::InputModeChanged { input_id, mode } => {
+                if self.approval.is_some() {
+                    self.view.close_approval_prompt()?;
+                }
+                self.view.input_mode_changed(&input_id, mode)?;
+                match &self.approval {
+                    Some(ApprovalPrompt::Decision(_)) => self.view.reprompt_approval()?,
+                    Some(ApprovalPrompt::DenyReason(_)) => self.view.prompt_deny_reason()?,
+                    None => {}
+                }
+            }
+            Event::InputRemoved { input_id } => {
+                self.queued.remove(&input_id);
+            }
+            Event::QueuePausedChanged { paused } => self.queue_paused = paused,
+            Event::TurnPhaseChanged {
+                phase: TurnPhase::Cancelling,
+            } if !self.cancelling => {
+                self.cancelling = true;
+                self.view.cancelling(self.approval.take().is_some())?;
+            }
+            Event::TurnPhaseChanged { .. } | Event::ApprovalRequested { .. } => {}
         }
         Ok(None)
     }

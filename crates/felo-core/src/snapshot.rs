@@ -57,6 +57,14 @@ impl SnapshotProjector {
     pub(crate) fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), CoreError> {
         match entry {
             JournalEntry::TurnStarted { turn_id, inputs } => self.start_turn(turn_id, inputs),
+            JournalEntry::InputsCommitted { turn_id, inputs } => {
+                if !self.is_active(Some(turn_id)) {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "input commit without an active turn {turn_id}"
+                    )));
+                }
+                self.commit_inputs(inputs);
+            }
             JournalEntry::AssistantMessageCommitted {
                 item_id,
                 blocks,
@@ -228,6 +236,17 @@ impl SnapshotProjector {
                     self.snapshot.queued_inputs.push(input.clone());
                 }
             }
+            Event::InputModeChanged { input_id, mode } => {
+                if turn_id.is_none()
+                    && let Some(input) = self
+                        .snapshot
+                        .queued_inputs
+                        .iter_mut()
+                        .find(|input| &input.id == input_id)
+                {
+                    input.mode = *mode;
+                }
+            }
             Event::InputRemoved { input_id } => {
                 if turn_id.is_none() {
                     self.snapshot
@@ -246,6 +265,11 @@ impl SnapshotProjector {
                 }
             }
             _ if turn_id.is_some() && !self.is_active(turn_id) => {}
+            Event::InputsCommitted { inputs } => {
+                if turn_id.is_some() {
+                    self.commit_inputs(inputs);
+                }
+            }
             Event::TurnPhaseChanged { phase } => self.set_turn_phase(*phase),
             Event::ThinkingDelta { item_id, delta } if !delta.is_empty() => {
                 let blocks = self.draft_blocks(item_id);
@@ -364,6 +388,10 @@ impl SnapshotProjector {
         });
         self.snapshot.pending_approval = None;
         self.snapshot.assistant_draft = None;
+        self.commit_inputs(inputs);
+    }
+
+    fn commit_inputs(&mut self, inputs: &[CommittedInput]) {
         if !self.snapshot.queued_inputs.is_empty() {
             let committed: HashSet<_> = inputs
                 .iter()

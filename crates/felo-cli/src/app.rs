@@ -252,6 +252,7 @@ impl CliApp<'_> {
             .send(Command::Submit {
                 command_id: command_id(),
                 session_id: session.clone(),
+                mode: Default::default(),
                 text,
             })
             .await?;
@@ -552,7 +553,11 @@ impl TurnLoop<'_> {
             }
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
             Event::TurnFinished { outcome } => return Ok(Some(outcome)),
-            Event::TurnPhaseChanged { .. } | Event::ApprovalRequested { .. } => {}
+            Event::TurnPhaseChanged { .. }
+            | Event::ApprovalRequested { .. }
+            | Event::InputQueued { .. }
+            | Event::InputRemoved { .. }
+            | Event::QueuePausedChanged { .. } => {}
         }
         Ok(None)
     }

@@ -1,11 +1,11 @@
 //! Projects journal records and live events into session snapshots for clients.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use felo_protocol::{
-    ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, Event, FinishedTurn, Item, ItemId,
-    LoadedInstruction, OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallStatus, ToolPreview,
-    TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, CommittedInput, Event,
+    FinishedTurn, Item, ItemId, LoadedInstruction, OpaqueBlock, SessionSnapshot, TokenUsage,
+    ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 use crate::{
@@ -32,6 +32,8 @@ impl SnapshotProjector {
                 active_turn: None,
                 last_turn: None,
                 items: Vec::new(),
+                queued_inputs: Vec::new(),
+                queue_paused: false,
                 pending_approval: None,
                 assistant_draft: None,
                 loaded_instructions: Vec::new(),
@@ -54,13 +56,7 @@ impl SnapshotProjector {
 
     pub(crate) fn apply_entry(&mut self, entry: &JournalEntry) -> Result<(), CoreError> {
         match entry {
-            JournalEntry::TurnStarted {
-                turn_id,
-                user_item_id,
-                text,
-            } => {
-                self.start_turn(turn_id, user_item_id, text);
-            }
+            JournalEntry::TurnStarted { turn_id, inputs } => self.start_turn(turn_id, inputs),
             JournalEntry::AssistantMessageCommitted {
                 item_id,
                 blocks,
@@ -227,9 +223,26 @@ impl SnapshotProjector {
                     self.snapshot.model.clone_from(model);
                 }
             }
-            Event::TurnStarted { user_item_id, text } => {
+            Event::InputQueued { input } => {
+                if turn_id.is_none() {
+                    self.snapshot.queued_inputs.push(input.clone());
+                }
+            }
+            Event::InputRemoved { input_id } => {
+                if turn_id.is_none() {
+                    self.snapshot
+                        .queued_inputs
+                        .retain(|input| &input.id != input_id);
+                }
+            }
+            Event::QueuePausedChanged { paused } => {
+                if turn_id.is_none() {
+                    self.snapshot.queue_paused = *paused;
+                }
+            }
+            Event::TurnStarted { inputs } => {
                 if let Some(turn_id) = turn_id {
-                    self.start_turn(turn_id, user_item_id, text);
+                    self.start_turn(turn_id, inputs);
                 }
             }
             _ if turn_id.is_some() && !self.is_active(turn_id) => {}
@@ -343,7 +356,7 @@ impl SnapshotProjector {
             .is_some_and(|active| turn_id.is_none_or(|id| active.id == *id))
     }
 
-    fn start_turn(&mut self, turn_id: &TurnId, item_id: &ItemId, text: &str) {
+    fn start_turn(&mut self, turn_id: &TurnId, inputs: &[CommittedInput]) {
         self.folded_items.clear();
         self.snapshot.active_turn = Some(ActiveTurn {
             id: turn_id.clone(),
@@ -351,10 +364,21 @@ impl SnapshotProjector {
         });
         self.snapshot.pending_approval = None;
         self.snapshot.assistant_draft = None;
-        self.snapshot.items.push(Item::UserMessage {
-            id: item_id.clone(),
-            text: text.into(),
-        });
+        if !self.snapshot.queued_inputs.is_empty() {
+            let committed: HashSet<_> = inputs
+                .iter()
+                .filter_map(|input| input.input_id.as_ref())
+                .collect();
+            self.snapshot
+                .queued_inputs
+                .retain(|input| !committed.contains(&input.id));
+        }
+        self.snapshot
+            .items
+            .extend(inputs.iter().map(|input| Item::UserMessage {
+                id: input.item_id.clone(),
+                text: input.text.clone(),
+            }));
     }
 
     fn set_turn_phase(&mut self, phase: TurnPhase) {

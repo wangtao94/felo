@@ -152,6 +152,7 @@ async fn run_turn(harness: &Harness, session: &SessionId) -> Vec<Vec<LoadedInstr
         .send(Command::Submit {
             command_id: "submit".into(),
             session_id: session.clone(),
+            mode: Default::default(),
             text: "Run one turn".into(),
         })
         .await

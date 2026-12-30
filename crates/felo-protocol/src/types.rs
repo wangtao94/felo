@@ -5,7 +5,38 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ApprovalId, ItemId, ToolCallId, TurnId};
+use crate::{ApprovalId, InputId, ItemId, ToolCallId, TurnId};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    #[default]
+    Followup,
+    Steer,
+    Interrupt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputSource {
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedInput {
+    pub id: InputId,
+    pub mode: InputMode,
+    pub source: InputSource,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedInput {
+    pub input_id: Option<InputId>,
+    pub item_id: ItemId,
+    pub source: InputSource,
+    pub text: String,
+}
 
 /// A visible block in an assistant draft or committed message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

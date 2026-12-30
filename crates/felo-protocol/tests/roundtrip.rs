@@ -2,9 +2,9 @@ use std::fmt::Debug;
 
 use felo_protocol::{
     ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, AssistantDraft, Command, CommandId,
-    ErrorInfo, Event, EventEnvelope, FinishedTurn, Item, ItemId, OpaqueBlock, SessionId,
-    SessionSnapshot, TokenUsage, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId, TurnOutcome,
-    TurnPhase,
+    ErrorInfo, Event, EventEnvelope, FinishedTurn, InputId, InputMode, Item, ItemId, OpaqueBlock,
+    SessionId, SessionSnapshot, TokenUsage, ToolCallId, ToolCallOutcome, ToolCallStatus, TurnId,
+    TurnOutcome, TurnPhase,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ where
 fn ids_are_bare_json_strings() {
     assert_roundtrip(&CommandId::new("command-1"), json!("command-1"));
     assert_roundtrip(&SessionId::new("session-1"), json!("session-1"));
+    assert_roundtrip(&InputId::new("input-1"), json!("input-1"));
     assert_roundtrip(&TurnId::new("turn-1"), json!("turn-1"));
     assert_roundtrip(&ItemId::new("item-1"), json!("item-1"));
     assert_roundtrip(&ApprovalId::new("approval-1"), json!("approval-1"));
@@ -69,13 +70,36 @@ fn commands_use_snake_case_type_tags() {
     let submit = Command::Submit {
         command_id: "c2".into(),
         session_id: "s1".into(),
+        mode: Default::default(),
         text: "你好".into(),
     };
     assert_eq!(submit.command_id().as_str(), "c2");
     assert_roundtrip(
         &submit,
-        json!({"type": "submit", "command_id": "c2", "session_id": "s1", "text": "你好"}),
+        json!({"type": "submit", "command_id": "c2", "session_id": "s1", "text": "你好", "mode": "followup"}),
     );
+    assert_eq!(
+        serde_json::from_value::<Command>(json!({
+            "type": "submit", "command_id": "c2", "session_id": "s1", "text": "你好"
+        }))
+        .unwrap(),
+        submit
+    );
+
+    for (payload, id) in [
+        (
+            json!({"type": "remove_input", "command_id": "c6", "session_id": "s1", "input_id": "q1"}),
+            "c6",
+        ),
+        (
+            json!({"type": "resume_queue", "command_id": "c7", "session_id": "s1"}),
+            "c7",
+        ),
+    ] {
+        let command: Command = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(command.command_id().as_str(), id);
+        assert_roundtrip(&command, payload);
+    }
 
     let cancel = Command::Cancel {
         command_id: "c3".into(),
@@ -116,6 +140,17 @@ fn commands_use_snake_case_type_tags() {
             "provider": "anthropic", "model": "claude-sonnet-4-6"
         }),
     );
+}
+
+#[test]
+fn input_modes_are_snake_case_strings() {
+    for (mode, name) in [
+        (InputMode::Followup, "followup"),
+        (InputMode::Steer, "steer"),
+        (InputMode::Interrupt, "interrupt"),
+    ] {
+        assert_roundtrip(&mode, json!(name));
+    }
 }
 
 #[test]
@@ -223,7 +258,10 @@ fn error_info_omits_empty_params_and_preserves_structured_params() {
 #[test]
 fn every_event_roundtrips_in_an_envelope() {
     for payload in [
-        json!({"type": "turn_started", "user_item_id": "i1", "text": "你好"}),
+        json!({"type": "turn_started", "inputs": [
+            {"input_id": "q1", "item_id": "i1", "source": {"type": "user"}, "text": "你好"},
+            {"input_id": null, "item_id": "i2", "source": {"type": "user"}, "text": "Hello"}
+        ]}),
         json!({"type": "turn_phase_changed", "phase": "streaming"}),
         json!({"type": "thinking_delta", "item_id": "i1", "delta": "Planning"}),
         json!({"type": "thinking_redacted", "item_id": "i1"}),
@@ -256,6 +294,16 @@ fn every_event_roundtrips_in_an_envelope() {
         "session_id": "s1", "turn_id": null, "stream_epoch": 2, "event_seq": 43,
         "payload": {"type": "error_raised", "item_id": null, "error": error_info_json()}
     }));
+    for payload in [
+        json!({"type": "input_queued", "input": queued_input_json()}),
+        json!({"type": "input_removed", "input_id": "q1"}),
+        json!({"type": "queue_paused_changed", "paused": true}),
+    ] {
+        assert_json_roundtrip::<EventEnvelope>(json!({
+            "session_id": "s1", "turn_id": null, "stream_epoch": 2, "event_seq": 44,
+            "payload": payload
+        }));
+    }
     assert_roundtrip(
         &EventEnvelope {
             session_id: "s1".into(),
@@ -274,6 +322,10 @@ fn every_event_roundtrips_in_an_envelope() {
             }
         }),
     );
+}
+
+fn queued_input_json() -> Value {
+    json!({"id": "q1", "mode": "followup", "source": {"type": "user"}, "text": "你好"})
 }
 
 fn opaque_block_json() -> Value {
@@ -327,6 +379,10 @@ fn session_items_and_full_snapshot_roundtrip() {
     });
     let legacy: SessionSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
     assert!(legacy.loaded_instructions.is_empty());
+    assert!(legacy.queued_inputs.is_empty());
+    assert!(!legacy.queue_paused);
+    snapshot["queued_inputs"] = json!([queued_input_json()]);
+    snapshot["queue_paused"] = json!(true);
     assert_eq!(legacy.usage, TokenUsage::default());
     snapshot["loaded_instructions"] =
         json!([{"source": "AGENTS.md", "bytes": 123, "truncated": false}]);

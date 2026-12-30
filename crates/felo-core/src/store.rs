@@ -7,8 +7,9 @@ use std::{
 
 use async_trait::async_trait;
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, AssistantBlock, ErrorInfo, ItemId, OpaqueBlock, SessionId,
-    TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId, TurnOutcome,
+    ApprovalDecision, ApprovalId, AssistantBlock, CommittedInput, ErrorInfo, InputSource, ItemId,
+    OpaqueBlock, SessionId, TokenUsage, ToolCallId, ToolCallOutcome, ToolPreview, TurnId,
+    TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,10 +47,10 @@ pub struct JournalRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalEntry {
+    #[serde(deserialize_with = "deserialize_turn_started")]
     TurnStarted {
         turn_id: TurnId,
-        user_item_id: ItemId,
-        text: String,
+        inputs: Vec<CommittedInput>,
     },
     AssistantMessageCommitted {
         turn_id: TurnId,
@@ -115,6 +116,44 @@ pub enum JournalEntry {
         turn_id: TurnId,
         outcome: TurnOutcome,
     },
+}
+
+fn deserialize_turn_started<'de, D>(
+    deserializer: D,
+) -> Result<(TurnId, Vec<CommittedInput>), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum TurnStart {
+        Batch {
+            turn_id: TurnId,
+            inputs: Vec<CommittedInput>,
+        },
+        Single {
+            turn_id: TurnId,
+            user_item_id: ItemId,
+            text: String,
+        },
+    }
+
+    Ok(match TurnStart::deserialize(deserializer)? {
+        TurnStart::Batch { turn_id, inputs } => (turn_id, inputs),
+        TurnStart::Single {
+            turn_id,
+            user_item_id,
+            text,
+        } => (
+            turn_id,
+            vec![CommittedInput {
+                input_id: None,
+                item_id: user_item_id,
+                source: InputSource::User,
+                text,
+            }],
+        ),
+    })
 }
 
 /// Manages session metadata and reads and appends journal records in session order.

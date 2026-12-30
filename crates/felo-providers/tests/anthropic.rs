@@ -434,6 +434,7 @@ async fn harness_persists_normalized_usage_across_tool_steps_and_reopen() {
         .send(Command::Submit {
             command_id: "submit".into(),
             session_id: session.id.clone(),
+            mode: Default::default(),
             text: "use echo".into(),
         })
         .await
@@ -935,6 +936,7 @@ async fn router_serves_openai_anthropic_and_a_custom_endpoint_in_one_harness() {
             .send(Command::Submit {
                 command_id: format!("submit-{}", session.provider).into(),
                 session_id: session.id,
+                mode: Default::default(),
                 text: "hello".into(),
             })
             .await

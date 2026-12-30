@@ -18,9 +18,10 @@ use felo_core::{
     ToolSpec, YoloApprovalGate,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, AssistantBlock, AssistantDraft, Command, ErrorInfo, Event,
-    FinishedTurn, Item, OpaqueBlock, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome,
-    ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalDecision, ApprovalRequest, AssistantBlock, AssistantDraft, Command, CommittedInput,
+    ErrorInfo, Event, FinishedTurn, InputSource, Item, OpaqueBlock, SessionId, SessionSnapshot,
+    TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome,
+    TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -264,15 +265,21 @@ impl Fixture {
     }
 
     async fn submit(&self, handle: Harness) -> ObservedTurn {
-        let (_, mut rx) = handle.subscribe(&self.session.id).await.unwrap();
+        let (initial, mut rx) = handle.subscribe(&self.session.id).await.unwrap();
         handle
             .send(Command::Submit {
                 command_id: "submit".into(),
                 session_id: self.session.id.clone(),
+                mode: Default::default(),
                 text: "hello".into(),
             })
             .await
             .unwrap();
+        if initial.queue_paused {
+            let resumed = timeout(DEADLINE, rx.recv()).await.unwrap().unwrap();
+            assert_eq!(resumed.turn_id, None);
+            assert_eq!(resumed.payload, Event::QueuePausedChanged { paused: false });
+        }
         let started = timeout(DEADLINE, rx.recv()).await.unwrap().unwrap();
         assert!(matches!(started.payload, Event::TurnStarted { .. }));
         assert_eq!(started.session_id, self.session.id);
@@ -295,6 +302,10 @@ impl Fixture {
 
     async fn finish(&self, turn: ObservedTurn) -> (SessionSnapshot, Vec<Event>, Vec<JournalEntry>) {
         let (snapshot, events) = turn.complete().await;
+        assert_eq!(
+            snapshot.queue_paused,
+            events.contains(&Event::QueuePausedChanged { paused: true })
+        );
         let journal = self.assert_closed(&snapshot).await;
         (snapshot, events, journal)
     }
@@ -313,7 +324,13 @@ impl Fixture {
         replay.shutdown().await.unwrap();
         rebuilt.stream_epoch = snapshot.stream_epoch;
         rebuilt.last_event_seq = snapshot.last_event_seq;
-        assert_eq!(&rebuilt, snapshot);
+        assert_eq!(
+            rebuilt,
+            SessionSnapshot {
+                queue_paused: false,
+                ..snapshot.clone()
+            }
+        );
 
         let records = self.records().await;
         for item in &snapshot.items {
@@ -388,7 +405,10 @@ impl ObservedTurn {
     async fn until(&mut self, matches: impl Fn(&Event) -> bool) -> Event {
         loop {
             let envelope = timeout(DEADLINE, self.rx.recv()).await.unwrap().unwrap();
-            assert_eq!(envelope.turn_id.as_ref(), Some(&self.id));
+            match envelope.payload {
+                Event::QueuePausedChanged { paused: true } => assert_eq!(envelope.turn_id, None),
+                _ => assert_eq!(envelope.turn_id.as_ref(), Some(&self.id)),
+            }
             self.events.push(envelope.payload.clone());
             if matches(&envelope.payload) {
                 return envelope.payload;
@@ -546,8 +566,12 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
         events,
         [
             Event::TurnStarted {
-                user_item_id: item(1).into(),
-                text: "hello".into()
+                inputs: vec![CommittedInput {
+                    input_id: None,
+                    item_id: item(1).into(),
+                    source: InputSource::User,
+                    text: "hello".into(),
+                }],
             },
             phase(TurnPhase::Streaming),
             delta(&item(2), "one"),
@@ -564,8 +588,12 @@ async fn text_turn_streams_deltas_and_commits_only_the_complete_message() {
         [
             JournalEntry::TurnStarted {
                 turn_id: turn_id.clone(),
-                user_item_id: item(1).into(),
-                text: "hello".into()
+                inputs: vec![CommittedInput {
+                    input_id: None,
+                    item_id: item(1).into(),
+                    source: InputSource::User,
+                    text: "hello".into(),
+                }],
             },
             JournalEntry::UsageRecorded {
                 turn_id: turn_id.clone(),
@@ -744,8 +772,12 @@ async fn tool_batch_is_proposed_up_front_and_replayed_with_paired_results() {
         events,
         [
             Event::TurnStarted {
-                user_item_id: item(1).into(),
-                text: "hello".into()
+                inputs: vec![CommittedInput {
+                    input_id: None,
+                    item_id: item(1).into(),
+                    source: InputSource::User,
+                    text: "hello".into(),
+                }],
             },
             phase(TurnPhase::Streaming),
             delta(&item(2), "checking"),
@@ -985,8 +1017,12 @@ async fn assert_model_failure(script: Script, error: ErrorInfo, partial: bool) {
     ] if turn_id == &finished.id && turn_id == finished_id && actual_item == &item_id && actual_error == &error));
     fixture.assert_batches(&[&journal[..1], &journal[1..]]);
     let mut expected = vec![Event::TurnStarted {
-        user_item_id: item(1).into(),
-        text: "hello".into(),
+        inputs: vec![CommittedInput {
+            input_id: None,
+            item_id: item(1).into(),
+            source: InputSource::User,
+            text: "hello".into(),
+        }],
     }];
     if partial {
         expected.extend([phase(TurnPhase::Streaming), delta(&item(2), "partial")]);

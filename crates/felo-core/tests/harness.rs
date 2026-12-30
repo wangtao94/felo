@@ -14,9 +14,10 @@ use felo_core::{
     ToolError, ToolSpec,
 };
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, Event, EventEnvelope,
-    FinishedTurn, Item, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus,
-    ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalDecision, ApprovalId, AssistantBlock, Command, CommittedInput, Event,
+    EventEnvelope, FinishedTurn, InputMode, InputSource, Item, SessionId, SessionSnapshot,
+    TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome,
+    TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -296,27 +297,13 @@ impl<S: SessionStore> Fixture<S> {
         })
         .await
     }
-
-    async fn resubmit(&self, session_id: &SessionId, text: &str) {
-        timeout(DEADLINE, async {
-            loop {
-                match self.handle.send(submit(session_id, text)).await {
-                    Ok(()) => return,
-                    Err(CoreError::SessionBusy(id)) => assert_eq!(id, *session_id),
-                    Err(error) => panic!("再次提交失败：{error}"),
-                }
-                yield_now().await;
-            }
-        })
-        .await
-        .expect("等待回合槽位释放超时");
-    }
 }
 
 fn submit(session_id: &SessionId, text: &str) -> Command {
     Command::Submit {
         command_id: text.into(),
         session_id: session_id.clone(),
+        mode: Default::default(),
         text: text.into(),
     }
 }
@@ -698,6 +685,7 @@ async fn midstream_subscriptions_join_the_draft_and_discard_it_on_cancel() {
     assert_eq!(
         tail.iter().map(|event| &event.payload).collect::<Vec<_>>(),
         [
+            &Event::QueuePausedChanged { paused: true },
             &Event::TurnPhaseChanged {
                 phase: TurnPhase::Cancelling
             },
@@ -710,6 +698,7 @@ async fn midstream_subscriptions_join_the_draft_and_discard_it_on_cancel() {
     assert_eq!(finished.last_event_seq, tail.last().unwrap().event_seq);
     assert_eq!(finished.last_turn.unwrap().outcome, TurnOutcome::Cancelled);
     assert!(finished.active_turn.is_none());
+    assert!(finished.queue_paused);
     assert!(finished.assistant_draft.is_none());
     assert!(matches!(
         finished.items.as_slice(),
@@ -847,8 +836,12 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
                 vec![
                     JournalEntry::TurnStarted {
                         turn_id: "prior".into(),
-                        user_item_id: "user".into(),
-                        text: "persisted".into(),
+                        inputs: vec![CommittedInput {
+                            input_id: None,
+                            item_id: "user".into(),
+                            source: InputSource::User,
+                            text: "persisted".into(),
+                        }],
                     },
                     JournalEntry::TurnFinished {
                         turn_id: "prior".into(),
@@ -883,9 +876,11 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
     );
     let (running_snapshot, mut running_events) = fixture.handle.subscribe(&running).await.unwrap();
     assert_eq!(running_snapshot.stream_epoch, 1);
-    assert!(
-        matches!(fixture.handle.send(submit(&running, "competing")).await, Err(CoreError::SessionBusy(id)) if id == running)
-    );
+    fixture
+        .handle
+        .send(submit(&running, "second"))
+        .await
+        .unwrap();
 
     let mut rebuilt = 0;
     for (session_id, mut expected) in idle {
@@ -907,7 +902,6 @@ async fn idle_cap_only_evicts_unsubscribed_sessions_without_a_running_task() {
         }
     ));
     // A new turn in the same mounted session keeps the epoch and continues increasing event_seq.
-    fixture.resubmit(&running, "second").await;
     end_stream(fixture.model_call("running", "second").await.stream());
     let second_turn = turn_events(&mut running_events).await;
     assert!(second_turn.iter().all(|event| event.stream_epoch == 1));
@@ -943,9 +937,14 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
         .unwrap();
     let started = next_event(&mut old_events).await;
     let panicked_turn = started.turn_id.unwrap();
-    let Event::TurnStarted { user_item_id, text } = started.payload else {
+    let Event::TurnStarted { inputs } = started.payload else {
         panic!("expected turn start, got {:?}", started.payload);
     };
+    let [input] = inputs.as_slice() else {
+        panic!("expected one committed input, got {inputs:?}");
+    };
+    let user_item_id = input.item_id.clone();
+    let text = input.text.clone();
     assert_eq!(text, "interrupted");
     assert_eq!(
         next_event(&mut old_events).await.payload,
@@ -972,8 +971,7 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
         before_panic[0].entry,
         JournalEntry::TurnStarted {
             turn_id: panicked_turn.clone(),
-            user_item_id: user_item_id.clone(),
-            text: text.clone(),
+            inputs,
         }
     );
     stream
@@ -1014,6 +1012,8 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
                 id: user_item_id,
                 text,
             }],
+            queued_inputs: Vec::new(),
+            queue_paused: false,
             pending_approval: None,
             assistant_draft: None,
             loaded_instructions: Vec::new(),
@@ -1080,8 +1080,12 @@ async fn mount_settles_unfinished_tool_calls_and_allows_the_next_submit() {
     let prefix = vec![
         JournalEntry::TurnStarted {
             turn_id: turn_id.clone(),
-            user_item_id: "user".into(),
-            text: "interrupted".into(),
+            inputs: vec![CommittedInput {
+                input_id: None,
+                item_id: "user".into(),
+                source: InputSource::User,
+                text: "interrupted".into(),
+            }],
         },
         JournalEntry::ToolCallProposed {
             turn_id: turn_id.clone(),
@@ -1247,19 +1251,49 @@ async fn another_provider_cannot_mount_or_submit_to_a_session() {
 }
 
 #[tokio::test]
-async fn submit_is_exclusive_within_a_session_and_concurrent_across_sessions() {
+async fn followups_share_one_turn_in_order_while_other_sessions_run_independently() {
     let mut fixture = Fixture::new(None);
     let a = fixture.session("a").await;
     let b = fixture.session("b").await;
-    let (first, second) = tokio::join!(
-        fixture.handle.send(submit(&a, "first")),
-        fixture.handle.send(submit(&a, "competing")),
-    );
-    first.unwrap();
-    assert!(matches!(second, Err(CoreError::SessionBusy(id)) if id == a));
+    let (_, mut events) = fixture.handle.subscribe(&a).await.unwrap();
+    fixture.handle.send(submit(&a, "first")).await.unwrap();
     let a_stream = fixture.model_call("a", "first").await.stream();
     let first_turn = fixture.started_turn(&a).await;
+    assert!(matches!(
+        next_event(&mut events).await.payload,
+        Event::TurnStarted { .. }
+    ));
+    assert_eq!(
+        next_event(&mut events).await.payload,
+        Event::TurnPhaseChanged {
+            phase: TurnPhase::Streaming
+        }
+    );
 
+    for text in ["one", "two", "three"] {
+        fixture.handle.send(submit(&a, text)).await.unwrap();
+    }
+    let before = fixture.handle.subscribe(&a).await.unwrap().0;
+    assert_eq!(before.items.len(), 1);
+    assert!(
+        before
+            .queued_inputs
+            .iter()
+            .map(|input| input.text.as_str())
+            .eq(["one", "two", "three"])
+    );
+    for input in &before.queued_inputs {
+        assert_eq!(input.mode, InputMode::Followup);
+        assert_eq!(input.source, InputSource::User);
+    }
+
+    // A stale cancellation must leave the active turn and its followups alone.
+    fixture
+        .handle
+        .send(cancel(&a, &"old-turn".into()))
+        .await
+        .unwrap();
+    assert_eq!(fixture.handle.subscribe(&a).await.unwrap().0, before);
     fixture
         .handle
         .send(submit(&b, "independent"))
@@ -1269,23 +1303,276 @@ async fn submit_is_exclusive_within_a_session_and_concurrent_across_sessions() {
     let b_turn = fixture.started_turn(&b).await;
     assert_ne!(b_turn, first_turn);
     assert_eq!(fixture.outcome(&b, &b_turn).await, TurnOutcome::Completed);
-    assert!(
-        matches!(fixture.handle.send(submit(&a, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == a)
-    );
 
     end_stream(a_stream);
+    let first_events = turn_events(&mut events).await;
+    let queued_events: Vec<_> = first_events
+        .iter()
+        .filter_map(|event| {
+            if let Event::InputQueued { input } = &event.payload {
+                assert_eq!(event.turn_id, None);
+                Some(input.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(queued_events, before.queued_inputs);
+    let finished = first_events.last().unwrap();
+    assert_eq!(finished.turn_id.as_ref(), Some(&first_turn));
     assert_eq!(
-        fixture.outcome(&a, &first_turn).await,
-        TurnOutcome::Completed
+        finished.payload,
+        Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        }
     );
-    fixture.resubmit(&a, "again").await;
-    end_stream(fixture.model_call("a", "again").await.stream());
-    let next_turn = fixture.started_turn(&a).await;
+
+    let started = next_event(&mut events).await;
+    assert_eq!(started.event_seq, finished.event_seq + 1);
+    assert_eq!(started.stream_epoch, finished.stream_epoch);
+    let next_turn = started.turn_id.unwrap();
     assert_ne!(next_turn, first_turn);
+    let Event::TurnStarted { inputs } = started.payload else {
+        panic!("expected batch turn start, got {:?}", started.payload);
+    };
+    assert!(
+        inputs
+            .iter()
+            .map(|input| input.input_id.as_ref())
+            .eq(before.queued_inputs.iter().map(|input| Some(&input.id)))
+    );
+    let next_stream = fixture
+        .model_call("a", "one\n\ntwo\n\nthree")
+        .await
+        .stream();
+    let after = fixture.handle.subscribe(&a).await.unwrap().0;
+    assert!(after.queued_inputs.is_empty());
+    assert_eq!(after.items[0], before.items[0]);
+    assert_eq!(
+        after.items[1..],
+        inputs
+            .iter()
+            .zip(["one", "two", "three"])
+            .map(|(input, text)| Item::UserMessage {
+                id: input.item_id.clone(),
+                text: text.into(),
+            })
+            .collect::<Vec<_>>()
+    );
+    end_stream(next_stream);
     assert_eq!(
         fixture.outcome(&a, &next_turn).await,
         TurnOutcome::Completed
     );
+    let journal = fixture.store.load_journal(&a).await.unwrap();
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|record| matches!(record.entry, JournalEntry::TurnStarted { .. }))
+            .count(),
+        2
+    );
+    assert!(journal.iter().any(|record| record.entry
+        == JournalEntry::TurnStarted {
+            turn_id: next_turn.clone(),
+            inputs: inputs.clone(),
+        }));
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn remove_input_withdraws_only_the_target_and_is_idempotent() {
+    let mut fixture = Fixture::new(None);
+    let session = fixture.session("a").await;
+    let (_, mut initial_events) = fixture.handle.subscribe(&session).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&session, "first"))
+        .await
+        .unwrap();
+    let stream = fixture.model_call("a", "first").await.stream();
+    assert!(matches!(
+        next_event(&mut initial_events).await.payload,
+        Event::TurnStarted { .. }
+    ));
+    assert_eq!(
+        next_event(&mut initial_events).await.payload,
+        Event::TurnPhaseChanged {
+            phase: TurnPhase::Streaming
+        }
+    );
+    for text in ["keep first", "withdraw", "keep last"] {
+        fixture.handle.send(submit(&session, text)).await.unwrap();
+    }
+    let (before, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+    let input_id = before.queued_inputs[1].id.clone();
+    let remove = Command::RemoveInput {
+        command_id: "remove".into(),
+        session_id: session.clone(),
+        input_id: input_id.clone(),
+    };
+    fixture.handle.send(remove.clone()).await.unwrap();
+    let removed = next_event(&mut events).await;
+    assert_eq!(removed.turn_id, None);
+    assert_eq!(removed.payload, Event::InputRemoved { input_id });
+    let after = fixture.handle.subscribe(&session).await.unwrap().0;
+    assert_eq!(
+        after.queued_inputs,
+        [
+            before.queued_inputs[0].clone(),
+            before.queued_inputs[2].clone()
+        ]
+    );
+
+    fixture.handle.send(remove).await.unwrap();
+    assert_eq!(fixture.handle.subscribe(&session).await.unwrap().0, after);
+
+    end_stream(stream);
+    end_stream(
+        fixture
+            .model_call("a", "keep first\n\nkeep last")
+            .await
+            .stream(),
+    );
+    turn_events(&mut events).await;
+    turn_events(&mut events).await;
+    let snapshot = fixture.handle.subscribe(&session).await.unwrap().0;
+    assert!(snapshot.queued_inputs.is_empty());
+    assert!(
+        snapshot
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::UserMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .eq(["first", "keep first", "keep last"])
+    );
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_turn_preserves_followups_until_resume_or_submit() {
+    for resume in [true, false] {
+        let mut fixture = Fixture::new(None);
+        let session = fixture.session("a").await;
+        let (_, mut events) = fixture.handle.subscribe(&session).await.unwrap();
+        fixture
+            .handle
+            .send(submit(&session, "first"))
+            .await
+            .unwrap();
+        let _stream = fixture.model_call("a", "first").await.stream();
+        let turn = fixture.started_turn(&session).await;
+        fixture
+            .handle
+            .send(submit(&session, "pending"))
+            .await
+            .unwrap();
+        fixture.handle.send(cancel(&session, &turn)).await.unwrap();
+
+        let finished = turn_events(&mut events).await;
+        assert_eq!(
+            finished.last().unwrap().payload,
+            Event::TurnFinished {
+                outcome: TurnOutcome::Cancelled
+            }
+        );
+        let paused_event = finished
+            .iter()
+            .find(|event| event.payload == Event::QueuePausedChanged { paused: true })
+            .unwrap();
+        assert_eq!(paused_event.turn_id, None);
+        let paused = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert!(paused.queue_paused);
+        assert!(paused.active_turn.is_none());
+        assert_eq!(paused.queued_inputs.len(), 1);
+        assert_eq!(paused.queued_inputs[0].text, "pending");
+        fixture.handle.send(cancel(&session, &turn)).await.unwrap();
+        assert_eq!(fixture.handle.subscribe(&session).await.unwrap().0, paused);
+        assert!(fixture.model_call_rx.try_recv().is_err());
+
+        let command = if resume {
+            Command::ResumeQueue {
+                command_id: "resume".into(),
+                session_id: session.clone(),
+            }
+        } else {
+            submit(&session, "fresh")
+        };
+        fixture.handle.send(command).await.unwrap();
+        let unpaused = next_event(&mut events).await;
+        assert_eq!(unpaused.turn_id, None);
+        assert_eq!(
+            unpaused.payload,
+            Event::QueuePausedChanged { paused: false }
+        );
+        let started = next_event(&mut events).await;
+        let Event::TurnStarted { inputs } = started.payload else {
+            panic!("expected resumed turn, got {:?}", started.payload);
+        };
+        assert_eq!(
+            inputs[0].input_id.as_ref(),
+            Some(&paused.queued_inputs[0].id)
+        );
+        if !resume {
+            assert_eq!(inputs[1].input_id, None);
+            assert_eq!(inputs[1].text, "fresh");
+        }
+        assert_eq!(inputs.len(), if resume { 1 } else { 2 });
+        let text = if resume {
+            "pending"
+        } else {
+            "pending\n\nfresh"
+        };
+        end_stream(fixture.model_call("a", text).await.stream());
+        turn_events(&mut events).await;
+        let after = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert!(!after.queue_paused);
+        assert!(after.queued_inputs.is_empty());
+        fixture.handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn idle_eviction_preserves_paused_sessions_with_followups() {
+    let mut fixture = Fixture::new(None);
+    let mut paused_sessions = Vec::new();
+    // More sessions than the idle cap, with no subscribers keeping them mounted.
+    for _ in 0..17 {
+        let session = fixture.session("a").await;
+        fixture
+            .handle
+            .send(submit(&session, "first"))
+            .await
+            .unwrap();
+        let _stream = fixture.model_call("a", "first").await.stream();
+        let turn = fixture.started_turn(&session).await;
+        fixture
+            .handle
+            .send(submit(&session, "pending"))
+            .await
+            .unwrap();
+        fixture.handle.send(cancel(&session, &turn)).await.unwrap();
+        assert_eq!(
+            fixture.outcome(&session, &turn).await,
+            TurnOutcome::Cancelled
+        );
+        paused_sessions.push(session);
+    }
+    fixture
+        .handle
+        .send(open(&fixture.session("idle").await))
+        .await
+        .unwrap();
+    for session in paused_sessions {
+        let snapshot = fixture.handle.subscribe(&session).await.unwrap().0;
+        assert_eq!(snapshot.stream_epoch, 1);
+        assert!(snapshot.queue_paused);
+        assert!(snapshot.active_turn.is_none());
+        assert_eq!(snapshot.queued_inputs.len(), 1);
+        assert_eq!(snapshot.queued_inputs[0].text, "pending");
+    }
     fixture.handle.shutdown().await.unwrap();
 }
 
@@ -1306,7 +1593,11 @@ async fn cancel_matches_only_the_active_turn() {
     );
     fixture.handle.send(cancel(&session, &past)).await.unwrap();
 
-    fixture.resubmit(&session, "cancel me").await;
+    fixture
+        .handle
+        .send(submit(&session, "cancel me"))
+        .await
+        .unwrap();
     let call = fixture.model_call("a", "cancel me").await;
     let cancel_token = call.cancel.clone();
     let model_event_tx = call.stream();
@@ -1319,7 +1610,13 @@ async fn cancel_matches_only_the_active_turn() {
         .await
         .unwrap();
     assert!(
-        matches!(fixture.handle.send(submit(&session, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == session)
+        !fixture
+            .handle
+            .subscribe(&session)
+            .await
+            .unwrap()
+            .0
+            .queue_paused
     );
     assert!(!cancel_token.is_cancelled());
     fixture
@@ -1552,9 +1849,14 @@ async fn denial_clears_approval_while_the_next_tool_prepares() {
         .unwrap();
 
     let started = next_event(&mut events).await;
-    let Event::TurnStarted { user_item_id, text } = started.payload else {
+    let Event::TurnStarted { inputs } = started.payload else {
         panic!("expected turn start, got {:?}", started.payload);
     };
+    let [input] = inputs.as_slice() else {
+        panic!("expected one committed input, got {inputs:?}");
+    };
+    let user_item_id = input.item_id.clone();
+    let text = input.text.clone();
     assert_eq!(text, "use both tools");
     let request = loop {
         if let Event::ApprovalRequested { request } = next_event(&mut events).await.payload {
@@ -1663,7 +1965,7 @@ async fn provider_error_and_panic_release_the_slot_and_isolate_other_sessions() 
             })
     );
 
-    fixture.resubmit(&a, "panic").await;
+    fixture.handle.send(submit(&a, "panic")).await.unwrap();
     let panicking = fixture.model_call("a", "panic").await;
     let panicked_turn = fixture.started_turn(&a).await;
     fixture
@@ -1673,8 +1975,26 @@ async fn provider_error_and_panic_release_the_slot_and_isolate_other_sessions() 
         .unwrap();
     let b_stream = fixture.model_call("b", "independent").await.stream();
 
+    let (_, mut old_events) = fixture.handle.subscribe(&a).await.unwrap();
+    fixture
+        .handle
+        .send(submit(&a, "discarded on panic"))
+        .await
+        .unwrap();
     assert!(panicking.reply_tx.send(ModelReply::Panic).is_ok());
-    fixture.resubmit(&a, "recovered").await;
+    assert_eq!(
+        timeout(DEADLINE, async {
+            loop {
+                if let Err(error) = old_events.recv().await {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap(),
+        EventRecvError::Closed
+    );
+    fixture.handle.send(submit(&a, "recovered")).await.unwrap();
     let recovered = fixture.model_call("a", "recovered").await;
     let recovered_turn = fixture.started_turn(&a).await;
     assert_ne!(recovered_turn, panicked_turn);
@@ -1685,7 +2005,7 @@ async fn provider_error_and_panic_release_the_slot_and_isolate_other_sessions() 
     );
 
     assert!(
-        matches!(fixture.handle.send(submit(&b, "still busy")).await, Err(CoreError::SessionBusy(id)) if id == b)
+        matches!(fixture.handle.send(update_model(&b, "harness-test", "unchanged")).await, Err(CoreError::SessionBusy(id)) if id == b)
     );
     end_stream(b_stream);
     let b_turn = fixture.started_turn(&b).await;
@@ -1717,6 +2037,11 @@ async fn shutdown_drains_requests_and_all_callers_wait_for_every_turn() {
     }
     let a_turn = fixture.started_turn(&a).await;
     let b_turn = fixture.started_turn(&b).await;
+    fixture
+        .handle
+        .send(submit(&a, "discarded on shutdown"))
+        .await
+        .unwrap();
 
     let handle = fixture.handle.clone();
     let mut first = std::pin::pin!(handle.shutdown());

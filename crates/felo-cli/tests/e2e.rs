@@ -1275,6 +1275,130 @@ async fn repl_runs_multiple_turns_and_discards_input_before_approval() {
 }
 
 #[tokio::test]
+async fn repl_renders_consecutive_automatically_started_turns() {
+    let dir = project();
+    let gated = |text: &'static str, release: oneshot::Receiver<()>| -> Step {
+        Box::new(move |request, _| {
+            assert!(
+                matches!(request.messages.last(), Some(ChatMessage::User { text: input }) if input == text)
+            );
+            let (tx, rx) = mpsc::channel(4);
+            tx.try_send(Ok(ModelEvent::TextDelta(text.into()))).unwrap();
+            tokio::spawn(async move {
+                release.await.unwrap();
+                tx.send(Ok(ModelEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                }))
+                .await
+                .unwrap();
+            });
+            rx
+        })
+    };
+    let (end_first, first) = oneshot::channel();
+    let (end_second, second) = oneshot::channel();
+    let output = run_app(
+        dir.path(),
+        vec![gated("first", first), gated("second", second), step(|request| {
+            assert!(matches!(request.messages.last(), Some(ChatMessage::User { text }) if text == "third"));
+            report("third")
+        })],
+        true,
+        (false, false),
+        None,
+        None,
+        async |mut terminal| {
+            terminal.see("> ").await;
+            terminal.type_line("first");
+            let session = terminal.handle.list_sessions().await.unwrap().remove(0).id;
+            terminal.see("● first").await;
+            terminal.handle.send(Command::Submit {
+                command_id: "second".into(),
+                session_id: session.clone(),
+                text: "second".into(),
+                mode: Default::default(),
+            }).await.unwrap();
+            end_first.send(()).unwrap();
+            terminal.see("● second").await;
+            terminal.handle.send(Command::Submit {
+                command_id: "third".into(),
+                session_id: session,
+                text: "third".into(),
+                mode: Default::default(),
+            }).await.unwrap();
+            end_second.send(()).unwrap();
+            terminal.see("> ").await;
+            terminal.type_line("/quit");
+        },
+    ).await;
+    assert_eq!(output.matches("[Completed]").count(), 3);
+    assert_eq!(output.matches("> ").count(), 2);
+    assert!(output.contains("● third"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn lagged_repl_recovers_a_finished_turn_and_its_active_successor() {
+    let dir = project();
+    let (resume, pause) = std::sync::mpsc::channel();
+    let (release, start_burst) = oneshot::channel();
+    let (end_second, second) = oneshot::channel();
+    let second_step: Step = Box::new(move |_, _| {
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Ok(ModelEvent::TextDelta("second turn".into())))
+            .unwrap();
+        tokio::spawn(async move {
+            second.await.unwrap();
+            tx.send(Ok(ModelEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }))
+            .await
+            .unwrap();
+        });
+        rx
+    });
+    let output = run_app(
+        dir.path(),
+        vec![burst(start_burst, |_| report("first turn")), second_step],
+        true,
+        (false, false),
+        Some(pause),
+        None,
+        async |mut terminal| {
+            terminal.see("> ").await;
+            terminal.type_line("first");
+            terminal.see("● lag-anchor").await;
+            let session = terminal.handle.list_sessions().await.unwrap().remove(0).id;
+            terminal
+                .handle
+                .send(Command::Submit {
+                    command_id: "second".into(),
+                    session_id: session.clone(),
+                    text: "next".into(),
+                    mode: Default::default(),
+                })
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+            loop {
+                let snapshot = terminal.handle.subscribe(&session).await.unwrap().0;
+                if snapshot.active_turn.is_some() && snapshot.last_turn.is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+            resume.send(()).unwrap();
+            terminal.see("● second turn").await;
+            end_second.send(()).unwrap();
+            terminal.see("> ").await;
+            terminal.type_line("/quit");
+        },
+    )
+    .await;
+    assert_eq!(output.matches("[Completed]").count(), 2);
+    assert_eq!(output.matches("● second turn").count(), 1);
+}
+
+#[tokio::test]
 async fn eof_cancels_pending_approval() {
     let dir = project();
     let file = dir.path().join(SRC);

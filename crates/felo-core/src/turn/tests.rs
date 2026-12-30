@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{PendingTurnInput, TurnRunner};
+use super::{PendingTurnInput, SteerRequest, TurnRunner};
 use crate::{
     ApprovalGate, ChatMessage, CoreError, FullHistoryContextBuilder, InMemorySessionStore,
     InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
@@ -135,6 +135,12 @@ impl Fixture {
     }
 
     fn runner(&self, tool: TestTool, gate: Arc<dyn ApprovalGate>) -> TurnRunner {
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<SteerRequest>();
+        tokio::spawn(async move {
+            while let Some(request) = steer_rx.recv().await {
+                let _ = request.reply_tx.send(Vec::new());
+            }
+        });
         TurnRunner::new(
             self.provider.clone(),
             self.store.clone(),
@@ -143,6 +149,7 @@ impl Fixture {
             Arc::new(StaticToolProvider::from_tools([
                 Arc::new(tool) as Arc<dyn Tool>
             ])),
+            steer_tx,
         )
     }
 

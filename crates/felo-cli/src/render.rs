@@ -7,8 +7,8 @@ use std::{
 };
 
 use felo::protocol::{
-    ApprovalRequest, AssistantBlock, ErrorInfo, ItemId, LoadedInstruction, TokenUsage,
-    ToolCallOutcome, ToolCallStatus, ToolPreview, TurnOutcome,
+    ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, InputId, InputMode, ItemId,
+    LoadedInstruction, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnOutcome,
 };
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -71,6 +71,25 @@ impl<'a> TerminalView<'a> {
     pub(crate) fn prompt(&mut self) -> io::Result<()> {
         let marker = self.paint("32", ">");
         write!(self.out, "{marker} ")?;
+        self.out.flush()
+    }
+
+    pub(crate) fn input_mode_changed(&mut self, id: &InputId, mode: InputMode) -> io::Result<()> {
+        self.end_line()?;
+        let mode = match mode {
+            InputMode::Followup => "followup",
+            InputMode::Steer => "steer",
+            InputMode::Interrupt => "interrupt",
+        };
+        writeln!(self.out, "[input {}] {mode}", terminal_text(id.as_str()))?;
+        self.out.flush()
+    }
+
+    pub(crate) fn inputs_committed(&mut self, inputs: &[CommittedInput]) -> io::Result<()> {
+        self.end_line()?;
+        for input in inputs {
+            writeln!(self.out, "[steer] {}", terminal_text(&input.text))?;
+        }
         self.out.flush()
     }
 

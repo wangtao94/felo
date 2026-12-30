@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, InputId, ItemId, LoadedInstruction,
-    OpaqueBlock, QueuedInput, SessionId, TokenUsage, ToolCallId, ToolCallStatus, ToolPreview,
-    TurnId, TurnOutcome, TurnPhase,
+    ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, InputId, InputMode, ItemId,
+    LoadedInstruction, OpaqueBlock, QueuedInput, SessionId, TokenUsage, ToolCallId, ToolCallStatus,
+    ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,10 @@ pub enum Event {
     InputQueued {
         input: QueuedInput,
     },
+    InputModeChanged {
+        input_id: InputId,
+        mode: InputMode,
+    },
     InputRemoved {
         input_id: InputId,
     },
@@ -32,6 +36,9 @@ pub enum Event {
         paused: bool,
     },
     TurnStarted {
+        inputs: Vec<CommittedInput>,
+    },
+    InputsCommitted {
         inputs: Vec<CommittedInput>,
     },
     TurnPhaseChanged {

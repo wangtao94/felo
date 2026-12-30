@@ -52,6 +52,10 @@ pub enum JournalEntry {
         turn_id: TurnId,
         inputs: Vec<CommittedInput>,
     },
+    InputsCommitted {
+        turn_id: TurnId,
+        inputs: Vec<CommittedInput>,
+    },
     AssistantMessageCommitted {
         turn_id: TurnId,
         item_id: ItemId,

@@ -48,6 +48,7 @@ impl AssistantMessage {
 impl ContextBuilder for FullHistoryContextBuilder {
     fn build(&self, input: ContextInput<'_>) -> Result<ModelRequest, CoreError> {
         let mut messages = Vec::new();
+        let mut current_turn_start = 0;
         let mut assistant: Option<AssistantMessage> = None;
         let mut proposals = HashMap::new();
         let mut pending = HashSet::new();
@@ -58,6 +59,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
                 && matches!(
                     record.entry,
                     JournalEntry::TurnStarted { .. }
+                        | JournalEntry::InputsCommitted { .. }
                         | JournalEntry::TurnFinished { .. }
                         | JournalEntry::AssistantMessageCommitted { .. }
                 )
@@ -69,6 +71,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
             }
             match &record.entry {
                 JournalEntry::TurnStarted { .. }
+                | JournalEntry::InputsCommitted { .. }
                 | JournalEntry::TurnFinished { .. }
                 | JournalEntry::ToolExecutionFinished { .. } => {
                     messages.extend(assistant.take().map(AssistantMessage::into_message));
@@ -77,7 +80,11 @@ impl ContextBuilder for FullHistoryContextBuilder {
             }
 
             match &record.entry {
-                JournalEntry::TurnStarted { inputs, .. } => {
+                JournalEntry::TurnStarted { inputs, .. }
+                | JournalEntry::InputsCommitted { inputs, .. } => {
+                    if matches!(record.entry, JournalEntry::TurnStarted { .. }) {
+                        current_turn_start = messages.len();
+                    }
                     let text = inputs
                         .iter()
                         .map(|input| input.text.as_str())
@@ -188,6 +195,7 @@ impl ContextBuilder for FullHistoryContextBuilder {
             model: input.session.model.clone(),
             system_prompt,
             messages,
+            current_turn_start,
             tools: input.tools.to_vec(),
         })
     }

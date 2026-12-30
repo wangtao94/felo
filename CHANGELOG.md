@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **Session input queue and scheduling**: Queue inputs while a turn is active with `followup`, `steer`, and `interrupt` modes via `Command::Submit { mode, .. }`, `Command::SetInputMode`, `Command::RemoveInput`, and `Command::ResumeQueue`, backed by `Event::InputQueued`, `Event::InputModeChanged`, `Event::InputRemoved`, `Event::QueuePausedChanged`, and `Event::InputsCommitted`.
+- **Managed background shell tasks**: Start commands explicitly in the background (`background: true`) or automatically promote foreground commands after timeout via `ShellTaskSupervisor` and `BackgroundShellConfig`, with bounded dual-file rolling logs, session isolation, process-group cleanup, and `BackgroundTaskManager` / `SessionTaskHandle` integration in `felo-core`.
+- **Background task tools and controls**: Added `ReadTaskOutputTool` (`read_task_output`) and `StopTaskTool` (`stop_task`) (default `Allow`), plus `Command::StopTask` and `Event::BackgroundTaskUpdated` for independent task lifecycle control unaffected by turn cancellation.
+- **Event-driven completion wakeups**: Completed or failed background tasks automatically trigger a new turn (or queue as `followup` when busy) with a bounded `head+tail` output summary as `Item::TaskNotification`, with single-generation loop protection, pause suppression after manual `Cancel`, and crash recovery marking unfinished tasks as `InterruptedUnknown` without replaying side effects.
+- **CLI rendering for M2**: Wired managed background tasks into `felo-cli` and added terminal rendering for `[task]`, `[task notification]`, `[steer]`, and `[input ...]`.
+
+### Changed
+- **Breaking (`felo-protocol`, `felo-core`)**: `Command::Submit` now takes `mode: InputMode` (default `Followup`); `Event::TurnStarted` and `JournalEntry::TurnStarted` now carry `inputs: Vec<CommittedInput>` instead of a single `user_item_id`/`text` pair; `SessionSnapshot` includes `queued_inputs`, `queue_paused`, and `background_tasks`.
+- **Docs & demo**: Updated `assets/demo.gif` to demonstrate background shell approval, non-blocking turn completion, event-driven task notification wakeup, and `read_task_output`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

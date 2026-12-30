@@ -19,7 +19,7 @@ English | [简体中文](./README.zh-CN.md)
 ---
 
 <p align="center">
-  <img src="./assets/demo.gif" alt="felo CLI demo: inspect code, preview diff approval, edit, and run cargo test" width="820" />
+  <img src="./assets/demo.gif" alt="felo CLI demo: inspect code, diff approval, background shell task, completion wakeup, and task output" width="820" />
 </p>
 
 ## Why `felo`?
@@ -80,7 +80,7 @@ Add these dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-felo = "0.2"
+felo = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -173,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 The `tools` and `providers` features are enabled by default. To supply your own tools and model providers, disable both defaults. You can also enable either feature individually with Cargo's `features` list.
 
 ```toml
-felo = { version = "0.2", default-features = false }
+felo = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start (CLI)
@@ -226,9 +226,9 @@ See [`.compass/spec/roadmap.md`](./.compass/spec/roadmap.md) for detailed milest
 
 - [x] **v0.1 (M0)** — Core Agent Loop, 6 Built-in Tools, Approval & Cancel, OpenAI Chat Completions, Embeddable `felo` Crate & CLI
 - [x] **v0.2 (M1)** — SQLite WAL Crash Recovery (`InterruptedUnknown`), Anthropic Messages, Two-Layer Project Instructions, Thinking and Token Usage, CLI Session Resume and Model Switching
-- [ ] **v0.3 (M2)** — Managed Background Tasks (Non-Blocking Long-Running Shell, Bounded Logs, Independent Stop)
-- [ ] **v0.4 (M3)** — Interactive UI (`felo-app`) with Watermarked Subscriptions, Delta Batching & Inline Approvals
-- [ ] **v0.5 (M4)** — Context Engineering & Dogfooding: Compaction, Progressive Markdown Instructions, Skills (`SKILL.md`), Message Queueing, Parallel Read-Only Tools, Scoped Approvals
+- [x] **v0.3 (M2)** — Session Input Queue (`followup` / `steer` / `interrupt`) & Managed Background Tasks (Non-Blocking Shell, Bounded Rolling Logs, Independent Stop, Event-Driven Completion Wakeups)
+- [ ] **v0.4 (M3)** — Interactive UI (`felo-app`) with Watermarked Subscriptions, Delta Batching, Inline Approvals, Queue & Background Task Views
+- [ ] **v0.5 (M4)** — Context Engineering & Dogfooding: Compaction, Progressive Markdown Instructions, Skills (`SKILL.md`), Parallel Read-Only Tools, Scoped Approvals
 - [ ] **v1.0 (M5)** — Ecosystem & Cross-Platform: Optional MCP Client, ACP (Agent Client Protocol) Bridge, Windows Job Object Support, Prebuilt Releases
 - [ ] **Long-Term / Exploratory** — A2A (Agent2Agent) Protocol & Multi-Agent Delegation
 

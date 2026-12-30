@@ -39,6 +39,13 @@ pub struct TaskCompletionEvent {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
     pub finished_at_ms: i64,
+    pub output_summary: Option<TaskOutputSummary>,
+}
+
+/// Bounded log excerpt carried only by the completion report.
+pub struct TaskOutputSummary {
+    pub content: String,
+    pub truncated: bool,
 }
 
 pub type TaskEventSender = mpsc::UnboundedSender<TaskCompletionEvent>;

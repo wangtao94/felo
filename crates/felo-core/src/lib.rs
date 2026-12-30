@@ -32,7 +32,7 @@ pub use store::{
 };
 pub use task::{
     BackgroundTaskManager, SessionTaskHandle, StartedBackgroundTask, TaskCompletionEvent,
-    TaskEventSender, TaskLookup, TaskStopResponse, TaskTerminal, ToolExecution,
+    TaskEventSender, TaskLookup, TaskOutputSummary, TaskStopResponse, TaskTerminal, ToolExecution,
 };
 pub use tool::{
     PreparedToolCall, StaticToolProvider, Tool, ToolAction, ToolContext, ToolProvider, ToolSpec,

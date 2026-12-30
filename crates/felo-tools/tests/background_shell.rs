@@ -13,15 +13,15 @@ use std::{
 
 use async_trait::async_trait;
 use felo_core::{
-    ApprovalGate, BackgroundTaskManager, CoreError, EventReceiver, EventRecvError, Harness,
-    InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
-    ModelStream, PendingApproval, ProposedToolCall, ProviderError, Session, SessionStore, SqliteDb,
-    SqliteSessionStore, StaticToolProvider, StopReason, Tool,
+    ApprovalGate, BackgroundTaskManager, ChatMessage, CoreError, EventReceiver, EventRecvError,
+    Harness, InMemorySessionStore, JournalEntry, JournalRecord, ModelEvent, ModelProvider,
+    ModelRequest, ModelStream, PendingApproval, ProposedToolCall, ProviderError, Session,
+    SessionStore, SqliteDb, SqliteSessionStore, StaticToolProvider, StopReason, Tool,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, BackgroundStartReason, BackgroundTaskStatus, Command, Event,
-    Item, SessionId, TaskId, TaskSummary, ToolCallOutcome, ToolCallStatus, ToolOutput, TurnId,
-    TurnOutcome,
+    ApprovalDecision, ApprovalRequest, BackgroundStartReason, BackgroundTaskStatus, Command,
+    CommittedInput, Event, InputMode, InputSource, Item, QueuedInput, SessionId, TaskId,
+    TaskSummary, ToolCallOutcome, ToolCallStatus, ToolOutput, TurnId, TurnOutcome,
 };
 use felo_tools::{
     BackgroundShellConfig, ReadTaskOutputTool, ShellConfig, ShellTaskSupervisor, ShellTool,
@@ -34,7 +34,7 @@ use rustix::{
 use serde_json::{Value, json};
 use tokio::{
     runtime::Handle,
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -43,28 +43,81 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 struct Script {
-    steps: Mutex<VecDeque<ModelEvent>>,
+    steps: Mutex<VecDeque<ScriptStep>>,
+    requests: Mutex<Vec<ModelRequest>>,
     calls: AtomicUsize,
+}
+
+enum ScriptStep {
+    Event(ModelEvent),
+    Hold(oneshot::Receiver<()>, ModelEvent),
 }
 
 impl Script {
     fn tool_turn(&self, tool: &str, arguments: Value) {
-        self.steps.lock().unwrap().extend([
-            ModelEvent::ToolCallComplete(ProposedToolCall {
-                id: "call".into(),
-                name: tool.into(),
-                arguments,
-            }),
-            ModelEvent::Done {
-                stop_reason: StopReason::EndTurn,
-            },
-        ]);
+        self.tool_step(tool, arguments);
+        self.text_turn();
+    }
+
+    fn tool_step(&self, tool: &str, arguments: Value) {
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back(ScriptStep::Event(ModelEvent::ToolCallComplete(
+                ProposedToolCall {
+                    id: "call".into(),
+                    name: tool.into(),
+                    arguments,
+                },
+            )));
     }
 
     fn text_turn(&self) {
-        self.steps.lock().unwrap().push_back(ModelEvent::Done {
-            stop_reason: StopReason::EndTurn,
-        });
+        self.steps
+            .lock()
+            .unwrap()
+            .push_back(ScriptStep::Event(ModelEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            }));
+    }
+
+    fn hold_turn(&self) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        self.steps.lock().unwrap().push_back(ScriptStep::Hold(
+            hold,
+            ModelEvent::Done {
+                stop_reason: StopReason::EndTurn,
+            },
+        ));
+        release
+    }
+
+    fn hold_shell(&self, command: String) -> oneshot::Sender<()> {
+        let (release, hold) = oneshot::channel();
+        self.steps.lock().unwrap().push_back(ScriptStep::Hold(
+            hold,
+            ModelEvent::ToolCallComplete(ProposedToolCall {
+                id: "held-shell".into(),
+                name: "shell".into(),
+                arguments: json!({"command": command, "background": true}),
+            }),
+        ));
+        release
+    }
+
+    fn last_user_input(&self) -> String {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                ChatMessage::User { text } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("model request contains input")
     }
 }
 
@@ -76,9 +129,10 @@ impl ModelProvider for Script {
 
     async fn stream(
         &self,
-        _: ModelRequest,
+        request: ModelRequest,
         _: CancellationToken,
     ) -> Result<ModelStream, ProviderError> {
+        self.requests.lock().unwrap().push(request);
         self.calls.fetch_add(1, Ordering::Relaxed);
         let step = self
             .steps
@@ -87,13 +141,24 @@ impl ModelProvider for Script {
             .pop_front()
             .expect("unexpected model request");
         let (tx, rx) = mpsc::channel(2);
-        let tool_call = matches!(step, ModelEvent::ToolCallComplete(_));
-        tx.try_send(Ok(step)).unwrap();
-        if tool_call {
-            tx.try_send(Ok(ModelEvent::Done {
-                stop_reason: StopReason::ToolUse,
-            }))
-            .unwrap();
+        let emit = move |event| {
+            let tool_call = matches!(event, ModelEvent::ToolCallComplete(_));
+            let _ = tx.try_send(Ok(event));
+            if tool_call {
+                let _ = tx.try_send(Ok(ModelEvent::Done {
+                    stop_reason: StopReason::ToolUse,
+                }));
+            }
+        };
+        match step {
+            ScriptStep::Event(event) => emit(event),
+            ScriptStep::Hold(hold, event) => {
+                tokio::spawn(async move {
+                    if hold.await.is_ok() {
+                        emit(event);
+                    }
+                });
+            }
         }
         Ok(rx)
     }
@@ -415,6 +480,7 @@ async fn managed_tasks_survive_turns_and_both_stop_paths_use_session_ownership()
             assert_eq!(result["status"], "stopped");
         }
         stop_command(&fixture.harness, &owner, &running.id).await;
+        assert_no_wake(&mut events).await;
     }
     assert_eq!(fixture.approvals.0.load(Ordering::Relaxed), 2);
     fixture.shutdown().await;
@@ -426,14 +492,7 @@ async fn foreground_cancel_reaps_the_group_without_promoting_at_the_deadline() {
     let (session, mut events) = fixture.session().await;
     fixture
         .provider
-        .steps
-        .lock()
-        .unwrap()
-        .push_back(ModelEvent::ToolCallComplete(ProposedToolCall {
-            id: "cancel".into(),
-            name: "shell".into(),
-            arguments: json!({"command":long_command("cancel.pids")}),
-        }));
+        .tool_step("shell", json!({"command":long_command("cancel.pids")}));
     send_turn(&fixture.harness, &session).await;
     let turn_id = next_event(&mut events).await.turn_id.unwrap();
     let processes = ProcessPair::read(&fixture.root.path().join("cancel.pids")).await;
@@ -486,6 +545,7 @@ async fn short_lived_background_task_commits_after_scoped_instructions_and_finis
         "shell",
         json!({"command":"true", "cwd":"sub", "background":true}),
     );
+    fixture.provider.text_turn();
     send_turn(&fixture.harness, &session).await;
     let running = task_event(&mut events, BackgroundTaskStatus::Running).await;
     let mut turn_finished = false;
@@ -507,6 +567,7 @@ async fn short_lived_background_task_commits_after_scoped_instructions_and_finis
     if !turn_finished {
         finish_turn(&mut events, TurnOutcome::Completed).await;
     }
+    finish_turn(&mut events, TurnOutcome::Completed).await;
     let records = fixture.store.load_journal(&session).await.unwrap();
     let start = records
         .iter()
@@ -535,7 +596,7 @@ async fn short_lived_background_task_commits_after_scoped_instructions_and_finis
             .count(),
         1
     );
-    assert_eq!(fixture.provider.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fixture.provider.calls.load(Ordering::Relaxed), 3);
     assert!(
         fixture
             .harness
@@ -568,6 +629,7 @@ async fn rolling_log_stays_bounded_and_reads_the_latest_utf8_tail() {
     fixture
         .provider
         .tool_turn("shell", json!({"command":command, "background":true}));
+    fixture.provider.text_turn();
     send_turn(&fixture.harness, &session).await;
     let running = task_event(&mut events, BackgroundTaskStatus::Running).await;
     let mut turn_finished = false;
@@ -587,6 +649,7 @@ async fn rolling_log_stays_bounded_and_reads_the_latest_utf8_tail() {
     if !turn_finished {
         finish_turn(&mut events, TurnOutcome::Completed).await;
     }
+    finish_turn(&mut events, TurnOutcome::Completed).await;
 
     let log = fixture.log_path(&session, &running.id);
     let older = fs::read(log.with_extension("log.prev")).unwrap();
@@ -1019,4 +1082,373 @@ async fn sqlite_recovers_unfinished_tasks_without_an_active_turn_or_a_signal() {
             .count(),
         1
     );
+}
+
+fn gated_command(gate: &str, command: &str) -> String {
+    format!("while [ ! -f {gate} ]; do sleep 0.01; done; {command}")
+}
+
+fn release_task(fixture: &Fixture, gate: &str) {
+    fs::write(fixture.root.path().join(gate), "").unwrap();
+}
+
+async fn start_gated_task(
+    fixture: &Fixture,
+    session: &SessionId,
+    events: &mut EventReceiver,
+    gate: &str,
+    command: &str,
+) -> TaskSummary {
+    fixture.provider.tool_turn(
+        "shell",
+        json!({"command": gated_command(gate, command), "background": true}),
+    );
+    send_turn(&fixture.harness, session).await;
+    let task = task_event(events, BackgroundTaskStatus::Running).await;
+    finish_turn(events, TurnOutcome::Completed).await;
+    task
+}
+
+async fn started_turn(events: &mut EventReceiver) -> (TurnId, Vec<CommittedInput>) {
+    loop {
+        let event = next_event(events).await;
+        if let Event::TurnStarted { inputs } = event.payload {
+            return (event.turn_id.unwrap(), inputs);
+        }
+    }
+}
+
+async fn queued_notification(events: &mut EventReceiver, task: &TaskId) -> QueuedInput {
+    loop {
+        let event = next_event(events).await;
+        if let Event::InputQueued { input } = event.payload {
+            assert_eq!(event.turn_id, None);
+            assert_eq!(input.mode, InputMode::Followup);
+            assert_eq!(
+                input.source,
+                InputSource::TaskCompleted {
+                    task_id: task.clone()
+                }
+            );
+            return input;
+        }
+    }
+}
+
+async fn assert_no_wake(events: &mut EventReceiver) {
+    assert!(
+        timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err(),
+        "expected no queue or turn events after terminal update"
+    );
+}
+
+#[tokio::test]
+async fn short_success_and_failure_wake_with_complete_output() {
+    let fixture = Fixture::new(BackgroundShellConfig::default(), Duration::from_secs(1));
+    let (session, mut events) = fixture.session().await;
+    for (code, status, label) in [
+        (0, BackgroundTaskStatus::Completed, "completed"),
+        (7, BackgroundTaskStatus::Failed, "failed"),
+    ] {
+        let task = start_gated_task(
+            &fixture,
+            &session,
+            &mut events,
+            "release",
+            &format!("printf 'short café log\\n'; exit {code}"),
+        )
+        .await;
+        fixture.provider.text_turn();
+        release_task(&fixture, "release");
+        assert_eq!(task_event(&mut events, status).await.id, task.id);
+        let (_, inputs) = started_turn(&mut events).await;
+        let [input] = inputs.as_slice() else {
+            panic!("expected one notification")
+        };
+        assert_eq!(
+            input.source,
+            InputSource::TaskCompleted {
+                task_id: task.id.clone()
+            }
+        );
+        finish_turn(&mut events, TurnOutcome::Completed).await;
+        let text = fixture.provider.last_user_input();
+        assert_eq!(
+            text,
+            format!(
+                "[Background task notification]\ntask_id: {}\nstatus: {label}\nexit_code: {code}\nsignal: none\noutput_available: true\noutput_summary (truncated: false):\nshort café log\n",
+                task.id
+            )
+        );
+        fs::remove_file(fixture.root.path().join("release")).unwrap();
+    }
+    assert_eq!(fixture.provider.calls.load(Ordering::Relaxed), 6);
+    fixture.shutdown().await;
+
+    // Rebuild the snapshot from the journal to check the committed notification source.
+    let restored =
+        Harness::builder(fixture.provider.clone(), fixture.store.clone()).spawn(&Handle::current());
+    let (snapshot, mut events) = restored.subscribe(&session).await.unwrap();
+    let notifications: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::TaskNotification { task_id, text, .. } => Some((task_id, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notifications.len(), 2);
+    for (task, text) in notifications {
+        assert!(text.contains(&format!("task_id: {task}")));
+        assert!(text.ends_with("short café log\n"));
+    }
+    assert_no_wake(&mut events).await;
+    restored.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rolled_completion_excerpt_is_bounded_and_the_woken_turn_can_read_more() {
+    let fixture = Fixture::new(
+        BackgroundShellConfig {
+            segment_bytes: 8192,
+            ..BackgroundShellConfig::default()
+        },
+        Duration::from_secs(1),
+    );
+    let (session, mut events) = fixture.session().await;
+    let task = start_gated_task(
+        &fixture,
+        &session,
+        &mut events,
+        "roll",
+        r#"
+        dd if=/dev/zero bs=8192 count=1 2>/dev/null | tr '\000' x
+        printf 'HEAD'
+        dd if=/dev/zero bs=1 count=1019 2>/dev/null | tr '\000' a
+        printf '€'
+        dd if=/dev/zero bs=1 count=7166 2>/dev/null | tr '\000' b
+        printf 'extra-tail'
+        dd if=/dev/zero bs=1 count=1000 2>/dev/null | tr '\000' c
+        printf '€'
+        dd if=/dev/zero bs=1 count=3067 2>/dev/null | tr '\000' d
+        printf 'TAIL'
+    "#,
+    )
+    .await;
+    fixture.provider.tool_turn(
+        "read_task_output",
+        json!({"task_id":task.id, "max_bytes": 5000}),
+    );
+    release_task(&fixture, "roll");
+    task_event(&mut events, BackgroundTaskStatus::Completed).await;
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    let notification = fixture.provider.last_user_input();
+    assert!(notification.contains("output_summary (truncated: true):\nHEAD"));
+    assert!(notification.contains("TAIL\nUse read_task_output"));
+    assert!(!notification.contains(['€', '�']));
+    assert!(!notification.contains("extra-tail"));
+    assert!(notification.len() < 4400);
+    let output = fixture.output(&session, "read_task_output").await;
+    assert!(output.content.contains("extra-tail"));
+    assert!(output.content.ends_with("TAIL"));
+    assert!(output.truncated);
+    let snapshot = fixture.harness.subscribe(&session).await.unwrap().0;
+    let serialized = serde_json::to_string(&snapshot.background_tasks).unwrap();
+    assert!(serialized.len() < 600);
+    assert!(!serialized.contains("output_summary"));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_notification_can_change_mode_or_be_removed_before_merging() {
+    let fixture = Fixture::new(BackgroundShellConfig::default(), Duration::from_secs(1));
+    let (session, mut events) = fixture.session().await;
+    let kept = start_gated_task(&fixture, &session, &mut events, "keep", "echo kept").await;
+    let removed = start_gated_task(&fixture, &session, &mut events, "remove", "echo removed").await;
+    let release = fixture.provider.hold_turn();
+    send_turn(&fixture.harness, &session).await;
+    started_turn(&mut events).await;
+    release_task(&fixture, "keep");
+    task_event(&mut events, BackgroundTaskStatus::Completed).await;
+    let queued = queued_notification(&mut events, &kept.id).await;
+    fixture
+        .harness
+        .send(Command::SetInputMode {
+            command_id: "steer".into(),
+            session_id: session.clone(),
+            input_id: queued.id.clone(),
+            mode: InputMode::Steer,
+        })
+        .await
+        .unwrap();
+    loop {
+        let changed = next_event(&mut events).await;
+        if let Event::InputModeChanged { input_id, mode } = changed.payload {
+            assert_eq!(input_id, queued.id);
+            assert_eq!(mode, InputMode::Steer);
+            assert_eq!(changed.turn_id, None);
+            break;
+        }
+    }
+
+    release_task(&fixture, "remove");
+    task_event(&mut events, BackgroundTaskStatus::Completed).await;
+    let discarded = queued_notification(&mut events, &removed.id).await;
+    fixture
+        .harness
+        .send(Command::RemoveInput {
+            command_id: "remove".into(),
+            session_id: session.clone(),
+            input_id: discarded.id.clone(),
+        })
+        .await
+        .unwrap();
+    let removed_event = next_event(&mut events).await;
+    assert!(
+        matches!(removed_event.payload, Event::InputRemoved { input_id } if input_id == discarded.id)
+    );
+    assert_eq!(removed_event.turn_id, None);
+
+    send_turn(&fixture.harness, &session).await;
+    fixture.provider.text_turn();
+    release.send(()).unwrap();
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    let (_, inputs) = started_turn(&mut events).await;
+    assert!(matches!(inputs.as_slice(), [notice, user]
+        if notice.input_id.as_ref() == Some(&queued.id) && user.source == InputSource::User));
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    let merged = fixture.provider.last_user_input();
+    assert!(merged.contains(&format!("task_id: {}", kept.id)));
+    assert!(merged.ends_with("[User input]\ncontinue"));
+    assert!(!merged.contains(removed.id.as_str()));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn automatic_turn_only_grants_wake_eligibility_to_tasks_started_after_user_steer() {
+    let fixture = Fixture::new(BackgroundShellConfig::default(), Duration::from_secs(1));
+    let (session, mut events) = fixture.session().await;
+    let parent = start_gated_task(&fixture, &session, &mut events, "parent", "echo parent").await;
+    let release_shell = fixture
+        .provider
+        .hold_shell(gated_command("child", "echo child"));
+    fixture.provider.tool_turn(
+        "shell",
+        json!({
+            "command": gated_command("steered", "echo steered"), "background": true
+        }),
+    );
+    release_task(&fixture, "parent");
+    task_event(&mut events, BackgroundTaskStatus::Completed).await;
+    let (_, inputs) = started_turn(&mut events).await;
+    assert!(matches!(inputs.as_slice(), [input]
+        if input.source == (InputSource::TaskCompleted { task_id: parent.id })));
+    fixture
+        .harness
+        .send(Command::Submit {
+            command_id: "user-steer".into(),
+            session_id: session.clone(),
+            text: "Continue after the first task starts".into(),
+            mode: InputMode::Steer,
+        })
+        .await
+        .unwrap();
+    release_shell.send(()).unwrap();
+    let child = task_event(&mut events, BackgroundTaskStatus::Running).await;
+    let steered = loop {
+        match next_event(&mut events).await.payload {
+            Event::InputsCommitted { inputs } => {
+                assert!(matches!(inputs.as_slice(), [input] if input.source == InputSource::User));
+                break task_event(&mut events, BackgroundTaskStatus::Running).await;
+            }
+            Event::BackgroundTaskUpdated { .. } => {
+                panic!("steer must commit before starting the second task")
+            }
+            _ => {}
+        }
+    };
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    release_task(&fixture, "child");
+    assert_eq!(
+        task_event(&mut events, BackgroundTaskStatus::Completed)
+            .await
+            .id,
+        child.id
+    );
+    assert_no_wake(&mut events).await;
+
+    fixture.provider.text_turn();
+    release_task(&fixture, "steered");
+    assert_eq!(
+        task_event(&mut events, BackgroundTaskStatus::Completed)
+            .await
+            .id,
+        steered.id
+    );
+    let (_, inputs) = started_turn(&mut events).await;
+    assert!(matches!(inputs.as_slice(), [input]
+        if input.source == (InputSource::TaskCompleted { task_id: steered.id })));
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_removes_queued_notifications_and_suppresses_completions_while_paused() {
+    let fixture = Fixture::new(BackgroundShellConfig::default(), Duration::from_secs(1));
+    let (session, mut events) = fixture.session().await;
+    let early = start_gated_task(&fixture, &session, &mut events, "early", "echo early").await;
+    let late = start_gated_task(&fixture, &session, &mut events, "late", "echo late").await;
+    let _hold = fixture.provider.hold_turn();
+    send_turn(&fixture.harness, &session).await;
+    let (turn_id, _) = started_turn(&mut events).await;
+    release_task(&fixture, "early");
+    task_event(&mut events, BackgroundTaskStatus::Completed).await;
+    let notice = queued_notification(&mut events, &early.id).await;
+    send_turn(&fixture.harness, &session).await;
+    fixture
+        .harness
+        .send(Command::Cancel {
+            command_id: "cancel".into(),
+            session_id: session.clone(),
+            turn_id,
+        })
+        .await
+        .unwrap();
+    loop {
+        let event = next_event(&mut events).await;
+        if let Event::InputRemoved { input_id } = event.payload {
+            assert_eq!(input_id, notice.id);
+            assert_eq!(event.turn_id, None);
+            break;
+        }
+    }
+    finish_turn(&mut events, TurnOutcome::Cancelled).await;
+    release_task(&fixture, "late");
+    assert_eq!(
+        task_event(&mut events, BackgroundTaskStatus::Completed)
+            .await
+            .id,
+        late.id
+    );
+    assert_no_wake(&mut events).await;
+    let snapshot = fixture.harness.subscribe(&session).await.unwrap().0;
+    assert!(snapshot.queue_paused);
+    assert!(
+        matches!(snapshot.queued_inputs.as_slice(), [input] if input.source == InputSource::User)
+    );
+    fixture.provider.text_turn();
+    fixture
+        .harness
+        .send(Command::ResumeQueue {
+            command_id: "resume".into(),
+            session_id: session,
+        })
+        .await
+        .unwrap();
+    let (_, inputs) = started_turn(&mut events).await;
+    assert!(matches!(inputs.as_slice(), [input] if input.source == InputSource::User));
+    finish_turn(&mut events, TurnOutcome::Completed).await;
+    fixture.shutdown().await;
 }

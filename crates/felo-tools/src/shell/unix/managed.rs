@@ -129,6 +129,7 @@ impl ManagedProcess {
         Ok(())
     }
 
+    /// Reaps the process group and joins the log writer before returning.
     pub(in crate::shell) async fn settle(
         mut self,
         end: ProcessEnd,

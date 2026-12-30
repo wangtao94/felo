@@ -14,15 +14,17 @@ use crate::{
 pub(super) struct RuntimeTask {
     summary: TaskSummary,
     log_path: PathBuf,
+    wake_eligible: bool,
     stop_requested: bool,
     terminal_tx: Option<watch::Sender<Option<TaskTerminal>>>,
 }
 
 impl RuntimeTask {
-    fn new(summary: TaskSummary, log_path: PathBuf) -> Self {
+    fn new(summary: TaskSummary, log_path: PathBuf, wake_eligible: bool) -> Self {
         Self {
             summary,
             log_path,
+            wake_eligible,
             stop_requested: false,
             terminal_tx: None,
         }
@@ -133,9 +135,10 @@ impl HarnessActor {
                     payload: event,
                 });
             }
-            runtime
-                .background_tasks
-                .insert(task.id.clone(), RuntimeTask::new(task.clone(), log_path));
+            runtime.background_tasks.insert(
+                task.id.clone(),
+                RuntimeTask::new(task.clone(), log_path, running.has_user_input),
+            );
             runtime.publish_session_event(session_id, Event::BackgroundTaskUpdated { task });
             Ok(())
         }
@@ -179,7 +182,7 @@ impl HarnessActor {
         }
     }
 
-    pub(super) async fn finish_task(&mut self, event: TaskCompletionEvent) {
+    pub(super) async fn finish_task(&mut self, event: TaskCompletionEvent, shutting_down: bool) {
         let Some(runtime) = self.sessions.get_mut(&event.session_id) else {
             return;
         };
@@ -223,10 +226,12 @@ impl HarnessActor {
             self.isolate_task_fault(event.session_id, error);
             return;
         }
+        let can_wake = task.wake_eligible && !task.stop_requested;
+        // Applying the terminal status also makes repeated reports ineligible.
         task.summary = summary.clone();
         let tx = task.terminal_tx.take();
         runtime.publish_session_event(
-            event.session_id,
+            event.session_id.clone(),
             Event::BackgroundTaskUpdated {
                 task: summary.clone(),
             },
@@ -238,6 +243,52 @@ impl HarnessActor {
                 signal: summary.signal,
                 finished_at_ms: event.finished_at_ms,
             }));
+        }
+
+        if can_wake && !shutting_down && !runtime.queue_paused {
+            let status = match summary.status {
+                BackgroundTaskStatus::Completed => "completed",
+                BackgroundTaskStatus::Failed => "failed",
+                _ => return,
+            };
+            let exit_code = summary
+                .exit_code
+                .map_or_else(|| "none".into(), |code| code.to_string());
+            let signal = summary
+                .signal
+                .map_or_else(|| "none".into(), |signal| signal.to_string());
+            let mut text = format!(
+                "task_id: {}\nstatus: {status}\nexit_code: {exit_code}\nsignal: {signal}\noutput_available: {}",
+                summary.id, summary.output_available
+            );
+            if let Some(output) = event.output_summary {
+                use std::fmt::Write as _;
+
+                write!(
+                    text,
+                    "\noutput_summary (truncated: {}):\n{}",
+                    output.truncated, output.content
+                )
+                .expect("writing to String succeeds");
+                if output.truncated {
+                    text.push_str("\nUse read_task_output to read more of the retained log.");
+                }
+            }
+            let source = InputSource::TaskCompleted {
+                task_id: event.task_id,
+            };
+            if self.running_turns.contains_key(&event.session_id) {
+                runtime.queue_input(&event.session_id, InputMode::Followup, source, text);
+            } else {
+                self.start_turn(
+                    event.session_id,
+                    Some(PendingTurnInput {
+                        input_id: None,
+                        source,
+                        text,
+                    }),
+                );
+            }
         }
     }
 
@@ -333,7 +384,7 @@ impl HarnessActor {
             .map(|summary| {
                 (
                     summary.id.clone(),
-                    RuntimeTask::new(summary.clone(), paths[&summary.id].clone()),
+                    RuntimeTask::new(summary.clone(), paths[&summary.id].clone(), false),
                 )
             })
             .collect())

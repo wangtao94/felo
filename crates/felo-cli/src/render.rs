@@ -8,8 +8,8 @@ use std::{
 
 use felo::protocol::{
     ApprovalRequest, AssistantBlock, BackgroundTaskStatus, CommittedInput, ErrorInfo, InputId,
-    InputMode, ItemId, LoadedInstruction, TaskSummary, TokenUsage, ToolCallOutcome, ToolCallStatus,
-    ToolPreview, TurnOutcome,
+    InputMode, InputSource, ItemId, LoadedInstruction, TaskSummary, TokenUsage, ToolCallOutcome,
+    ToolCallStatus, ToolPreview, TurnOutcome,
 };
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -24,6 +24,7 @@ pub(crate) struct TerminalView<'a> {
     open_line: Option<OpenLine>,
     approved_item: Option<ItemId>,
     printed: HashMap<ItemId, Vec<BlockProgress>>,
+    task_notifications: HashSet<ItemId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,7 @@ impl<'a> TerminalView<'a> {
             open_line: None,
             approved_item: None,
             printed: HashMap::new(),
+            task_notifications: HashSet::new(),
         }
     }
 
@@ -86,12 +88,33 @@ impl<'a> TerminalView<'a> {
         self.out.flush()
     }
 
-    pub(crate) fn inputs_committed(&mut self, inputs: &[CommittedInput]) -> io::Result<()> {
-        self.end_line()?;
+    pub(crate) fn inputs_committed(
+        &mut self,
+        inputs: &[CommittedInput],
+        steered: bool,
+    ) -> io::Result<()> {
         for input in inputs {
-            writeln!(self.out, "[steer] {}", terminal_text(&input.text))?;
+            match input.source {
+                InputSource::User if steered => {
+                    self.end_line()?;
+                    writeln!(self.out, "[steer] {}", terminal_text(&input.text))?;
+                }
+                InputSource::User => {}
+                InputSource::TaskCompleted { .. } => {
+                    self.task_notification(input.item_id.clone(), &input.text)?;
+                }
+            }
         }
         self.out.flush()
+    }
+
+    pub(crate) fn task_notification(&mut self, id: ItemId, text: &str) -> io::Result<()> {
+        if self.task_notifications.insert(id) {
+            self.end_line()?;
+            let tag = self.paint("36", "[task notification]");
+            writeln!(self.out, "{tag} {}", terminal_text(text))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn assistant_delta(

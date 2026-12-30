@@ -1348,6 +1348,53 @@ async fn repl_renders_consecutive_automatically_started_turns() {
     assert!(output.contains("● third"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_repl_renders_background_completion_and_the_woken_turn() {
+    let dir = project();
+    let output = run_app(
+        dir.path(),
+        vec![
+            step(|_| tool("background", "shell", json!({
+                "command": "while [ ! -f release-task ]; do sleep 0.01; done; printf 'background log\\n'",
+                "background": true
+            }))),
+            step(|_| report("Background task registered")),
+            step(|request| {
+                assert!(matches!(request.messages.last(), Some(ChatMessage::User { text })
+                    if text.starts_with("[Background task notification]\ntask_id: ")
+                        && text.contains("status: completed\nexit_code: 0")
+                        && text.ends_with("output_summary (truncated: false):\nbackground log\n")));
+                report("Processed background completion")
+            }),
+        ],
+        true,
+        (false, false),
+        None,
+        None,
+        async |mut terminal| {
+            terminal.see("> ").await;
+            terminal.type_line("Start a background task");
+            terminal.see("Background task registered").await;
+            terminal.see("> ").await;
+            let session = terminal.handle.list_sessions().await.unwrap().remove(0).id;
+            let (idle, _) = terminal.handle.subscribe(&session).await.unwrap();
+            assert!(idle.active_turn.is_none());
+            assert_eq!(idle.background_tasks.len(), 1);
+            let id = &idle.background_tasks[0].id;
+            fs::write(dir.path().join("release-task"), "").unwrap();
+            terminal.see(&format!("[task] {id} completed")).await;
+            terminal.see(&format!("[task notification] task_id: {id}")).await;
+            terminal.see("● Processed background completion").await;
+            terminal.see("> ").await;
+            terminal.type_line("/quit");
+        },
+    ).await;
+    assert_eq!(output.matches("[task notification]").count(), 1);
+    assert_eq!(output.matches("[Completed]").count(), 2);
+    assert!(output.contains("output_summary (truncated: false):\nbackground log\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn lagged_repl_recovers_a_finished_turn_and_its_active_successor() {
     let dir = project();

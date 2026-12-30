@@ -15,6 +15,7 @@ use felo_protocol::{BackgroundStartReason, BackgroundTaskStatus, SessionId, Task
 use serde_json::json;
 use tokio::{
     sync::oneshot,
+    task::spawn_blocking,
     time::{Instant, sleep_until},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -23,7 +24,7 @@ use uuid::Uuid;
 use super::{BackgroundShellConfig, ShellRequest};
 use crate::shell::{
     ShellExecution, ShellExitStatus, format_execution,
-    log::{RollingLog, remove_rolling_log},
+    log::{RollingLog, remove_rolling_log, summarize_rolling_log},
     unix::{
         execution_error,
         managed::{ManagedProcess, ProcessEnd},
@@ -352,7 +353,7 @@ impl Run {
             let _ = self.remove_log().await;
             return;
         }
-        let (status, exit_code, signal) = match result {
+        let (status, exit_code, signal, output_summary) = match result {
             Ok(result) => {
                 let (exit_code, signal) = match result.status {
                     ShellExitStatus::Code(code) => (Some(code), None),
@@ -365,9 +366,19 @@ impl Run {
                 } else {
                     BackgroundTaskStatus::Failed
                 };
-                (status, exit_code, signal)
+                let output_summary = if result.stopped {
+                    None
+                } else {
+                    let path = self.log_path.clone();
+                    spawn_blocking(move || summarize_rolling_log(&path))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                };
+                (status, exit_code, signal, output_summary)
             }
-            Err(_) => (BackgroundTaskStatus::Failed, None, None),
+            Err(_) => (BackgroundTaskStatus::Failed, None, None, None),
         };
         let event = TaskCompletionEvent {
             session_id: self.session_id.clone(),
@@ -376,6 +387,7 @@ impl Run {
             exit_code,
             signal,
             finished_at_ms,
+            output_summary,
         };
         let event_tx = self.supervisor.event_tx.clone();
         // Capacity is free once the process and its logs have settled.

@@ -243,6 +243,14 @@ impl CliApp<'_> {
             terminal_text(&snapshot.workspace_path),
         )?;
         write!(self.out, "[history] {} items", snapshot.items.len())?;
+        let notifications = snapshot
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::TaskNotification { .. }))
+            .count();
+        if notifications > 0 {
+            write!(self.out, " | task notifications: {notifications}")?;
+        }
         let usage = &snapshot.usage;
         if usage.input_tokens != 0
             || usage.output_tokens != 0
@@ -444,8 +452,14 @@ impl SessionLoop<'_> {
         self.view
             .instructions(&snapshot.loaded_instructions, self.seen_instructions, true)?;
         for item in snapshot.items.into_iter().skip(self.initial_items) {
-            if let Item::AssistantMessage { id, blocks, .. } = item {
-                self.view.restore_assistant(id, &blocks)?;
+            match item {
+                Item::AssistantMessage { id, blocks, .. } => {
+                    self.view.restore_assistant(id, &blocks)?;
+                }
+                Item::TaskNotification { id, text, .. } => {
+                    self.view.task_notification(id, &text)?
+                }
+                _ => {}
             }
         }
         self.active = snapshot.active_turn.as_ref().map(|turn| turn.id.clone());
@@ -568,12 +582,13 @@ impl SessionLoop<'_> {
                 for id in inputs.iter().filter_map(|input| input.input_id.as_ref()) {
                     self.queued.remove(id);
                 }
+                self.view.inputs_committed(&inputs, false)?;
             }
             Event::InputsCommitted { inputs } => {
                 for id in inputs.iter().filter_map(|input| input.input_id.as_ref()) {
                     self.queued.remove(id);
                 }
-                self.view.inputs_committed(&inputs)?;
+                self.view.inputs_committed(&inputs, true)?;
             }
             Event::TextDelta { item_id, delta } => {
                 self.view

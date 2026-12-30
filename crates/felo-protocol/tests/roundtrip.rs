@@ -309,6 +309,10 @@ fn every_event_roundtrips_in_an_envelope() {
     }));
     for payload in [
         json!({"type": "input_queued", "input": queued_input_json()}),
+        json!({"type": "input_queued", "input": {
+            "id": "q2", "mode": "followup",
+            "source": {"type": "task_completed", "task_id": "task-1"}, "text": "done"
+        }}),
         json!({"type": "input_mode_changed", "input_id": "q1", "mode": "interrupt"}),
         json!({"type": "input_removed", "input_id": "q1"}),
         json!({"type": "queue_paused_changed", "paused": true}),
@@ -370,6 +374,7 @@ fn session_items_and_full_snapshot_roundtrip() {
             "status": {"type": "awaiting_approval"}
         }),
         json!({"type": "error_notice", "id": "i4", "error": error_info_json()}),
+        json!({"type": "task_notification", "id": "i6", "task_id": "task-1", "text": "done"}),
     ];
     for item in &items {
         assert_json_roundtrip::<Item>(item.clone());

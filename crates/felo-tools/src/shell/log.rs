@@ -1,4 +1,4 @@
-//! Retains the newest two segments and reads a bounded tail without opening a writer.
+//! Retains the newest two segments and reads bounded excerpts.
 
 use std::{
     fs::File,
@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use felo_core::TaskOutputSummary;
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 
@@ -117,6 +119,61 @@ fn open_segments(path: &Path) -> io::Result<(Option<File>, Option<File>)> {
     Ok((open_segment(&previous)?, open_segment(path)?))
 }
 
+/// Reads an excerpt once the writer has closed both segments.
+#[cfg(unix)]
+pub(super) fn summarize_rolling_log(path: &Path) -> io::Result<Option<TaskOutputSummary>> {
+    const HEAD_BYTES: usize = 1024;
+    const TAIL_BYTES: usize = 3 * 1024;
+    let Some(mut current) = open_segment(path)? else {
+        return Ok(None);
+    };
+    let older = open_segment(&previous_path(path))?;
+    let current_len = current.metadata()?.len();
+    if older.is_none() && current_len <= (HEAD_BYTES + TAIL_BYTES) as u64 {
+        let mut bytes = Vec::new();
+        current.by_ref().take(current_len).read_to_end(&mut bytes)?;
+        let content = String::from_utf8_lossy(&bytes);
+        if content.len() <= HEAD_BYTES + TAIL_BYTES {
+            return Ok(Some(TaskOutputSummary {
+                content: content.into_owned(),
+                truncated: false,
+            }));
+        }
+        let head = &content[..content.floor_char_boundary(HEAD_BYTES)];
+        let tail = &content[content.ceil_char_boundary(content.len() - TAIL_BYTES)..];
+        return Ok(Some(truncated_summary(head, tail)));
+    }
+
+    let rotated = older.is_some();
+    let mut head = Vec::new();
+    // A few extra bytes let the decoder see a full character at the cut.
+    let mut older = older;
+    older
+        .as_mut()
+        .unwrap_or(&mut current)
+        .take((HEAD_BYTES + 3) as u64)
+        .read_to_end(&mut head)?;
+    let head = String::from_utf8_lossy(&head);
+    let head = &head[..head.floor_char_boundary(HEAD_BYTES)];
+
+    let tail_start = current_len.saturating_sub(TAIL_BYTES as u64);
+    current.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = Vec::new();
+    current
+        .take(current_len - tail_start)
+        .read_to_end(&mut tail)?;
+    let (tail, _) = decode_tail(&tail, TAIL_BYTES, rotated || tail_start > 0);
+    Ok(Some(truncated_summary(head, &tail)))
+}
+
+#[cfg(unix)]
+fn truncated_summary(head: &str, tail: &str) -> TaskOutputSummary {
+    TaskOutputSummary {
+        content: format!("{head}\n[… log truncated …]\n{tail}"),
+        truncated: true,
+    }
+}
+
 pub(crate) fn read_rolling_log(path: &Path, max_bytes: usize) -> io::Result<Option<LogTail>> {
     let (older, current) = open_segments(path)?;
     if older.is_none() && current.is_none() {
@@ -143,7 +200,15 @@ pub(crate) fn read_rolling_log(path: &Path, max_bytes: usize) -> io::Result<Opti
         }
     }
     // A previous segment means bytes may have been overwritten by an earlier rotation.
-    let mut truncated = rotated || skip > 0;
+    let (content, truncated) = decode_tail(&bytes, max_bytes, rotated || skip > 0);
+    Ok(Some(LogTail {
+        content,
+        truncated,
+        original_bytes: (!rotated).then_some(retained),
+    }))
+}
+
+fn decode_tail(bytes: &[u8], max_bytes: usize, truncated: bool) -> (String, bool) {
     let start = if truncated {
         bytes
             .iter()
@@ -155,10 +220,5 @@ pub(crate) fn read_rolling_log(path: &Path, max_bytes: usize) -> io::Result<Opti
     };
     let text = String::from_utf8_lossy(&bytes[start..]);
     let start = text.ceil_char_boundary(text.len().saturating_sub(max_bytes));
-    truncated |= start > 0;
-    Ok(Some(LogTail {
-        content: text[start..].into(),
-        truncated,
-        original_bytes: (!rotated).then_some(retained),
-    }))
+    (text[start..].into(), truncated || start > 0)
 }

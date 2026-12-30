@@ -1,13 +1,14 @@
 //! Accepts commands across sessions, manages snapshot-based subscriptions, and supervises turn tasks.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
 };
 
 use felo_protocol::{
-    Command, Event, EventEnvelope, SessionId, SessionSnapshot, ToolCallOutcome, TurnId, TurnOutcome,
+    Command, Event, EventEnvelope, InputSource, QueuedInput, SessionId, SessionSnapshot,
+    ToolCallOutcome, TurnId, TurnOutcome,
 };
 /// Error receiving a session event from an [`EventReceiver`].
 ///
@@ -29,7 +30,7 @@ use crate::{
     instructions,
     snapshot::SnapshotProjector,
     store::{JournalEntry, JournalRecord, now_ms},
-    turn::{DEFAULT_MAX_STEPS, TurnRunner},
+    turn::{DEFAULT_MAX_STEPS, PendingTurnInput, TurnRunner},
 };
 
 const REQUEST_CAPACITY: usize = 32;
@@ -122,11 +123,20 @@ struct SessionRuntime {
     stream_epoch: u64,
     last_event_seq: u64,
     projector: SnapshotProjector,
+    queued_inputs: VecDeque<QueuedInput>,
+    queue_paused: bool,
     base_instructions: Arc<[ProjectInstruction]>,
     event_broadcast_tx: broadcast::Sender<EventEnvelope>,
 }
 
 impl SessionRuntime {
+    fn set_queue_paused(&mut self, session_id: &SessionId, paused: bool) {
+        if self.queue_paused != paused {
+            self.queue_paused = paused;
+            self.publish_session_event(session_id.clone(), Event::QueuePausedChanged { paused });
+        }
+    }
+
     fn subscribe(&self) -> Subscription {
         let mut snapshot = self.projector.snapshot().clone();
         snapshot.stream_epoch = self.stream_epoch;
@@ -181,6 +191,7 @@ struct RunningTurn {
     turn_id: TurnId,
     task_id: Id,
     cancel: CancellationToken,
+    manually_cancelled: bool,
 }
 
 impl HarnessBuilder {
@@ -359,7 +370,10 @@ impl HarnessActor {
                         Ok((task_id, Err(_))) => (task_id, true),
                         Err(error) => (error.id(), true),
                     };
-                    self.remove_turn(task_id, failed);
+                    let session_id = self.remove_turn(task_id, failed);
+                    if !failed && !shutting_down && !request_rx.is_closed() {
+                        self.start_queued_turn_if_ready(session_id);
+                    }
                     self.evict_idle(MAX_IDLE_RUNTIMES);
                 }
                 input = async {
@@ -382,6 +396,7 @@ impl HarnessActor {
                     Input::Request(None) => {
                         requests_drained = true;
                         if !shutting_down {
+                            shutting_down = true;
                             self.cancel_turns();
                         }
                     }
@@ -487,23 +502,79 @@ impl HarnessActor {
                 }
             }
             Command::Submit {
-                session_id, text, ..
+                session_id,
+                text,
+                mode,
+                ..
             } => {
-                if self.running_turns.contains_key(&session_id) {
-                    return Err(CoreError::SessionBusy(session_id));
+                let busy = self.running_turns.contains_key(&session_id);
+                let runtime = self.mount(&session_id).await?;
+                if busy {
+                    let input = QueuedInput {
+                        id: Uuid::new_v4().to_string().into(),
+                        mode,
+                        source: InputSource::User,
+                        text,
+                    };
+                    runtime.queued_inputs.push_back(input.clone());
+                    runtime.publish_session_event(session_id, Event::InputQueued { input });
+                } else {
+                    runtime.set_queue_paused(&session_id, false);
+                    self.start_turn(
+                        session_id,
+                        Some(PendingTurnInput {
+                            input_id: None,
+                            source: InputSource::User,
+                            text,
+                        }),
+                    );
                 }
-                self.mount(&session_id).await?;
-                self.start_turn(session_id, text);
+            }
+            Command::RemoveInput {
+                session_id,
+                input_id,
+                ..
+            } => {
+                if let Some(runtime) = self.sessions.get_mut(&session_id)
+                    && let Some(index) = runtime
+                        .queued_inputs
+                        .iter()
+                        .position(|input| input.id == input_id)
+                {
+                    runtime.queued_inputs.remove(index);
+                    runtime.publish_session_event(session_id, Event::InputRemoved { input_id });
+                }
+            }
+            Command::ResumeQueue { session_id, .. } => {
+                self.mount(&session_id)
+                    .await?
+                    .set_queue_paused(&session_id, false);
+                self.start_queued_turn_if_ready(session_id);
             }
             Command::Cancel {
                 session_id,
                 turn_id,
                 ..
             } => {
-                if let Some(running) = self.running_turns.get(&session_id)
+                if let Some(running) = self.running_turns.get_mut(&session_id)
                     && running.turn_id == turn_id
+                    && !running.manually_cancelled
                 {
-                    running.cancel.cancel();
+                    let runtime = self
+                        .sessions
+                        .get_mut(&session_id)
+                        .expect("an active turn has a mounted session");
+                    if runtime
+                        .projector
+                        .snapshot()
+                        .last_turn
+                        .as_ref()
+                        .is_none_or(|last| last.id != turn_id)
+                    {
+                        running.manually_cancelled = true;
+                        running.cancel.cancel();
+                        runtime.set_queue_paused(&session_id, true);
+                    }
                 }
             }
             Command::ResolveApproval {
@@ -517,7 +588,7 @@ impl HarnessActor {
         Ok(())
     }
 
-    async fn mount(&mut self, session_id: &SessionId) -> Result<&SessionRuntime, CoreError> {
+    async fn mount(&mut self, session_id: &SessionId) -> Result<&mut SessionRuntime, CoreError> {
         if !self.sessions.contains_key(session_id) {
             let session = self.store.get_session(session_id).await?;
             if !self.provider.supports_provider(&session.provider) {
@@ -554,12 +625,17 @@ impl HarnessActor {
                     stream_epoch: *stream_epoch,
                     last_event_seq: 0,
                     projector,
+                    queued_inputs: VecDeque::new(),
+                    queue_paused: false,
                     base_instructions,
                     event_broadcast_tx: broadcast::channel(EVENT_CAPACITY).0,
                 },
             );
         }
-        Ok(&self.sessions[session_id])
+        Ok(self
+            .sessions
+            .get_mut(session_id)
+            .expect("session is mounted"))
     }
 
     async fn reconcile_unfinished_turn(
@@ -635,6 +711,8 @@ impl HarnessActor {
             // The journal can contain unfinished turns. Only the task slot tracks a live turn.
             if self.running_turns.contains_key(id)
                 || runtime.event_broadcast_tx.receiver_count() > 0
+                || !runtime.queued_inputs.is_empty()
+                || runtime.queue_paused
             {
                 return true;
             }
@@ -651,8 +729,33 @@ impl HarnessActor {
         }
     }
 
-    fn start_turn(&mut self, session_id: SessionId, text: String) {
+    fn start_queued_turn_if_ready(&mut self, session_id: SessionId) {
         let runtime = &self.sessions[&session_id];
+        if !self.running_turns.contains_key(&session_id)
+            && !runtime.queue_paused
+            && !runtime.queued_inputs.is_empty()
+        {
+            self.start_turn(session_id, None);
+        }
+    }
+
+    fn start_turn(&mut self, session_id: SessionId, fresh_input: Option<PendingTurnInput>) {
+        let runtime = self
+            .sessions
+            .get_mut(&session_id)
+            .expect("session is mounted");
+        // Reserve the batch for this turn. The public projection removes it only
+        // when TurnStarted arrives after the journal append succeeds.
+        let inputs = runtime
+            .queued_inputs
+            .drain(..)
+            .map(|input| PendingTurnInput {
+                input_id: Some(input.id),
+                source: input.source,
+                text: input.text,
+            })
+            .chain(fresh_input)
+            .collect();
         let stream_epoch = runtime.stream_epoch;
         let base_instructions = Arc::clone(&runtime.base_instructions);
         let turn_id = TurnId::from(Uuid::new_v4().to_string());
@@ -676,7 +779,7 @@ impl HarnessActor {
                 .run(
                     &run_session_id,
                     run_turn_id.clone(),
-                    text,
+                    inputs,
                     &emit,
                     run_cancel,
                     base_instructions,
@@ -693,11 +796,12 @@ impl HarnessActor {
                 turn_id,
                 task_id,
                 cancel,
+                manually_cancelled: false,
             },
         );
     }
 
-    fn remove_turn(&mut self, task_id: Id, failed: bool) {
+    fn remove_turn(&mut self, task_id: Id, failed: bool) -> SessionId {
         // After a panic, the join error still carries the task ID needed to remove both mappings.
         let session_id = self
             .task_sessions
@@ -711,6 +815,7 @@ impl HarnessActor {
         if failed {
             self.sessions.remove(&session_id);
         }
+        session_id
     }
 }
 

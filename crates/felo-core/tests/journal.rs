@@ -8,8 +8,8 @@ use felo_core::{
     SqliteSessionStore, ToolSpec,
 };
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, AssistantBlock, ErrorInfo, OpaqueBlock, TokenUsage,
-    ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
+    ApprovalDecision, ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo, InputSource,
+    OpaqueBlock, TokenUsage, ToolCallOutcome, ToolOutput, ToolPreview, TurnOutcome,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -28,8 +28,12 @@ fn session(id: &str) -> Session {
 fn start(turn: &str, item: &str, text: &str) -> JournalEntry {
     JournalEntry::TurnStarted {
         turn_id: turn.into(),
-        user_item_id: item.into(),
-        text: text.into(),
+        inputs: vec![CommittedInput {
+            input_id: None,
+            item_id: item.into(),
+            source: InputSource::User,
+            text: text.into(),
+        }],
     }
 }
 

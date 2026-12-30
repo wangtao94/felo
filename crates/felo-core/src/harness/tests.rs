@@ -1,5 +1,5 @@
 use super::*;
-use felo_protocol::Event;
+use felo_protocol::{CommittedInput, Event};
 
 #[tokio::test]
 async fn shutdown_requires_an_acknowledgement_even_after_the_actor_closes() {
@@ -38,6 +38,8 @@ fn stale_events_do_not_change_the_runtime_or_reach_subscribers() {
         stream_epoch: 2,
         last_event_seq: 0,
         projector: SnapshotProjector::from_records(&session, &[]).unwrap(),
+        queued_inputs: VecDeque::new(),
+        queue_paused: false,
         base_instructions: Arc::from([]),
         event_broadcast_tx: broadcast::channel(EVENT_CAPACITY).0,
     };
@@ -49,8 +51,12 @@ fn stale_events_do_not_change_the_runtime_or_reach_subscribers() {
         stream_epoch: 1,
         event_seq: 0,
         payload: Event::TurnStarted {
-            user_item_id: "item".into(),
-            text: "hello".into(),
+            inputs: vec![CommittedInput {
+                input_id: None,
+                item_id: "item".into(),
+                source: InputSource::User,
+                text: "hello".into(),
+            }],
         },
     };
     runtime.publish(&turn_id, event.clone());

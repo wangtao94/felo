@@ -505,6 +505,7 @@ async fn assert_workspace_permission(root: &Path, action: ToolAction, asks: bool
         .send(Command::Submit {
             command_id: "submit".into(),
             session_id: session.id,
+            mode: Default::default(),
             text: "Run boundary tool".into(),
         })
         .await

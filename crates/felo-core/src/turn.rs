@@ -11,8 +11,9 @@ use std::{
 };
 
 use felo_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, ErrorInfo, Event, ItemId,
-    SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalDecision, ApprovalId, ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo,
+    Event, InputId, InputSource, ItemId, SessionId, ToolCallOutcome, ToolCallStatus, ToolPreview,
+    TurnId, TurnOutcome, TurnPhase,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +40,12 @@ pub(crate) struct TurnRunner {
     tools: Arc<dyn ToolProvider>,
     system_prompt: Option<String>,
     max_steps: usize,
+}
+
+pub(crate) struct PendingTurnInput {
+    pub(crate) input_id: Option<InputId>,
+    pub(crate) source: InputSource,
+    pub(crate) text: String,
 }
 
 impl TurnRunner {
@@ -74,7 +81,7 @@ impl TurnRunner {
         &self,
         session_id: &SessionId,
         turn_id: TurnId,
-        user_text: String,
+        inputs: Vec<PendingTurnInput>,
         publish: &(dyn Fn(Event) + Sync),
         cancel: CancellationToken,
         base_instructions: Arc<[ProjectInstruction]>,
@@ -91,17 +98,21 @@ impl TurnRunner {
             scoped_ignored: HashSet::new(),
             scoped_remaining: DEFAULT_MAX_SCOPED_INSTRUCTION_BYTES,
         };
-        let user_item_id = turn.next_item();
+        let inputs: Vec<_> = inputs
+            .into_iter()
+            .map(|input| CommittedInput {
+                input_id: input.input_id,
+                item_id: turn.next_item(),
+                source: input.source,
+                text: input.text,
+            })
+            .collect();
         turn.record(JournalEntry::TurnStarted {
             turn_id: turn.id.clone(),
-            user_item_id: user_item_id.clone(),
-            text: user_text.clone(),
+            inputs: inputs.clone(),
         })
         .await?;
-        turn.emit(Event::TurnStarted {
-            user_item_id,
-            text: user_text,
-        });
+        turn.emit(Event::TurnStarted { inputs });
 
         let mut pending = VecDeque::new();
         let result = self

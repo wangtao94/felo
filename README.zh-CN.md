@@ -126,6 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .send(Command::Submit {
             command_id: CommandId::new("cmd-1"),
             session_id: session.id.clone(),
+            mode: Default::default(),
             text: "列出当前工作区中的 crate。".into(),
         })
         .await?;

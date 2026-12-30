@@ -48,6 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .send(Command::Submit {
             command_id: CommandId::new("cmd-1"),
             session_id: session.id.clone(),
+            mode: Default::default(),
             text: "List the crates in this workspace.".into(),
         })
         .await?;

@@ -77,8 +77,13 @@ impl ContextBuilder for FullHistoryContextBuilder {
             }
 
             match &record.entry {
-                JournalEntry::TurnStarted { text, .. } => {
-                    messages.push(ChatMessage::User { text: text.clone() });
+                JournalEntry::TurnStarted { inputs, .. } => {
+                    let text = inputs
+                        .iter()
+                        .map(|input| input.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    messages.push(ChatMessage::User { text });
                 }
                 JournalEntry::AssistantMessageCommitted {
                     blocks,

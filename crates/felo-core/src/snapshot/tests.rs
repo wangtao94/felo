@@ -1,7 +1,7 @@
 use felo_protocol::{
-    ActiveTurn, ApprovalDecision, ApprovalRequest, AssistantBlock, ErrorInfo, Event, FinishedTurn,
-    Item, OpaqueBlock, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
-    ToolPreview, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalDecision, ApprovalRequest, AssistantBlock, CommittedInput, ErrorInfo,
+    Event, FinishedTurn, InputSource, Item, OpaqueBlock, SessionSnapshot, TokenUsage,
+    ToolCallOutcome, ToolCallStatus, ToolOutput, ToolPreview, TurnOutcome, TurnPhase,
 };
 use serde_json::json;
 
@@ -22,8 +22,12 @@ fn session(id: &str) -> Session {
 fn start(turn: &str, item: &str, text: &str) -> JournalEntry {
     JournalEntry::TurnStarted {
         turn_id: turn.into(),
-        user_item_id: item.into(),
-        text: text.into(),
+        inputs: vec![CommittedInput {
+            input_id: None,
+            item_id: item.into(),
+            source: InputSource::User,
+            text: text.into(),
+        }],
     }
 }
 
@@ -157,8 +161,12 @@ fn live_and_journal_usage_agree_across_steps_and_turns() {
         live.apply_event(
             Some(&turn_id),
             &Event::TurnStarted {
-                user_item_id: user_item.into(),
-                text: "hello".into(),
+                inputs: vec![CommittedInput {
+                    input_id: None,
+                    item_id: user_item.into(),
+                    source: InputSource::User,
+                    text: "hello".into(),
+                }],
             },
         );
         for usage in steps {
@@ -440,8 +448,12 @@ fn live_and_journal_snapshots_agree_after_denial_while_the_next_tool_prepares() 
     let mut live = SnapshotProjector::new(&session);
     for event in [
         Event::TurnStarted {
-            user_item_id: "user".into(),
-            text: "use both tools".into(),
+            inputs: vec![CommittedInput {
+                input_id: None,
+                item_id: "user".into(),
+                source: InputSource::User,
+                text: "use both tools".into(),
+            }],
         },
         Event::TurnPhaseChanged {
             phase: TurnPhase::Streaming,

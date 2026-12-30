@@ -17,8 +17,8 @@ use felo::core::{
     StaticToolProvider, StopReason, Tool, ToolAction, ToolContext, ToolError, ToolSpec,
 };
 use felo::protocol::{
-    AssistantBlock, Command, Item, TokenUsage, ToolCallOutcome, ToolCallStatus, ToolOutput,
-    ToolPreview, TurnPhase,
+    AssistantBlock, Command, CommittedInput, InputSource, Item, TokenUsage, ToolCallOutcome,
+    ToolCallStatus, ToolOutput, ToolPreview, TurnPhase,
 };
 use felo_cli::{CliApp, SessionTarget, build_harness};
 use serde_json::{Value, json};
@@ -1387,8 +1387,12 @@ async fn sqlite_restart_resumes_history_usage_and_warns_about_unreplayed_side_ef
             vec![
                 JournalEntry::TurnStarted {
                     turn_id: turn_id.clone(),
-                    user_item_id: "crashed-user".into(),
-                    text: "Write a file".into(),
+                    inputs: vec![CommittedInput {
+                        input_id: None,
+                        item_id: "crashed-user".into(),
+                        source: InputSource::User,
+                        text: "Write a file".into(),
+                    }],
                 },
                 JournalEntry::ToolCallProposed {
                     turn_id: turn_id.clone(),

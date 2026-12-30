@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ApprovalId, CommandId, SessionId, TurnId};
+use crate::{ApprovalId, CommandId, InputId, InputMode, SessionId, TurnId};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -26,6 +26,17 @@ pub enum Command {
         command_id: CommandId,
         session_id: SessionId,
         text: String,
+        #[serde(default)]
+        mode: InputMode,
+    },
+    RemoveInput {
+        command_id: CommandId,
+        session_id: SessionId,
+        input_id: InputId,
+    },
+    ResumeQueue {
+        command_id: CommandId,
+        session_id: SessionId,
     },
     Cancel {
         command_id: CommandId,
@@ -45,6 +56,8 @@ impl Command {
             Self::OpenSession { command_id, .. }
             | Self::UpdateSessionModel { command_id, .. }
             | Self::Submit { command_id, .. }
+            | Self::RemoveInput { command_id, .. }
+            | Self::ResumeQueue { command_id, .. }
             | Self::Cancel { command_id, .. }
             | Self::ResolveApproval { command_id, .. } => command_id,
         }

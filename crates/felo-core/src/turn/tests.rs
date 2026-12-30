@@ -6,8 +6,8 @@ use std::{
 
 use async_trait::async_trait;
 use felo_protocol::{
-    ApprovalDecision, ApprovalRequest, Event, SessionId, ToolCallOutcome, ToolCallStatus,
-    ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ApprovalDecision, ApprovalRequest, Event, InputSource, SessionId, ToolCallOutcome,
+    ToolCallStatus, ToolOutput, ToolPreview, TurnId, TurnOutcome, TurnPhase,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::TurnRunner;
+use super::{PendingTurnInput, TurnRunner};
 use crate::{
     ApprovalGate, ChatMessage, CoreError, FullHistoryContextBuilder, InMemorySessionStore,
     InteractiveApprovalGate, JournalEntry, JournalRecord, ModelEvent, ModelProvider, ModelRequest,
@@ -155,7 +155,11 @@ impl Fixture {
                 .run(
                     &session_id,
                     turn_id,
-                    "hello".into(),
+                    vec![PendingTurnInput {
+                        input_id: None,
+                        source: InputSource::User,
+                        text: "hello".into(),
+                    }],
                     &|event| {
                         let _ = event_tx.send(event);
                     },
@@ -726,7 +730,11 @@ async fn unknown_session_returns_core_error_without_events() {
         .run(
             &missing,
             "turn".into(),
-            "hello".into(),
+            vec![PendingTurnInput {
+                input_id: None,
+                source: InputSource::User,
+                text: "hello".into(),
+            }],
             &|event| event_tx.send(event).unwrap(),
             CancellationToken::new(),
             Arc::from([]),

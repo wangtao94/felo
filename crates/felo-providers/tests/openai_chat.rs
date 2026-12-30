@@ -448,6 +448,7 @@ async fn harness_replays_tool_results_and_persists_usage_across_model_steps() {
         .send(Command::Submit {
             command_id: "submit".into(),
             session_id: session.id.clone(),
+            mode: Default::default(),
             text: "use echo".into(),
         })
         .await

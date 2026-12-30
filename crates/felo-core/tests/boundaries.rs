@@ -366,6 +366,7 @@ async fn prepared_call_executes_with_owned_validated_input() {
     let tool: Arc<dyn Tool> = Arc::new(ExampleTool);
     let ctx = ToolContext {
         workspace_root: "/workspace".into(),
+        ..ToolContext::default()
     };
     assert_eq!(tool.spec().name, "example");
     assert!(matches!(

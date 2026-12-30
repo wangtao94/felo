@@ -1026,6 +1026,7 @@ async fn panic_after_a_text_delta_closes_the_old_stream_and_reconciles_the_turn_
                 text,
             }],
             queued_inputs: Vec::new(),
+            background_tasks: Vec::new(),
             queue_paused: false,
             pending_approval: None,
             assistant_draft: None,

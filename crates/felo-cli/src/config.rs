@@ -68,6 +68,16 @@ pub enum StorageMode {
     File(PathBuf),
 }
 
+impl StorageMode {
+    /// Returns a persistent location shared by runs that open the same database.
+    pub fn task_log_root(&self) -> Option<PathBuf> {
+        match self {
+            Self::InMemory => None,
+            Self::File(path) => Some(path.with_file_name("task-logs")),
+        }
+    }
+}
+
 /// Requested Anthropic thinking behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingMode {

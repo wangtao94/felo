@@ -11,6 +11,7 @@ async fn prepare(root: &Path, args: Value) -> Result<PreparedToolCall, ToolError
         .prepare(
             &ToolContext {
                 workspace_root: root.into(),
+                ..ToolContext::default()
             },
             args,
             CancellationToken::new(),
@@ -372,6 +373,7 @@ async fn observes_prepare_cancellation_execution_cancellation_and_timeout() {
     write(root.path(), "file", "needle");
     let ctx = ToolContext {
         workspace_root: root.path().into(),
+        ..ToolContext::default()
     };
     let cancel = CancellationToken::new();
     cancel.cancel();

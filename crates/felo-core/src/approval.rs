@@ -34,6 +34,9 @@ impl PermissionEvaluator {
             ToolAction::Read { path } if is_within_workspace(path, input.workspace_root) => {
                 PermissionVerdict::Allow
             }
+            ToolAction::ReadTaskOutput { .. } | ToolAction::StopTask { .. } => {
+                PermissionVerdict::Allow
+            }
             ToolAction::Read { .. }
             | ToolAction::Create { .. }
             | ToolAction::Modify { .. }

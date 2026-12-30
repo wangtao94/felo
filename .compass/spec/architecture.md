@@ -14,7 +14,7 @@ felo/
     ├── felo-protocol/  # 纯数据契约（仅 serde/serde_json）：Command / Event / SessionSnapshot / OpaqueBlock
     ├── felo-core/      # 中心内核（Rust + Tokio，无网络客户端依赖）：Harness / HarnessBuilder / HarnessActor(private) / TurnRunner(pub(crate))、边界、审批、上下文、ModelProviderRouter、SQLite [M1]
     ├── felo-providers/ # 外围模型协议适配器（反向依赖 felo-core 实现 ModelProvider）：HTTP/SSE 传输与 OpenAiChatProvider / AnthropicProvider [M1]
-    ├── felo-tools/     # 外围工具适配器（反向依赖 felo-core 实现 Tool）：6 个内置工具、路径边界、hashline、乐观锁与 ShellExecutor
+    ├── felo-tools/     # 外围工具适配器（反向依赖 felo-core 实现 Tool）：8 个内置工具、路径边界、hashline、乐观锁与 ShellTaskSupervisor
     ├── felo-cli/       # 极薄组合根与终端验收入口（经 felo 门面接入，二进制产物名为 felo）
     └── felo-app/       # [M3] 前端壳（UI 待定）：仅经 felo / felo-protocol 与 Harness（或薄跨进程壳）接入
 ```
@@ -95,12 +95,12 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 | **路径规范化与工作区边界** | 文件工具将路径规范化为真实绝对路径（消解 `..` 与 symlink）写入 `ToolAction`（工作区内预览用相对路径，工作区外用完整真实路径）；`prepare` 可读取预览所需信息。`PermissionEvaluator` 统一裁决：工作区内 `Read` 以及本会话受限作用域的 `ReadTaskOutput` / `StopTask` 自动 `Allow`；工作区外 `Read` 及全部 `Create` / `Modify` / `Shell` 进 `Ask`。 |
 | **编辑与乐观冲突检测** | `read` 输出带行号与短行哈希（`grep` 命中行附 `hashline`）。`edit` 基于 `hashline` 生成多处修改后的内容，落盘前通过文件级 SHA-256 尽力检测冲突，检测到冲突时拒绝覆盖并交模型重读。文件通过原子重命名替换，校验与重命名之间仍存在并发覆盖窗口。`write` 排他新建，禁止覆盖已有文件。后端基于 `before / after` 生成有界 diff。 |
 | **只读检索边界** | `glob` 按路径与 `.gitignore` 过滤，不读取文件内容；`grep` 遵循 `.gitignore` 并跳过二进制文件。两者均不跟随符号链接、硬排除 `.git`，受命中数、输出字节与超时约束，禁止透传任意 CLI 参数。 |
-| **前景 `shell` 与 `ShellExecutor`** | 当前为一次性前景非交互 `shell`（关闭 `stdin`），经 `ShellExecutor` 纯值接口隔离平台执行（不泄漏进程句柄），支持可配默认/最大超时。并发 drain `stdout` / `stderr`，按原始字节预算保留头尾并设总展示上限防非 UTF-8 膨胀，附截断元信息。非零退出与外部信号终止返回 `Ok(ToolOutput)` 供模型自愈；超时返回 `Err(ToolError::Timeout)`（附有界摘要）；取消返回 `Err(ToolError::Cancelled)`。 |
+| **前景 `shell` 与 `ShellExecutor`** | 非交互 `shell` 关闭 `stdin`，支持可配默认/最大前景等待。Harness 装配 `ShellTaskSupervisor` 时，超时按第 5.1 节转后台。独立使用 `ShellExecutor` 时，通过纯值接口隔离平台执行（不泄漏进程句柄）。并发 drain `stdout` / `stderr`，按原始字节预算保留头尾并设总展示上限防非 UTF-8 膨胀，附截断元信息。非零退出与外部信号终止返回 `Ok(ToolOutput)` 供模型自愈；独立前景执行模式的超时返回 `Err(ToolError::Timeout)`（附有界摘要）；取消返回 `Err(ToolError::Cancelled)`。 |
 | **进程清理与能力边界** | Unix 使用零 `unsafe` 独立进程组管理；超时或取消时在回收直接子进程前完成进程组优雅终止、宽限升级强杀及有限收尾 drain。明确边界：不兜底主动 `setsid()` 或关管道逃逸的后台后代，也不覆盖宿主遭 `SIGKILL` 骤停。Windows 进程树清理（Job Object）归 M5。 |
 
 ### 5.1 受管后台 Shell 与事件驱动续接 [M2]
 
-后台任务严守以下 6 条架构不变量：
+M2.3 提交后台任务生命周期并广播会话级状态事件。完成通知入队、摘要与自动唤醒属于 M2.4。后台任务严守以下 6 条架构不变量：
 
 1. **所有权分层与零反向依赖**：`HarnessActor` 独占每会话 `background_tasks` 逻辑注册表（唯一真值）、Journal 记账与唤醒调度；`felo-tools` 中的 `ShellTaskSupervisor`（实现 `felo-core` 极薄 `BackgroundTaskManager` Trait：`stop` / `shutdown`）仅持有 OS 进程组与日志写入句柄。`ReadTaskOutputTool` 与 `StopTaskTool` 不持有 Supervisor，仅经 `ToolContext` 注入的 `SessionTaskHandle`（绑定 `session_id` 的独立内部 `mpsc::UnboundedSender`）向 `HarnessActor` 发起 `lookup` / `stop` 请求，Actor 绝不 `.await` 子进程清理或磁盘读 I/O。
 2. **显式后台与前景超时无缝转后台**：`shell` 支持 `background: bool`（默认 `false`）与 `timeout_secs`（前景等待预算，与 `background=true` 互斥）。进程从创建起即由 `ShellTaskSupervisor` 持有（使用独立 `CancellationToken`，不绑定 Turn Cancel），前景等待严格按 **`Cancel > 正常退出 > 超时转后台`** 裁决：`Cancel` 必杀进程组绝不转后台；超时到期则登记为后台任务继续运行。审批预览须明确提示超时后可能转入后台，不再二次审批。

@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 fn context(root: &Path) -> ToolContext {
     ToolContext {
         workspace_root: root.into(),
+        ..ToolContext::default()
     }
 }
 

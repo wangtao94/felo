@@ -21,7 +21,10 @@ use felo::protocol::{
     InputId, Item, SessionId, SessionSnapshot, TokenUsage, ToolCallOutcome, ToolCallStatus, TurnId,
     TurnOutcome, TurnPhase,
 };
-use felo::tools::{EditTool, GlobTool, GrepTool, ReadTool, ShellTool, WriteTool};
+use felo::tools::{
+    BackgroundShellConfig, EditTool, GlobTool, GrepTool, ReadTaskOutputTool, ReadTool, ShellConfig,
+    ShellTaskSupervisor, ShellTool, StopTaskTool, WriteTool,
+};
 use tokio::{
     runtime::Handle,
     sync::mpsc,
@@ -45,15 +48,19 @@ impl ApprovalPrompt {
     }
 }
 
-/// Registers the six built-in tools used by the CLI.
-fn default_tool_provider() -> Arc<dyn ToolProvider> {
-    let tools: [Arc<dyn Tool>; 6] = [
+fn default_tool_provider(supervisor: Arc<ShellTaskSupervisor>) -> Arc<dyn ToolProvider> {
+    let tools: [Arc<dyn Tool>; 8] = [
         Arc::new(ReadTool),
         Arc::new(GlobTool::new()),
         Arc::new(GrepTool::new()),
         Arc::new(EditTool),
         Arc::new(WriteTool),
-        Arc::new(ShellTool::default()),
+        Arc::new(ShellTool::with_supervisor(
+            supervisor,
+            ShellConfig::default(),
+        )),
+        Arc::new(ReadTaskOutputTool),
+        Arc::new(StopTaskTool),
     ];
     Arc::new(StaticToolProvider::from_tools(tools))
 }
@@ -74,13 +81,41 @@ pub fn build_harness(
     yolo: bool,
     rt: &Handle,
 ) -> Harness {
+    build_harness_with_task_logs(
+        provider,
+        store,
+        workspace,
+        global_instruction_file,
+        yolo,
+        rt,
+        std::env::temp_dir().join("felo-task-logs"),
+    )
+}
+
+/// Assembles the CLI harness with a caller-owned task log directory.
+pub fn build_harness_with_task_logs(
+    provider: Arc<dyn ModelProvider>,
+    store: Arc<dyn SessionStore>,
+    workspace: &Path,
+    global_instruction_file: Option<PathBuf>,
+    yolo: bool,
+    rt: &Handle,
+    task_log_root: PathBuf,
+) -> Harness {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let supervisor = Arc::new(ShellTaskSupervisor::new(
+        task_log_root,
+        BackgroundShellConfig::default(),
+        event_tx,
+    ));
     let gate: Arc<dyn ApprovalGate> = if yolo {
         Arc::new(YoloApprovalGate)
     } else {
         Arc::new(InteractiveApprovalGate::new())
     };
     let mut builder = Harness::builder(provider, store)
-        .tools(default_tool_provider())
+        .tools(default_tool_provider(supervisor.clone()))
+        .background_task_manager(supervisor, event_rx)
         .approval_gate(gate)
         .system_prompt(default_system_prompt(workspace));
     if let Some(path) = global_instruction_file {
@@ -602,6 +637,7 @@ impl SessionLoop<'_> {
             Event::SessionModelUpdated { provider, model } => {
                 self.view.model_updated(&provider, &model)?;
             }
+            Event::BackgroundTaskUpdated { task } => self.view.task_updated(&task)?,
             Event::ErrorRaised { error, .. } => self.view.error(&error)?,
             Event::TurnFinished { outcome } => {
                 self.last_turn = self.active.take();

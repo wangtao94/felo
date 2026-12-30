@@ -1,5 +1,7 @@
 //! Accepts commands across sessions, manages snapshot-based subscriptions, and supervises turn tasks.
 
+mod tasks;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -8,7 +10,7 @@ use std::{
 
 use felo_protocol::{
     Command, Event, EventEnvelope, InputMode, InputSource, QueuedInput, SessionId, SessionSnapshot,
-    ToolCallOutcome, TurnId, TurnOutcome,
+    TaskId, ToolCallOutcome, TurnId, TurnOutcome,
 };
 /// Error receiving a session event from an [`EventReceiver`].
 ///
@@ -25,13 +27,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    ApprovalGate, ContextBuilder, CoreError, FullHistoryContextBuilder, InteractiveApprovalGate,
-    ModelProvider, ProjectInstruction, Session, SessionStore, StaticToolProvider, ToolProvider,
-    instructions,
+    ApprovalGate, BackgroundTaskManager, ContextBuilder, CoreError, FullHistoryContextBuilder,
+    InteractiveApprovalGate, ModelProvider, ProjectInstruction, Session, SessionStore,
+    StaticToolProvider, TaskCompletionEvent, TaskStopResponse, ToolProvider, instructions,
     snapshot::SnapshotProjector,
     store::{JournalEntry, JournalRecord, now_ms},
+    task::{InternalTaskRequest, NoopBackgroundTaskManager},
     turn::{DEFAULT_MAX_STEPS, PendingTurnInput, SteerRequest, TurnRunner},
 };
+
+use tasks::{RuntimeTask, stop_active_tasks};
 
 const REQUEST_CAPACITY: usize = 32;
 const EVENT_CAPACITY: usize = 64;
@@ -51,6 +56,7 @@ struct HarnessActor {
     turn_tasks: JoinSet<Result<(), CoreError>>,
     turn_event_tx: mpsc::UnboundedSender<EventEnvelope>,
     shutdown_done_tx: watch::Sender<bool>,
+    background_manager: Arc<dyn BackgroundTaskManager>,
 }
 
 /// Required dependencies and optional policies for assembling the harness.
@@ -63,6 +69,8 @@ pub struct HarnessBuilder {
     system_prompt: Option<String>,
     global_instruction_file: Option<PathBuf>,
     max_steps: usize,
+    background_manager: Arc<dyn BackgroundTaskManager>,
+    task_event_rx: Option<mpsc::UnboundedReceiver<TaskCompletionEvent>>,
 }
 
 /// Cloneable control handle to a shared multi-session harness.
@@ -124,6 +132,8 @@ struct SessionRuntime {
     last_event_seq: u64,
     projector: SnapshotProjector,
     queued_inputs: VecDeque<QueuedInput>,
+    background_tasks: HashMap<TaskId, RuntimeTask>,
+    task_fault: Option<String>,
     queue_paused: bool,
     base_instructions: Arc<[ProjectInstruction]>,
     event_broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -226,7 +236,22 @@ impl HarnessBuilder {
         self
     }
 
+    /// Installs the process supervisor and its channel for final task reports.
+    pub fn background_task_manager(
+        mut self,
+        manager: Arc<dyn BackgroundTaskManager>,
+        rx: mpsc::UnboundedReceiver<TaskCompletionEvent>,
+    ) -> Self {
+        self.background_manager = manager;
+        self.task_event_rx = Some(rx);
+        self
+    }
+
     pub fn spawn(self, rt: &Handle) -> Harness {
+        let (task_request_tx, task_request_rx) = mpsc::unbounded_channel();
+        let task_event_rx = self
+            .task_event_rx
+            .unwrap_or_else(|| mpsc::unbounded_channel().1);
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let mut runner = TurnRunner::new(
             self.provider.clone(),
@@ -236,7 +261,8 @@ impl HarnessBuilder {
             self.tools,
             steer_tx,
         )
-        .with_max_steps(self.max_steps);
+        .with_max_steps(self.max_steps)
+        .with_task_requests(task_request_tx);
         if let Some(prompt) = self.system_prompt {
             runner = runner.with_system_prompt(prompt);
         }
@@ -257,8 +283,15 @@ impl HarnessBuilder {
             turn_tasks: JoinSet::new(),
             turn_event_tx,
             shutdown_done_tx,
+            background_manager: self.background_manager,
         };
-        rt.spawn(actor.run(request_rx, turn_event_rx, steer_rx));
+        rt.spawn(actor.run(
+            request_rx,
+            turn_event_rx,
+            steer_rx,
+            task_request_rx,
+            task_event_rx,
+        ));
         Harness {
             request_tx,
             shutdown_done_rx,
@@ -280,6 +313,8 @@ impl Harness {
             system_prompt: None,
             global_instruction_file: None,
             max_steps: DEFAULT_MAX_STEPS,
+            background_manager: Arc::new(NoopBackgroundTaskManager),
+            task_event_rx: None,
         }
     }
 
@@ -320,7 +355,7 @@ impl Harness {
             .await
     }
 
-    /// Stops accepting requests and waits for all background turns to finish cleanup.
+    /// Stops accepting requests and waits for turns and managed processes to finish cleanup.
     pub async fn shutdown(&self) -> Result<(), CoreError> {
         let _ = self.request_tx.send(ActorRequest::Shutdown).await;
         let mut shutdown_done_rx = self.shutdown_done_rx.clone();
@@ -350,6 +385,8 @@ impl HarnessActor {
         mut request_rx: mpsc::Receiver<ActorRequest>,
         mut turn_event_rx: mpsc::UnboundedReceiver<EventEnvelope>,
         mut steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
+        mut task_request_rx: mpsc::UnboundedReceiver<InternalTaskRequest>,
+        mut task_event_rx: mpsc::UnboundedReceiver<TaskCompletionEvent>,
     ) {
         let mut shutting_down = false;
         let mut requests_drained = false;
@@ -358,6 +395,8 @@ impl HarnessActor {
                 Request(Option<ActorRequest>),
                 Event(EventEnvelope),
                 Steer(SteerRequest),
+                TaskRequest(InternalTaskRequest),
+                TaskEvent(TaskCompletionEvent),
             }
             tokio::select! {
                 // Reap finished tasks first so the next submission sees the freed slot.
@@ -375,7 +414,7 @@ impl HarnessActor {
                         Err(error) => (error.id(), true),
                     };
                     let session_id = self.remove_turn(task_id, failed);
-                    if !failed && !shutting_down && !request_rx.is_closed() {
+                    if !failed && self.sessions.contains_key(&session_id) && !shutting_down && !request_rx.is_closed() {
                         self.start_queued_turn_if_ready(session_id);
                     }
                     self.evict_idle(MAX_IDLE_RUNTIMES);
@@ -385,10 +424,25 @@ impl HarnessActor {
                         request = request_rx.recv(), if !requests_drained => Input::Request(request),
                         Some(event) = turn_event_rx.recv() => Input::Event(event),
                         Some(request) = steer_rx.recv() => Input::Steer(request),
+                        Some(request) = task_request_rx.recv() => Input::TaskRequest(request),
+                        Some(event) = task_event_rx.recv() => Input::TaskEvent(event),
                     }
                 } => match input {
                     Input::Event(event) => self.publish(event),
                     Input::Steer(request) => self.reserve_steer(request),
+                    Input::TaskRequest(request) => {
+                        if matches!(request, InternalTaskRequest::Register(_)) {
+                            // Preserve the originating turn's event order before committing its tool result.
+                            for _ in 0..turn_event_rx.len() {
+                                self.publish(turn_event_rx.try_recv().expect("only the actor consumes turn events"));
+                            }
+                        }
+                        self.handle_task_request(request).await;
+                    }
+                    Input::TaskEvent(event) => {
+                        self.finish_task(event).await;
+                        self.evict_idle(MAX_IDLE_RUNTIMES);
+                    }
                     Input::Request(Some(request)) if shutting_down => request.reject_closed(),
                     Input::Request(Some(ActorRequest::Shutdown)) => {
                         shutting_down = true;
@@ -411,6 +465,10 @@ impl HarnessActor {
         }
         // A shutdown caller can still arrive after the request queue closes. Wait for
         // queued requests and turn tasks to finish before acknowledging shutdown.
+        self.background_manager.shutdown().await;
+        while let Ok(event) = task_event_rx.try_recv() {
+            self.finish_task(event).await;
+        }
         self.sessions.clear();
         let _ = self.shutdown_done_tx.send(true);
     }
@@ -621,6 +679,13 @@ impl HarnessActor {
                     .set_queue_paused(&session_id, false);
                 self.start_queued_turn_if_ready(session_id);
             }
+            Command::StopTask {
+                session_id,
+                task_id,
+                ..
+            } => {
+                self.stop_task(&session_id, &task_id);
+            }
             Command::Cancel {
                 session_id,
                 turn_id,
@@ -688,6 +753,9 @@ impl HarnessActor {
                 self.reconcile_unfinished_turn(session_id, &records, &mut projector)
                     .await?;
             }
+            let background_tasks = self
+                .recover_tasks(session_id, &records, &mut projector)
+                .await?;
             self.evict_idle(MAX_IDLE_RUNTIMES - 1);
             let stream_epoch = self.stream_epochs.entry(session_id.clone()).or_default();
             *stream_epoch = stream_epoch.checked_add(1).expect("stream_epoch overflow");
@@ -698,16 +766,22 @@ impl HarnessActor {
                     last_event_seq: 0,
                     projector,
                     queued_inputs: VecDeque::new(),
+                    background_tasks,
+                    task_fault: None,
                     queue_paused: false,
                     base_instructions,
                     event_broadcast_tx: broadcast::channel(EVENT_CAPACITY).0,
                 },
             );
         }
-        Ok(self
+        let runtime = self
             .sessions
             .get_mut(session_id)
-            .expect("session is mounted"))
+            .expect("session is mounted");
+        if let Some(error) = &runtime.task_fault {
+            return Err(CoreError::Store(error.clone()));
+        }
+        Ok(runtime)
     }
 
     async fn reconcile_unfinished_turn(
@@ -784,6 +858,10 @@ impl HarnessActor {
             if self.running_turns.contains_key(id)
                 || runtime.event_broadcast_tx.receiver_count() > 0
                 || !runtime.queued_inputs.is_empty()
+                || runtime
+                    .background_tasks
+                    .values()
+                    .any(RuntimeTask::is_active)
                 || runtime.queue_paused
             {
                 return true;
@@ -884,8 +962,10 @@ impl HarnessActor {
             .remove(&session_id)
             .expect("session has a registered turn task");
         debug_assert_eq!(running.task_id, task_id);
-        if failed {
-            self.sessions.remove(&session_id);
+        if (failed || self.sessions[&session_id].task_fault.is_some())
+            && let Some(runtime) = self.sessions.remove(&session_id)
+        {
+            stop_active_tasks(self.background_manager.as_ref(), &runtime.background_tasks);
         }
         session_id
     }

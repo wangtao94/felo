@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use felo_protocol::{
-    ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, CommittedInput, Event,
-    FinishedTurn, Item, ItemId, LoadedInstruction, OpaqueBlock, SessionSnapshot, TokenUsage,
-    ToolCallStatus, ToolPreview, TurnId, TurnOutcome, TurnPhase,
+    ActiveTurn, ApprovalRequest, AssistantBlock, AssistantDraft, BackgroundTaskStatus,
+    CommittedInput, Event, FinishedTurn, Item, ItemId, LoadedInstruction, OpaqueBlock,
+    SessionSnapshot, TaskSummary, TokenUsage, ToolCallStatus, ToolPreview, TurnId, TurnOutcome,
+    TurnPhase,
 };
 
 use crate::{
@@ -33,6 +34,7 @@ impl SnapshotProjector {
                 last_turn: None,
                 items: Vec::new(),
                 queued_inputs: Vec::new(),
+                background_tasks: Vec::new(),
                 queue_paused: false,
                 pending_approval: None,
                 assistant_draft: None,
@@ -200,6 +202,36 @@ impl SnapshotProjector {
                     truncated: *truncated,
                 });
             }
+            JournalEntry::BackgroundTaskStarted { task, .. } => {
+                if task.status != BackgroundTaskStatus::Running
+                    || self
+                        .snapshot
+                        .background_tasks
+                        .iter()
+                        .any(|known| known.id == task.id)
+                {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "invalid background task start for {}",
+                        task.id
+                    )));
+                }
+                self.upsert_task(task);
+            }
+            JournalEntry::BackgroundTaskFinished { task } => {
+                if crate::task::is_active(task.status)
+                    || !self
+                        .snapshot
+                        .background_tasks
+                        .iter()
+                        .any(|known| known.id == task.id && crate::task::is_active(known.status))
+                {
+                    return Err(CoreError::InvalidHistory(format!(
+                        "invalid background task finish for {}",
+                        task.id
+                    )));
+                }
+                self.upsert_task(task);
+            }
             JournalEntry::ErrorRecorded {
                 item_id: Some(id),
                 error,
@@ -231,6 +263,8 @@ impl SnapshotProjector {
                     self.snapshot.model.clone_from(model);
                 }
             }
+            Event::BackgroundTaskUpdated { task } if turn_id.is_none() => self.upsert_task(task),
+            Event::BackgroundTaskUpdated { .. } => {}
             Event::InputQueued { input } => {
                 if turn_id.is_none() {
                     self.snapshot.queued_inputs.push(input.clone());
@@ -361,6 +395,19 @@ impl SnapshotProjector {
 
     pub(crate) fn snapshot(&self) -> &SessionSnapshot {
         &self.snapshot
+    }
+
+    fn upsert_task(&mut self, task: &TaskSummary) {
+        if let Some(known) = self
+            .snapshot
+            .background_tasks
+            .iter_mut()
+            .find(|known| known.id == task.id)
+        {
+            known.clone_from(task);
+        } else {
+            self.snapshot.background_tasks.push(task.clone());
+        }
     }
 
     fn add_instruction(&mut self, instruction: LoadedInstruction) {

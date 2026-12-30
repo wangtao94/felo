@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ApprovalId, InputId, ItemId, ToolCallId, TurnId};
+use crate::{ApprovalId, InputId, ItemId, TaskId, ToolCallId, TurnId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,4 +185,37 @@ pub struct ErrorInfo {
     /// Structured values for message localization by `code`. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Stopping,
+    Completed,
+    Failed,
+    Stopped,
+    InterruptedUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundStartReason {
+    Explicit,
+    ForegroundTimeout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSummary {
+    pub id: TaskId,
+    pub origin_turn_id: TurnId,
+    pub origin_item_id: ItemId,
+    pub command_summary: String,
+    pub cwd: String,
+    pub status: BackgroundTaskStatus,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub output_available: bool,
 }

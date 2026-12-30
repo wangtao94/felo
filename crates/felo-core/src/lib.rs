@@ -12,6 +12,7 @@ mod provider;
 mod snapshot;
 mod sqlite;
 mod store;
+mod task;
 mod tool;
 mod turn;
 
@@ -28,6 +29,10 @@ pub use sqlite::{SqliteDb, SqliteSessionStore};
 pub use store::{
     InMemorySessionStore, JOURNAL_SCHEMA_VERSION, JournalEntry, JournalRecord, Session,
     SessionStore,
+};
+pub use task::{
+    BackgroundTaskManager, SessionTaskHandle, StartedBackgroundTask, TaskCompletionEvent,
+    TaskEventSender, TaskLookup, TaskStopResponse, TaskTerminal, ToolExecution,
 };
 pub use tool::{
     PreparedToolCall, StaticToolProvider, Tool, ToolAction, ToolContext, ToolProvider, ToolSpec,

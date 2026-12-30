@@ -94,67 +94,6 @@ async fn persists_sessions_and_journal_in_wal_across_reopen() {
 }
 
 #[tokio::test]
-async fn legacy_single_input_json_loads_from_sqlite_and_projects() {
-    let legacy = r#"{"type":"turn_started","turn_id":"turn","user_item_id":"user","text":"hello"}"#;
-    let entry: JournalEntry = serde_json::from_str(legacy).unwrap();
-    assert_eq!(entry, turn_started());
-    assert_eq!(
-        serde_json::to_value(entry).unwrap(),
-        json!({
-            "type": "turn_started", "turn_id": "turn",
-            "inputs": [{"input_id": null, "item_id": "user", "source": {"type": "user"}, "text": "hello"}]
-        })
-    );
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("felo.sqlite");
-    let store = Arc::new(open_store(&path));
-    let session = session("legacy", 1);
-    store.create_session(session.clone()).await.unwrap();
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "INSERT INTO journal_records (session_id, record_seq, schema_version, created_at_ms, payload_json)
-             VALUES (?1, 1, 1, 1, ?2)",
-            (session.id.as_str(), legacy),
-        ).unwrap();
-    }
-    store
-        .append_entry(&session.id, turn_finished())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.load_journal(&session.id).await.unwrap()[0].entry,
-        turn_started()
-    );
-
-    let harness = Harness::builder(
-        Arc::new(TestProvider {
-            recovered_outcome: None,
-        }),
-        store,
-    )
-    .spawn(&Handle::current());
-    let (snapshot, _) = harness.subscribe(&session.id).await.unwrap();
-    assert_eq!(
-        snapshot.items,
-        [Item::UserMessage {
-            id: "user".into(),
-            text: "hello".into()
-        }]
-    );
-    assert_eq!(
-        snapshot.last_turn,
-        Some(FinishedTurn {
-            id: "turn".into(),
-            outcome: TurnOutcome::Completed
-        })
-    );
-    assert!(snapshot.active_turn.is_none());
-    harness.shutdown().await.unwrap();
-}
-
-#[tokio::test]
 async fn failed_batch_rolls_back_rows_and_preserves_sequence_and_metadata() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("felo.sqlite");

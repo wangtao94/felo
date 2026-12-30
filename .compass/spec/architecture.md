@@ -112,7 +112,7 @@ Preparing → Streaming ──(无工具调用且正常结束)──→ TurnFini
 ## 6. SQLite 持久化与配置边界 [M1]（见 [ADR-0003](../adr/0003-sqlite-intent-first-persistence.md)）
 
 - **配置与事务分离**：端点、密钥与偏好归 `Config`（不入库）；会话与账本由共享 `SqliteDb`（`rusqlite` bundled + WAL）承载，对外暴露 `SessionStore`。
-- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`，含批量输入 `TurnStarted`（兼容旧单消息格式）、步骤注入 `InputsCommitted`、`AssistantMessageCommitted`、按需加载的子目录指令 `ScopedInstructionsLoaded`，以及后台任务生命周期 `BackgroundTaskStarted` / `BackgroundTaskFinished`）；未消费队列与流式 delta 不落盘。
+- **双表映射**：`sessions` 存 `Session` 元数据与 Provider/模型偏好；`journal_records` 以 `(session_id, record_seq)` 唯一递增存全部确定事实（`JournalEntry`，含批量输入 `TurnStarted`、步骤注入 `InputsCommitted`、`AssistantMessageCommitted`、按需加载的子目录指令 `ScopedInstructionsLoaded`，以及后台任务生命周期 `BackgroundTaskStarted` / `BackgroundTaskFinished`）；未消费队列与流式 delta 不落盘。
 - **原子追加与意图先落盘**：同步跃迁经 `append_entries` 原子追加并在提交后发事件。`ToolCallPrepared` 每调用至多落盘一次，与首次审批、执行意图或提前终结同批提交；工具执行前必先提交 `ToolExecutionStarted`，结束后独立提交结果（后台启动结果与 `BackgroundTaskStarted` 同批原子提交）。
 - **恢复不变量**：加载时校验 `schema_version` 与 `record_seq` 连续性；未结算提案中，有 `ToolExecutionStarted` 无结果的补写 `InterruptedUnknown`（**禁自动重放副作用**），无执行意图的补写 `CancelledBeforeExecution`，并关闭未终结 Turn；同时独立扫描无终态的 `BackgroundTaskStarted` 补写 `BackgroundTaskFinished(InterruptedUnknown)`。
 
